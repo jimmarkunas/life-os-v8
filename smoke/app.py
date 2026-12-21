@@ -21,7 +21,7 @@ def read_revision(path=REVISION_FILE):
 
 
 def health_payload(revision_path=REVISION_FILE):
-    return {"ok": True, "sha": read_revision(revision_path), "version": "1"}
+    return {"ok": True, "sha": read_revision(revision_path), "version": "2"}
 
 
 def route(path, revision_path=REVISION_FILE):

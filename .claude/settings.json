@@ -1,0 +1,14 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ \"${CLAUDE_CODE_REMOTE:-}\" != \"true\" ]; then python3 \"$CLAUDE_PROJECT_DIR/scripts/v8_startup.py\" startup || [ $? -eq 3 ]; fi"
+          }
+        ]
+      }
+    ]
+  }
+}

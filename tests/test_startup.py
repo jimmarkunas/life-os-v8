@@ -16,7 +16,9 @@ def write_reads(directory, statuses=None, revisions=None, facts=True, skip_files
     revisions = revisions or {}
     sources = []
     for name in startup.REQUIRED_SOURCES:
-        entry = {"name": name, "status": statuses.get(name, "read"), "revision": revisions.get(name, "r1"), "file": name + ".txt"}
+        revision = revisions.get(name, "r1")
+        entry = {"name": name, "status": statuses.get(name, "read"), "revision": revision,
+                 "current_revision": revision, "file": name + ".txt"}
         if name in excerpts:
             entry["excerpt"] = True
         if entry["status"] == "denied":
@@ -242,6 +244,43 @@ class CheckpointTests(unittest.TestCase):
         a = startup.checkpoint_id("CASE-1", "decision", "Title")
         self.assertEqual(a, startup.checkpoint_id(" case-1", "DECISION", "title "))
         self.assertNotEqual(a, startup.checkpoint_id("CASE-2", "decision", "Title"))
+
+    def test_fresh_reads_recover_checkpoint_from_current_canonical_source_without_local_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            reads = Path(directory) / "reads"
+            reads.mkdir()
+            write_reads(reads)
+            _, entry = startup.prepare_checkpoint(self.args(), Path(directory) / "local-prepared")
+            jira_source = reads / "jira_package.txt"
+            jira_source.write_text("verified Jira comment\n" + startup.render_entry(entry) + "\n", encoding="utf-8")
+            recovered = startup.last_checkpoint(reads)
+            self.assertEqual(recovered["id"], entry["id"])
+            self.assertEqual(recovered["source"]["name"], "jira_package")
+            self.assertEqual(recovered["source"]["revision"], "r1")
+            self.assertFalse((Path(directory) / ".v8" / "checkpoints").exists())
+
+    def test_stale_canonical_source_cannot_supply_last_checkpoint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            reads = Path(directory) / "reads"
+            reads.mkdir()
+            write_reads(reads)
+            _, entry = startup.prepare_checkpoint(self.args(), Path(directory) / "local-prepared")
+            (reads / "jira_package.txt").write_text(startup.render_entry(entry), encoding="utf-8")
+            manifest_path = reads / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            source = next(item for item in manifest["sources"] if item["name"] == "jira_package")
+            source["current_revision"] = "r2"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            self.assertIsNone(startup.last_checkpoint(reads))
+
+    def test_local_prepared_checkpoint_is_not_authoritative(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            reads = root / "reads"
+            reads.mkdir()
+            write_reads(reads)
+            startup.prepare_checkpoint(self.args(), root / ".v8" / "checkpoints")
+            self.assertIsNone(startup.last_checkpoint(reads))
 
 
 class InstructionFileTests(unittest.TestCase):

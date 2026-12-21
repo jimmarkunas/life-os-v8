@@ -186,13 +186,61 @@ def check_source(name, entry, reads):
     return row
 
 
-def last_checkpoint():
-    files = sorted((STATE / "checkpoints").glob("*.json"), key=lambda p: p.stat().st_mtime) if (STATE / "checkpoints").is_dir() else []
-    if not files:
-        return None
-    entry = json.loads(files[-1].read_text(encoding="utf-8"))
-    return {"id": entry["id"], "revision": entry["revision"], "case": entry["case"], "kind": entry["kind"],
-            "sha256": entry["sha256"], "updated": entry["updated"], "source": "local prepared entry"}
+def canonical_checkpoints(reads):
+    """Find checkpoint records embedded in current source reads, never in local prepared state."""
+    try:
+        manifest = json.loads((reads / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return []
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("sources"), list):
+        return []
+    counts = {}
+    for item in manifest["sources"]:
+        if isinstance(item, dict) and item.get("name"):
+            counts[str(item["name"])] = counts.get(str(item["name"]), 0) + 1
+    records = []
+    for source in manifest["sources"]:
+        if (not isinstance(source, dict) or source.get("name") not in REQUIRED_SOURCES
+                or counts.get(str(source.get("name"))) != 1 or source.get("status") != "read"):
+            continue
+        revision = source.get("revision")
+        if not revision or not source.get("current_revision") or source["current_revision"] != revision:
+            continue
+        path = (reads / str(source.get("file", ""))).resolve()
+        if reads.resolve() not in path.parents or not path.is_file():
+            continue
+        try:
+            content = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+        for line in content.splitlines():
+            if len(line) > 32768 or not (line.startswith("<!-- checkpoint-data:") and line.endswith(" -->")):
+                continue
+            try:
+                entry = json.loads(line[len("<!-- checkpoint-data:"):-len(" -->")])
+            except ValueError:
+                continue
+            if not isinstance(entry, dict) or entry.get("schema") != "v8.checkpoint.1":
+                continue
+            if entry.get("kind") not in KINDS or not isinstance(entry.get("revision"), int) or entry["revision"] < 1:
+                continue
+            if entry.get("id") != checkpoint_id(entry.get("case", ""), entry.get("kind", ""), entry.get("title", "")):
+                continue
+            if any(not isinstance(entry.get(field), str) for field in ("case", "title") + CHECKPOINT_FIELDS):
+                continue
+            if not isinstance(entry.get("updated"), str):
+                continue
+            records.append({"id": entry["id"], "revision": entry["revision"], "case": entry["case"],
+                            "kind": entry["kind"], "sha256": hashlib.sha256(json.dumps(entry, sort_keys=True).encode("utf-8")).hexdigest(),
+                            "updated": entry["updated"],
+                            "source": {"name": source.get("name"), "revision": revision, "sha256": sha256_file(path)}})
+    return sorted(records, key=lambda item: (item["updated"], item["id"]))
+
+
+def last_checkpoint(reads):
+    """Return the newest checkpoint in current connector-saved source material."""
+    records = canonical_checkpoints(reads)
+    return records[-1] if records else None
 
 
 def build_receipt(reads, chain, registry):
@@ -220,7 +268,7 @@ def build_receipt(reads, chain, registry):
     for key in REQUIRED_FACTS:
         if not facts.get(key):
             missing.append({"item": f"fact:{key}", "why": "not provided from a read source"})
-    checkpoint = last_checkpoint()
+    checkpoint = last_checkpoint(reads)
     receipt = {
         "schema": SCHEMA,
         "created": now(),
@@ -378,7 +426,9 @@ def prepare_checkpoint(args, store=None):
 
 def render_entry(entry):
     """The block the agent writes into the existing Notion V8 page or Jira. The marker line is how a retry finds and replaces it."""
+    payload = dict(entry, schema="v8.checkpoint.1")
     lines = [f"<!-- checkpoint:{entry['id']} -->",
+             "<!-- checkpoint-data:" + json.dumps(payload, sort_keys=True, separators=(",", ":")) + " -->",
              f"Checkpoint {entry['id']} (revision {entry['revision']}) - {entry['kind']} - {entry['case']} - {entry['title']}"]
     for field in CHECKPOINT_FIELDS:
         lines.append(f"{field.capitalize()}: {entry[field]}")

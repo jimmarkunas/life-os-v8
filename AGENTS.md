@@ -9,7 +9,7 @@ Scope: this repository only. The V7 repositories are read-only references.
 - Your identity comes from the receipt (live window registry), never from a file. Sign shared posts (Jira, Buzz, PRs) with that name.
 - Read the required sources with your own connectors and save them under .v8/reads/ as described in docs/startup-receipt.md: the V8 Notion specification (current roadmap and continuity addendum), your role page, the Buzz capabilities revisions, and the current package ticket in the V8 Jira project. Then run the startup command again.
 - If a required source is missing, stale or denied, the receipt names it and consequential work (merge, deploy, credential use, scope or access change) is withheld. Unrelated work stays possible. Never say a source was read when it was not.
-- Immediately before a consequential action, run `python3 scripts/v8_startup.py gate --action <merge|deploy|credential-use|scope-change|access-change>`. If blocked, refresh the named source with startup and repeat the gate. The gate does not execute the action.
+- Immediately before a consequential action, run `python3 scripts/v8_startup.py gate --action <merge|deploy|credential-use|scope-change|access-change>`. If blocked, read the named source again, run startup again and repeat the gate. The gate does not execute the action.
 - Local machine-specific command forms may live in AGENTS.local.md (not committed). It never holds identity or rules.
 
 ## Rules

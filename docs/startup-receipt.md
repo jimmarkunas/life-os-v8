@@ -25,7 +25,8 @@ Set `excerpt: true` on a source whose saved content is only the relevant excerpt
 `excerpt`; absent coverage metadata is `unspecified` and is never promoted to a full read.
 
 A source counts as read only if its content file exists, is not empty and a revision is recorded. Otherwise it is
-`missing`, `denied`, `unavailable` or `stale` (read revision differs from `current_revision`).
+`missing`, `denied`, `unavailable` or `stale` (read revision differs from `current_revision`). A required source listed
+more than once is `missing`.
 
 ## Output: `.v8/receipts/latest.json`
 
@@ -55,8 +56,15 @@ python3 scripts/v8_startup.py gate --action merge
 The supported consequential action labels are `merge`, `deploy`, `credential-use`, `scope-change` and `access-change`.
 The gate compares the latest receipt with the current manifest, required source revisions and saved-content hashes.
 It prints `allowed` with the receipt hash only when identity, project, every required source and each required fact still
-match. A stale, conflicting, missing or denied item prints `blocked` and the exact source or fact to refresh. Refresh
-with `startup`, then repeat the gate. `--action unrelated` stays allowed without requiring a receipt.
+match, and only when the process running the gate resolves to the same agent, surface and git project as the receipt.
+A stale, conflicting, missing or denied item prints `blocked` and the exact source or fact to refresh. Read that source
+again, run `startup`, then repeat the gate. `--action unrelated` stays allowed without requiring a receipt.
+
+The gate has no network access and cannot fetch live canon, so age stands in for a live check: the receipt and each
+saved content file must be at most 60 minutes old (`MAX_AGE_SECONDS`). Running `startup` again does not renew an old
+read. A change to canon inside that window is seen only if the new revision is recorded in the manifest.
+
+A session with no window registry record, such as a cloud session, has no verified identity and stays blocked.
 
 The gate is read-only: it does not execute an action or add a record, so retrying it cannot duplicate execution or
 receipts. Retrieved source text is hashed, never interpreted as instructions. Receipt authority is fixed: `v8_spec`

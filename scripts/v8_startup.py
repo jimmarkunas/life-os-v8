@@ -38,10 +38,23 @@ AUTHORITY = {
 GATE_ACTIONS = ("merge", "deploy", "credential-use", "scope-change", "access-change", "unrelated")
 KINDS = ("decision", "completed", "scope", "blocker", "handoff")
 CHECKPOINT_FIELDS = ("wording", "rationale", "conditions", "evidence", "next")
+# The gate cannot fetch live canon, so a receipt and the saved reads behind it expire.
+MAX_AGE_SECONDS = 3600
+TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 
 def now():
-    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.datetime.now(datetime.timezone.utc).strftime(TIME_FORMAT)
+
+
+def fresh(stamp):
+    """True when a UTC stamp is at most MAX_AGE_SECONDS old and not from the future (one minute of skew)."""
+    try:
+        then = datetime.datetime.strptime(str(stamp), TIME_FORMAT).replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return False
+    age = (datetime.datetime.now(datetime.timezone.utc) - then).total_seconds()
+    return -60 <= age <= MAX_AGE_SECONDS
 
 
 def sha256_file(path):
@@ -61,16 +74,30 @@ def write_json(path, data):
 
 # ---- identity: the live window registry, never a tracked file -------------------------------------------
 
+def proc_parent(pid):
+    """Parent process id from /proc (Linux), or 0 when it cannot be read."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        return int(stat.rsplit(")", 1)[1].split()[1])
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
 def ancestors(pid=None, limit=40):
-    """Process ids from this process up to the top, through libproc (no ps)."""
+    """Process ids from this process up to the top, through libproc on macOS and /proc elsewhere (no ps)."""
+    current = pid or os.getpid()
+    chain = []
+    if sys.platform != "darwin":
+        while current > 1 and len(chain) < limit:
+            chain.append(current)
+            current = proc_parent(current)
+        return chain
     lib = ctypes.CDLL(ctypes.util.find_library("proc"))
 
     class BsdInfo(ctypes.Structure):
         _fields_ = [("flags", ctypes.c_uint32), ("status", ctypes.c_uint32), ("xstatus", ctypes.c_uint32),
                     ("pid", ctypes.c_uint32), ("ppid", ctypes.c_uint32), ("pad", ctypes.c_char * 116)]
 
-    chain = []
-    current = pid or os.getpid()
     while current > 1 and len(chain) < limit:
         chain.append(current)
         info = BsdInfo()
@@ -205,7 +232,11 @@ def build_receipt(reads, chain, registry):
         except ValueError:
             manifest = {}
     entries = {item.get("name"): item for item in manifest.get("sources", []) if isinstance(item, dict)}
+    listed = [item.get("name") for item in manifest.get("sources", []) if isinstance(item, dict)]
     sources = [check_source(name, entries.get(name), reads) for name in REQUIRED_SOURCES]
+    for row in sources:
+        if listed.count(row["name"]) > 1:
+            row.update(status="missing", note="listed more than once in the reads manifest")
     facts = manifest.get("facts") if isinstance(manifest.get("facts"), dict) else {}
     name, surface = resolve_identity(chain, registry, os.environ.get("CODEX_THREAD_ID", ""), thread_registry_dir())
     project = git_project()
@@ -266,7 +297,7 @@ def cmd_startup(args):
 
 
 def evaluate_gate(action, reads=None, receipt_path=None):
-    """Validate current source revisions and hashes without executing or recording an action."""
+    """Validate the live agent, project, source revisions, hashes and age without executing or recording an action."""
     if action not in GATE_ACTIONS:
         raise ValueError("unsupported action")
     result = {"action": action, "decision": "allowed", "refresh": [], "receipt_sha256": None}
@@ -293,6 +324,13 @@ def evaluate_gate(action, reads=None, receipt_path=None):
         refresh.add("identity")
     if receipt.get("project") != "life-os-v8":
         refresh.add("project")
+    live = resolve_identity(ancestors(), registry_dir(), os.environ.get("CODEX_THREAD_ID", ""), thread_registry_dir())
+    if not all(live) or live != (identity.get("agent"), identity.get("surface")):
+        refresh.add("identity")
+    if git_project() != receipt.get("project"):
+        refresh.add("project")
+    if not fresh(receipt.get("created")):
+        refresh.add("receipt")
     if receipt.get("consequential_work") != "allowed":
         missing = receipt.get("missing") if isinstance(receipt.get("missing"), list) else []
         for item in missing:
@@ -323,7 +361,7 @@ def evaluate_gate(action, reads=None, receipt_path=None):
             continue
         current = check_source(name, entries[0], reads)
         old = old_by_name.get(name, {})
-        if (current["status"] != "read" or old.get("status") != "read"
+        if (current["status"] != "read" or old.get("status") != "read" or not fresh(current.get("read_at"))
                 or current.get("revision") != old.get("revision")
                 or current.get("sha256") != old.get("sha256")
                 or current.get("coverage") != old.get("coverage")):

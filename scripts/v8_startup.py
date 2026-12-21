@@ -241,6 +241,7 @@ def canonical_checkpoints(reads):
         except (OSError, UnicodeError):
             continue
         for line in content.splitlines():
+            line = line.rstrip()
             if len(line) > 32768 or not (line.startswith("<!-- checkpoint-data:") and line.endswith(" -->")):
                 continue
             try:

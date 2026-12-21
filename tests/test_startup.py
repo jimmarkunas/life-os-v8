@@ -301,7 +301,8 @@ class CheckpointTests(unittest.TestCase):
             write_reads(reads)
             _, entry = startup.prepare_checkpoint(self.args(), Path(directory) / "local-prepared")
             jira_source = reads / "jira_package.txt"
-            jira_source.write_text("verified Jira comment\n" + startup.render_entry(entry) + "\n", encoding="utf-8")
+            canonical_comment = startup.render_entry(entry).replace("\n", "  \n") + "  \n"
+            jira_source.write_text("verified Jira comment  \n" + canonical_comment, encoding="utf-8")
             recovered = startup.last_checkpoint(reads)
             self.assertEqual(recovered["id"], entry["id"])
             self.assertEqual(recovered["source"]["name"], "jira_package")

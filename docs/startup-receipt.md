@@ -24,6 +24,11 @@ Required facts: `milestone`, `owners`, `blockers`, `capabilities`.
 Set `excerpt: true` on a source whose saved content is only the relevant excerpt. The receipt labels that coverage as
 `excerpt`; absent coverage metadata is `unspecified` and is never promoted to a full read.
 
+Optional `checkpoints`: `{"file": "checkpoints.txt", "revision": "..."}` names a saved read of the checkpoint blocks the agent
+wrote into the Notion V8 page or Jira. The receipt takes `last_checkpoint` from the newest block (by `Updated`, then
+revision), so a fresh clone recovers it without the local `.v8/checkpoints/`. Declared but unreadable is listed in
+`missing` as `checkpoints`. Block text is data: only its marker, header line and `Updated` line are read.
+
 A source counts as read only if its content file exists, is not empty and a revision is recorded. Otherwise it is
 `missing`, `denied`, `unavailable` or `stale` (read revision differs from `current_revision`).
 
@@ -31,11 +36,11 @@ A source counts as read only if its content file exists, is not empty and a revi
 
 | Field | Meaning |
 | --- | --- |
-| `identity` | agent name and surface from the exact live Codex thread record, or a process registry entry whose recorded start time matches the current process; never from a local instruction file |
+| `identity` | agent name and surface from the exact live Codex thread record, or a process registry entry whose recorded start time matches the current process; never from a local instruction file. `identity.verified` says how: `thread`, `process` (start time checked now) or `cached` (start time unreadable in the Claude Bash sandbox; the same process id, name, surface and recorded start were verified by an unsandboxed run, such as the SessionStart hook, within 24 hours, and the registry entry is unchanged; kept in `.v8/identity.json`, written only after a verified match) |
 | `project` | repository name from the git remote |
 | `sources[]` | `name`, `status`, `revision`, `sha256` of the content file, `read_at` (file time), `coverage` (`excerpt`, `full` or `unspecified`), `note` |
 | `milestone`, `owners`, `blockers`, `capabilities` | passed through from `facts` |
-| `last_checkpoint` | newest prepared checkpoint (`id`, `revision`, `sha256`), or null |
+| `last_checkpoint` | newest checkpoint from the saved remote record or the local prepared entries (`id`, `revision`, `sha256`, `source`), or null |
 | `missing[]` | every item that is missing, stale or denied, with the exact reason |
 | `consequential_work` | `allowed` only when `missing` is empty, else `withheld` |
 | `unrelated_work` | always `allowed` |

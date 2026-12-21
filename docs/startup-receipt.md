@@ -37,7 +37,7 @@ more than once is `missing`.
 | `project` | repository name from the git remote |
 | `sources[]` | `name`, `status`, `revision`, `sha256` of the content file, `read_at` (file time), `coverage` (`excerpt`, `full` or `unspecified`), `note` |
 | `milestone`, `owners`, `blockers`, `capabilities` | passed through from `facts` |
-| `last_checkpoint` | newest prepared checkpoint (`id`, `revision`, `sha256`), or null |
+| `last_checkpoint` | newest checkpoint marker found in a current, revision-matched saved connector source (`id`, `revision`, `sha256`, source name/revision/hash), or null |
 | `missing[]` | every item that is missing, stale or denied, with the exact reason |
 | `consequential_work` | `allowed` only when `missing` is empty, else `withheld` |
 | `unrelated_work` | always `allowed` |
@@ -81,6 +81,9 @@ local gate does not replace GitHub protection.
 
 The id is stable: `ckpt-` plus a hash of case, kind and title, unless `--id` is given. The command keeps one local
 prepared entry per id in `.v8/checkpoints/` and reports `created`, `updated` (content changed, revision + 1) or
-`unchanged` (a retry). It prints a block that starts with `<!-- checkpoint:ID -->`. The agent writes that block into
-the existing Notion V8 page or Jira, replacing the block with the same marker if one exists. The authoritative record
-stays there; the local entry is only a prepared copy.
+`unchanged` (a retry). It prints a human-readable block and a compact JSON `checkpoint-data` marker. The agent writes
+both markers into the existing Notion V8 page or Jira, replacing the block with the same marker if one exists.
+Startup recovers only a well-formed checkpoint marker from connector-saved content whose source is currently read at
+the recorded revision; local `.v8/checkpoints/` files are never treated as authoritative recovery evidence. A stale,
+denied or absent source yields no recovered checkpoint. The connector read and source revision remain the evidence
+boundary; the script does not fetch Jira or Notion and has no credentials.

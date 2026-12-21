@@ -25,9 +25,17 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / ".v8"
-SCHEMA = "v8.startup.receipt.1"
+SCHEMA = "v8.startup.receipt.2"
 REQUIRED_SOURCES = ("v8_spec", "role_page", "agent_bootstrap", "memory_md", "jira_package")
 REQUIRED_FACTS = ("milestone", "owners", "blockers", "capabilities")
+AUTHORITY = {
+    "identity": "verified_runtime_record",
+    "role": "role_page",
+    "policy": "v8_spec",
+    "memory": "context_only",
+    "local_instruction_files": "non_authoritative",
+}
+GATE_ACTIONS = ("merge", "deploy", "credential-use", "scope-change", "access-change", "unrelated")
 KINDS = ("decision", "completed", "scope", "blocker", "handoff")
 CHECKPOINT_FIELDS = ("wording", "rationale", "conditions", "evidence", "next")
 
@@ -217,6 +225,7 @@ def build_receipt(reads, chain, registry):
         "schema": SCHEMA,
         "created": now(),
         "identity": {"agent": name or None, "surface": surface or None, "from": "live window registry"},
+        "authority": dict(AUTHORITY),
         "project": project or None,
         "sources": sources,
         "milestone": facts.get("milestone"),
@@ -254,6 +263,90 @@ def cmd_startup(args):
     write_json(STATE / "receipts" / "latest.json", receipt)
     print(summary(receipt))
     return 0 if receipt["consequential_work"] == "allowed" else 3
+
+
+def evaluate_gate(action, reads=None, receipt_path=None):
+    """Validate current source revisions and hashes without executing or recording an action."""
+    if action not in GATE_ACTIONS:
+        raise ValueError("unsupported action")
+    result = {"action": action, "decision": "allowed", "refresh": [], "receipt_sha256": None}
+    if action == "unrelated":
+        result["reason"] = "unrelated action is outside the consequential gate"
+        return result
+    reads = reads or STATE / "reads"
+    receipt_path = receipt_path or STATE / "receipts" / "latest.json"
+    try:
+        raw = receipt_path.read_bytes()
+        receipt = json.loads(raw.decode("utf-8"))
+        result["receipt_sha256"] = hashlib.sha256(raw).hexdigest()
+    except (OSError, ValueError, UnicodeError):
+        result.update(decision="blocked", refresh=["receipt"])
+        return result
+    if not isinstance(receipt, dict):
+        result.update(decision="blocked", refresh=["receipt"])
+        return result
+    refresh = set()
+    if receipt.get("schema") != SCHEMA or receipt.get("authority") != AUTHORITY:
+        refresh.add("receipt")
+    identity = receipt.get("identity") if isinstance(receipt.get("identity"), dict) else {}
+    if not identity.get("agent") or not identity.get("surface"):
+        refresh.add("identity")
+    if receipt.get("project") != "life-os-v8":
+        refresh.add("project")
+    if receipt.get("consequential_work") != "allowed":
+        missing = receipt.get("missing") if isinstance(receipt.get("missing"), list) else []
+        for item in missing:
+            if isinstance(item, dict) and item.get("item"):
+                refresh.add(str(item["item"]))
+        if not missing:
+            refresh.add("receipt")
+    try:
+        manifest = json.loads((reads / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        result.update(decision="blocked", refresh=["source:manifest"])
+        return result
+    source_entries = manifest.get("sources") if isinstance(manifest, dict) else None
+    if not isinstance(source_entries, list):
+        result.update(decision="blocked", refresh=["source:manifest"])
+        return result
+    by_name = {}
+    for entry in source_entries:
+        if not isinstance(entry, dict) or not entry.get("name"):
+            continue
+        by_name.setdefault(str(entry["name"]), []).append(entry)
+    receipt_rows = receipt.get("sources") if isinstance(receipt.get("sources"), list) else []
+    old_by_name = {row.get("name"): row for row in receipt_rows if isinstance(row, dict)}
+    for name in REQUIRED_SOURCES:
+        entries = by_name.get(name, [])
+        if len(entries) != 1:
+            refresh.add("source:" + name)
+            continue
+        current = check_source(name, entries[0], reads)
+        old = old_by_name.get(name, {})
+        if (current["status"] != "read" or old.get("status") != "read"
+                or current.get("revision") != old.get("revision")
+                or current.get("sha256") != old.get("sha256")
+                or current.get("coverage") != old.get("coverage")):
+            refresh.add("source:" + name)
+    facts = manifest.get("facts") if isinstance(manifest.get("facts"), dict) else {}
+    for key in REQUIRED_FACTS:
+        if not facts.get(key) or facts.get(key) != receipt.get(key):
+            refresh.add("fact:" + key)
+    if refresh:
+        result.update(decision="blocked", refresh=sorted(refresh))
+    return result
+
+
+def cmd_gate(args):
+    result = evaluate_gate(args.action)
+    print(f"action={result['action']} decision={result['decision']}")
+    if result["receipt_sha256"]:
+        print("receipt_sha256=" + result["receipt_sha256"])
+    for item in result["refresh"]:
+        print("refresh=" + item)
+    if result.get("reason"):
+        print("reason=" + result["reason"])
+    return 0 if result["decision"] == "allowed" else 4
 
 
 # ---- checkpoint ------------------------------------------------------------------------------------------
@@ -305,6 +398,9 @@ def parser():
     start = sub.add_parser("startup")
     start.add_argument("--reads")
     start.set_defaults(run=cmd_startup)
+    gate = sub.add_parser("gate")
+    gate.add_argument("--action", required=True, choices=GATE_ACTIONS)
+    gate.set_defaults(run=cmd_gate)
     check = sub.add_parser("checkpoint")
     check.add_argument("--case", required=True)
     check.add_argument("--kind", required=True, choices=KINDS)

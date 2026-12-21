@@ -1,6 +1,6 @@
 # Startup receipt and checkpoint format
 
-Schema `v8.startup.receipt.1`. Scripts have no Notion, Jira or credential access. The agent reads sources with its
+Schema `v8.startup.receipt.2`. Scripts have no Notion, Jira or credential access. The agent reads sources with its
 own connectors; `scripts/v8_startup.py` records, hashes and validates what was read. Everything lives under the
 git-ignored `.v8/` folder.
 
@@ -32,6 +32,7 @@ A source counts as read only if its content file exists, is not empty and a revi
 | Field | Meaning |
 | --- | --- |
 | `identity` | agent name and surface from the exact live Codex thread record, or a process registry entry whose recorded start time matches the current process; never from a local instruction file |
+| `authority` | fixed precedence: verified runtime identity, `role_page` for role, `v8_spec` for policy, memory as context only, local instruction files non-authoritative |
 | `project` | repository name from the git remote |
 | `sources[]` | `name`, `status`, `revision`, `sha256` of the content file, `read_at` (file time), `coverage` (`excerpt`, `full` or `unspecified`), `note` |
 | `milestone`, `owners`, `blockers`, `capabilities` | passed through from `facts` |
@@ -42,6 +43,29 @@ A source counts as read only if its content file exists, is not empty and a revi
 | `elapsed_ms` | time to build the receipt |
 
 The receipt holds hashes and revisions, never source content. Exit code is 0 when consequential work is allowed, 3 when withheld.
+
+## Consequential action gate
+
+Run one local gate immediately before a consequential action:
+
+```sh
+python3 scripts/v8_startup.py gate --action merge
+```
+
+The supported consequential action labels are `merge`, `deploy`, `credential-use`, `scope-change` and `access-change`.
+The gate compares the latest receipt with the current manifest, required source revisions and saved-content hashes.
+It prints `allowed` with the receipt hash only when identity, project, every required source and each required fact still
+match. A stale, conflicting, missing or denied item prints `blocked` and the exact source or fact to refresh. Refresh
+with `startup`, then repeat the gate. `--action unrelated` stays allowed without requiring a receipt.
+
+The gate is read-only: it does not execute an action or add a record, so retrying it cannot duplicate execution or
+receipts. Retrieved source text is hashed, never interpreted as instructions. Receipt authority is fixed: `v8_spec`
+controls policy, `role_page` controls role, the live runtime record controls identity, and memory is context only.
+Local files such as `AGENTS.local.md` and `CLAUDE.local.md` are not inputs and cannot override those fields.
+
+This local gate enforces freshness only when the operator runs it before the action. GitHub branch protection enforces
+the repository's required CI checks and protected-branch rules. GitHub does not evaluate this local receipt, and the
+local gate does not replace GitHub protection.
 
 ## Checkpoint
 

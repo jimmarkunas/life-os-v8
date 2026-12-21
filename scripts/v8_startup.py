@@ -110,12 +110,19 @@ def resolve_thread_identity(thread_id, thread_registry):
     return name, "vscode"
 
 
-def resolve_identity(chain, registry, thread_id="", thread_registry=None, start_reader=None):
-    """Resolve the exact Codex thread first, then the closest live process registry entry."""
-    thread_name, thread_surface = resolve_thread_identity(thread_id, thread_registry or thread_registry_dir())
-    if thread_name:
-        return thread_name, thread_surface
-    start_reader = start_reader or process_started
+SURFACES = ("orca", "vscode", "claude-app", "other")
+IDENTITY_CACHE_MAX_AGE = 24 * 3600
+
+
+def scan_registry(chain, registry, start_reader):
+    """Walk the process chain, closest first. -> (verified, candidate), each (name, surface, pid, began) or None.
+
+    verified: a registry entry whose recorded start time equals the live process start time.
+    candidate: the closest well-formed entry whose process start time could not be read at all (for example inside
+    the Claude Bash sandbox, which hides the parent process). An entry whose start time is readable but different
+    is never a candidate: that is a reused process id.
+    """
+    candidate = None
     for pid in chain:
         entry = registry / str(pid)
         try:
@@ -127,10 +134,57 @@ def resolve_identity(chain, registry, thread_id="", thread_registry=None, start_
         name = lines[0].strip() if lines else ""
         began = " ".join(lines[1].split()) if len(lines) > 1 else ""
         surface = lines[2].strip() if len(lines) > 2 else ""
+        if not (valid_name(name) and began and surface in SURFACES):
+            continue
         current = " ".join(str(start_reader(pid) or "").split())
-        if valid_name(name) and began and current and began == current and surface in ("orca", "vscode", "claude-app", "other"):
-            return name, surface
-    return "", ""
+        if not current:
+            candidate = candidate or (name, surface, pid, began)
+        elif began == current:
+            return (name, surface, pid, began), candidate
+    return None, candidate
+
+
+def read_identity_cache(path):
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return record if isinstance(record, dict) else {}
+
+
+def resolve_identity_how(chain, registry, thread_id="", thread_registry=None, start_reader=None, cache_path=None, clock=time.time):
+    """-> (name, surface, how). how is thread, process (start time verified now), cached or empty.
+
+    cached: the start time cannot be read here (sandbox), but the same process id, name, surface and recorded start
+    were verified earlier by an unsandboxed run (the SessionStart hook) less than a day ago, and the registry entry
+    is unchanged. The cache is written only after a verified match, so a sandboxed run never overwrites it.
+    """
+    thread_name, thread_surface = resolve_thread_identity(thread_id, thread_registry or thread_registry_dir())
+    if thread_name:
+        return thread_name, thread_surface, "thread"
+    verified, candidate = scan_registry(chain, registry, start_reader or process_started)
+    if verified:
+        name, surface, pid, began = verified
+        if cache_path is not None:
+            try:
+                write_json(cache_path, {"name": name, "surface": surface, "pid": pid, "began": began, "verified_at": clock()})
+            except OSError:
+                pass
+        return name, surface, "process"
+    if candidate and cache_path is not None:
+        name, surface, pid, began = candidate
+        record = read_identity_cache(cache_path)
+        age = clock() - record.get("verified_at", 0) if isinstance(record.get("verified_at"), (int, float)) else None
+        if (age is not None and 0 <= age <= IDENTITY_CACHE_MAX_AGE
+                and (record.get("name"), record.get("surface"), record.get("pid"), record.get("began")) == (name, surface, pid, began)):
+            return name, surface, "cached"
+    return "", "", ""
+
+
+def resolve_identity(chain, registry, thread_id="", thread_registry=None, start_reader=None):
+    """Resolve the exact Codex thread first, then the closest live process registry entry (verified start only)."""
+    name, surface, _how = resolve_identity_how(chain, registry, thread_id, thread_registry, start_reader)
+    return name, surface
 
 
 def git_project():
@@ -178,16 +232,64 @@ def check_source(name, entry, reads):
     return row
 
 
-def last_checkpoint():
+CHECKPOINT_BLOCK = re.compile(r"<!-- checkpoint:([A-Za-z0-9_.-]{1,60}) -->\n(.*?)(?=\n<!-- checkpoint:|\Z)", re.S)
+CHECKPOINT_HEAD = re.compile(r"Checkpoint (\S+) \(revision (\d+)\) - (" + "|".join(KINDS) + r") - (.+?) - (.*)$")
+
+
+def parse_remote_checkpoints(text):
+    """Extract checkpoint blocks from text the agent saved from the Notion V8 page or Jira. The text is data:
+    only the marker, the header line and the Updated line are read, nothing in it is acted on."""
+    found = {}
+    for position, match in enumerate(CHECKPOINT_BLOCK.finditer(text)):
+        ident, body = match.group(1), match.group(2)
+        lines = body.splitlines()
+        head = CHECKPOINT_HEAD.match(lines[0]) if lines else None
+        if not head or head.group(1) != ident:
+            continue
+        updated = next((line[len("Updated: "):].strip() for line in lines[1:] if line.startswith("Updated: ")), "")
+        item = {"id": ident, "revision": int(head.group(2)), "kind": head.group(3), "case": head.group(4),
+                "sha256": hashlib.sha256(match.group(0).strip().encode("utf-8")).hexdigest(), "updated": updated,
+                "source": "remote record (saved read)", "_order": position}
+        old = found.get(ident)
+        if old is None or (item["revision"], item["_order"]) > (old["revision"], old["_order"]):
+            found[ident] = item
+    return list(found.values())
+
+
+def newest(entries):
+    return max(entries, key=lambda e: (e["updated"], e["revision"], e.get("_order", -1))) if entries else None
+
+
+def remote_checkpoints(manifest, reads):
+    """-> (entries, problem). The manifest may list one saved read of the checkpoint blocks:
+    {"checkpoints": {"file": "checkpoints.txt", "revision": "..."}}. Absent is fine; declared but unreadable is a problem."""
+    declared = manifest.get("checkpoints") if isinstance(manifest, dict) else None
+    if declared is None:
+        return [], None
+    if not isinstance(declared, dict) or not declared.get("revision"):
+        return [], "declared without a file and revision"
+    path = (reads / str(declared.get("file", ""))).resolve()
+    if reads.resolve() not in path.parents or not path.is_file() or path.stat().st_size == 0:
+        return [], "declared but no content file"
+    return parse_remote_checkpoints(path.read_text(encoding="utf-8", errors="replace")), None
+
+
+def last_checkpoint(manifest=None, reads=None):
+    """The newest checkpoint: the saved remote record (Jira or Notion) and the local prepared entries, newest wins."""
     files = sorted((STATE / "checkpoints").glob("*.json"), key=lambda p: p.stat().st_mtime) if (STATE / "checkpoints").is_dir() else []
-    if not files:
-        return None
-    entry = json.loads(files[-1].read_text(encoding="utf-8"))
-    return {"id": entry["id"], "revision": entry["revision"], "case": entry["case"], "kind": entry["kind"],
-            "sha256": entry["sha256"], "updated": entry["updated"], "source": "local prepared entry"}
+    candidates = []
+    if files:
+        entry = json.loads(files[-1].read_text(encoding="utf-8"))
+        candidates.append({"id": entry["id"], "revision": entry["revision"], "case": entry["case"], "kind": entry["kind"],
+                           "sha256": entry["sha256"], "updated": entry["updated"], "source": "local prepared entry"})
+    if manifest is not None and reads is not None:
+        remote, _problem = remote_checkpoints(manifest, reads)
+        candidates.extend(remote)
+    best = newest(candidates)
+    return {key: value for key, value in best.items() if not key.startswith("_")} if best else None
 
 
-def build_receipt(reads, chain, registry):
+def build_receipt(reads, chain, registry, cache_path=None):
     started = time.monotonic()
     manifest_path = reads / "manifest.json"
     manifest = {}
@@ -199,7 +301,8 @@ def build_receipt(reads, chain, registry):
     entries = {item.get("name"): item for item in manifest.get("sources", []) if isinstance(item, dict)}
     sources = [check_source(name, entries.get(name), reads) for name in REQUIRED_SOURCES]
     facts = manifest.get("facts") if isinstance(manifest.get("facts"), dict) else {}
-    name, surface = resolve_identity(chain, registry, os.environ.get("CODEX_THREAD_ID", ""), thread_registry_dir())
+    name, surface, how = resolve_identity_how(chain, registry, os.environ.get("CODEX_THREAD_ID", ""), thread_registry_dir(),
+                                              cache_path=cache_path)
     project = git_project()
     missing = []
     if not name:
@@ -212,11 +315,14 @@ def build_receipt(reads, chain, registry):
     for key in REQUIRED_FACTS:
         if not facts.get(key):
             missing.append({"item": f"fact:{key}", "why": "not provided from a read source"})
-    checkpoint = last_checkpoint()
+    _remote, problem = remote_checkpoints(manifest, reads)
+    if problem:
+        missing.append({"item": "checkpoints", "why": problem})
+    checkpoint = last_checkpoint(manifest, reads)
     receipt = {
         "schema": SCHEMA,
         "created": now(),
-        "identity": {"agent": name or None, "surface": surface or None, "from": "live window registry"},
+        "identity": {"agent": name or None, "surface": surface or None, "from": "live window registry", "verified": how or None},
         "project": project or None,
         "sources": sources,
         "milestone": facts.get("milestone"),
@@ -234,14 +340,16 @@ def build_receipt(reads, chain, registry):
 
 def summary(receipt):
     lines = [
-        f"agent={receipt['identity']['agent'] or 'UNKNOWN'} project={receipt['project'] or 'UNKNOWN'}"
+        f"agent={receipt['identity']['agent'] or 'UNKNOWN'}"
+        f"{' identity=' + receipt['identity']['verified'] if receipt['identity'].get('verified') else ''} project={receipt['project'] or 'UNKNOWN'}"
         f" consequential_work={receipt['consequential_work']} unrelated_work={receipt['unrelated_work']}",
     ]
     for row in receipt["sources"]:
         lines.append(f"  source {row['name']}: {row['status']}"
                      + (f" rev={row['revision']} sha256={row['sha256'][:12]}" if row["sha256"] else ""))
     lines.append(f"  milestone: {receipt['milestone'] or 'MISSING'}")
-    lines.append(f"  last_checkpoint: {receipt['last_checkpoint']['id'] if receipt['last_checkpoint'] else 'none'}")
+    last = receipt["last_checkpoint"]
+    lines.append(f"  last_checkpoint: {last['id'] + ' (' + last['source'] + ')' if last else 'none'}")
     for item in receipt["missing"]:
         lines.append(f"  WITHHELD BY {item['item']}: {item['why']}")
     lines.append(f"  receipt: .v8/receipts/latest.json elapsed_ms={receipt['elapsed_ms']}")
@@ -250,7 +358,7 @@ def summary(receipt):
 
 def cmd_startup(args):
     reads = Path(args.reads) if args.reads else STATE / "reads"
-    receipt = build_receipt(reads, ancestors(), registry_dir())
+    receipt = build_receipt(reads, ancestors(), registry_dir(), STATE / "identity.json")
     write_json(STATE / "receipts" / "latest.json", receipt)
     print(summary(receipt))
     return 0 if receipt["consequential_work"] == "allowed" else 3
@@ -289,6 +397,7 @@ def render_entry(entry):
              f"Checkpoint {entry['id']} (revision {entry['revision']}) - {entry['kind']} - {entry['case']} - {entry['title']}"]
     for field in CHECKPOINT_FIELDS:
         lines.append(f"{field.capitalize()}: {entry[field]}")
+    lines.append(f"Updated: {entry['updated']}")
     return "\n".join(lines)
 
 

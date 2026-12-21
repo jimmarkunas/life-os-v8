@@ -30,17 +30,32 @@ body, separator, status_bytes = raw.rpartition(b"\n")
 status = status_bytes.decode("ascii", "replace") if separator else "000"
 if len(status) != 3 or not status.isdigit():
     status = "000"
-matches = False
-if sys.argv[1] == "yes" and status == "200":
-    try:
-        payload = json.loads(body)
-        value = payload.get("value")
-        if isinstance(value, dict):
-            value = value.get("computed", value.get("raw"))
-        matches = value == "synthetic-" + sys.argv[2]
-    except (ValueError, TypeError, AttributeError):
-        matches = False
-print(status, "true" if matches else "false")
+if sys.argv[1] == "yes":
+    matches = False
+    if status == "200":
+        try:
+            payload = json.loads(body)
+            value = payload.get("value")
+            if isinstance(value, dict):
+                value = value.get("computed", value.get("raw"))
+            matches = value == "synthetic-" + sys.argv[2]
+        except (ValueError, TypeError, AttributeError):
+            matches = False
+    print(status, "true" if matches else "false")
+else:
+    success = "unknown"
+    messages = []
+    if status in ("400", "403"):
+        try:
+            payload = json.loads(body)
+            if isinstance(payload, dict):
+                success = str(payload.get("success", "unknown")).lower()
+                candidate = payload.get("messages", [])
+                if isinstance(candidate, list):
+                    messages = candidate
+        except (ValueError, TypeError, AttributeError):
+            pass
+    print(status, success, json.dumps(messages, ensure_ascii=True, separators=(",", ":")))
     ' "$check_value" "$expected_config" || true
 }
 
@@ -52,12 +67,14 @@ printf 'own_value_matches=%s\n' "$own_matches"
 
 failed=0
 [[ "$own_status" == 200 && "$own_matches" == true ]] || failed=1
+# Pass only when every cross-config request is a 400/403 with JSON success=false.
 for config in dev test prod; do
   [[ "$config" == "$expected_config" ]] && continue
   other_result=$(request_status_and_match "$config" no)
-  read -r other_status _ <<< "$other_result"
-  printf 'other_config=%s status=%s\n' "$config" "$other_status"
-  [[ "$other_status" == 403 ]] || failed=1
+  read -r other_status other_success other_messages <<< "$other_result"
+  printf 'other_config=%s status=%s success=%s\n' "$config" "$other_status" "$other_success"
+  printf 'other_config=%s messages=%s\n' "$config" "$other_messages"
+  [[ ( "$other_status" == 400 || "$other_status" == 403 ) && "$other_success" == false ]] || failed=1
 done
 
 exit "$failed"

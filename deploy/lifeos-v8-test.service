@@ -1,0 +1,9 @@
+[Unit]
+Description=LIFE OS V8 isolated smoke test service (127.0.0.1:18910)
+
+[Service]
+Type=simple
+WorkingDirectory=%h/v8-acceptance/app/current
+ExecStart=/usr/bin/python3 %h/v8-acceptance/app/current/smoke/app.py
+Restart=on-failure
+MemoryMax=256M

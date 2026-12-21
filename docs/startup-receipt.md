@@ -21,6 +21,8 @@ git-ignored `.v8/` folder.
 Required source names: `v8_spec`, `role_page`, `agent_bootstrap`, `memory_md`, `jira_package`.
 Required facts: `milestone`, `owners`, `blockers`, `capabilities`.
 `current_revision` comes from a server-side revision where one exists (the Buzz capabilities startup sources).
+Set `excerpt: true` on a source whose saved content is only the relevant excerpt. The receipt labels that coverage as
+`excerpt`; absent coverage metadata is `unspecified` and is never promoted to a full read.
 
 A source counts as read only if its content file exists, is not empty and a revision is recorded. Otherwise it is
 `missing`, `denied`, `unavailable` or `stale` (read revision differs from `current_revision`).
@@ -29,9 +31,9 @@ A source counts as read only if its content file exists, is not empty and a revi
 
 | Field | Meaning |
 | --- | --- |
-| `identity` | agent name and surface from the live window registry (closest ancestor process), never from a file |
+| `identity` | agent name and surface from the exact live Codex thread record, or a process registry entry whose recorded start time matches the current process; never from a local instruction file |
 | `project` | repository name from the git remote |
-| `sources[]` | `name`, `status`, `revision`, `sha256` of the content file, `read_at` (file time), `note` |
+| `sources[]` | `name`, `status`, `revision`, `sha256` of the content file, `read_at` (file time), `coverage` (`excerpt`, `full` or `unspecified`), `note` |
 | `milestone`, `owners`, `blockers`, `capabilities` | passed through from `facts` |
 | `last_checkpoint` | newest prepared checkpoint (`id`, `revision`, `sha256`), or null |
 | `missing[]` | every item that is missing, stale or denied, with the exact reason |

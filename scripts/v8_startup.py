@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -74,15 +75,61 @@ def registry_dir():
     return Path(os.environ.get("V8_WINDOW_REGISTRY") or Path.home() / ".lifeos" / "agent-start" / "registered")
 
 
-def resolve_identity(chain, registry):
-    """The registry entry (one small file per window, named by process id) of the closest ancestor. -> (name, surface)."""
+def thread_registry_dir():
+    return Path(os.environ.get("V8_CODEX_THREAD_REGISTRY") or Path.home() / ".lifeos" / "agent-start" / "vscode-codex")
+
+
+def process_started(pid):
+    """Return the normalized process start time used by the helper registry, or empty when it cannot be read."""
+    try:
+        result = subprocess.run(["/bin/ps", "-o", "lstart=", "-p", str(pid)], check=False,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return " ".join(result.stdout.split()) if result.returncode == 0 else ""
+
+
+def valid_name(name):
+    return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,39}", str(name or "")))
+
+
+def resolve_thread_identity(thread_id, thread_registry):
+    """Resolve only the Codex helper record named for this exact live thread id."""
+    if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", str(thread_id or "")):
+        return "", ""
+    path = thread_registry / (thread_id + ".json")
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "", ""
+    if not isinstance(record, dict) or record.get("thread") != thread_id:
+        return "", ""
+    name = record.get("agent", "")
+    if not valid_name(name) or not isinstance(record.get("started"), (int, float)):
+        return "", ""
+    return name, "vscode"
+
+
+def resolve_identity(chain, registry, thread_id="", thread_registry=None, start_reader=None):
+    """Resolve the exact Codex thread first, then the closest live process registry entry."""
+    thread_name, thread_surface = resolve_thread_identity(thread_id, thread_registry or thread_registry_dir())
+    if thread_name:
+        return thread_name, thread_surface
+    start_reader = start_reader or process_started
     for pid in chain:
         entry = registry / str(pid)
-        if entry.is_file():
+        try:
+            if not entry.is_file():
+                continue
             lines = entry.read_text(encoding="utf-8", errors="replace").splitlines()
-            name = lines[0].strip() if lines else ""
-            if name:
-                return name, (lines[3].strip() if len(lines) > 3 else "")
+        except OSError:
+            continue
+        name = lines[0].strip() if lines else ""
+        began = " ".join(lines[1].split()) if len(lines) > 1 else ""
+        surface = lines[2].strip() if len(lines) > 2 else ""
+        current = " ".join(str(start_reader(pid) or "").split())
+        if valid_name(name) and began and current and began == current and surface in ("orca", "vscode", "claude-app", "other"):
+            return name, surface
     return "", ""
 
 
@@ -100,13 +147,15 @@ def git_project():
 
 def check_source(name, entry, reads):
     """-> the receipt row of one required source. A source counts as read only when its content file exists and is not empty."""
-    row = {"name": name, "status": "missing", "revision": None, "sha256": None, "read_at": None, "note": ""}
+    row = {"name": name, "status": "missing", "revision": None, "sha256": None, "read_at": None,
+           "coverage": "unspecified", "note": ""}
     if not isinstance(entry, dict):
         row["note"] = "not listed in the reads manifest"
         return row
     claimed = entry.get("status", "")
     revision = entry.get("revision")
     row["revision"] = revision
+    row["coverage"] = "excerpt" if entry.get("excerpt") is True else "full" if entry.get("excerpt") is False else "unspecified"
     if claimed in ("denied", "unavailable"):
         row["status"] = claimed
         row["note"] = str(entry.get("note", ""))[:200]
@@ -150,7 +199,7 @@ def build_receipt(reads, chain, registry):
     entries = {item.get("name"): item for item in manifest.get("sources", []) if isinstance(item, dict)}
     sources = [check_source(name, entries.get(name), reads) for name in REQUIRED_SOURCES]
     facts = manifest.get("facts") if isinstance(manifest.get("facts"), dict) else {}
-    name, surface = resolve_identity(chain, registry)
+    name, surface = resolve_identity(chain, registry, os.environ.get("CODEX_THREAD_ID", ""), thread_registry_dir())
     project = git_project()
     missing = []
     if not name:

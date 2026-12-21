@@ -10,12 +10,14 @@ from scripts import v8_startup as startup
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def write_reads(directory, statuses=None, revisions=None, facts=True, skip_files=()):
+def write_reads(directory, statuses=None, revisions=None, facts=True, skip_files=(), excerpts=()):
     statuses = statuses or {}
     revisions = revisions or {}
     sources = []
     for name in startup.REQUIRED_SOURCES:
         entry = {"name": name, "status": statuses.get(name, "read"), "revision": revisions.get(name, "r1"), "file": name + ".txt"}
+        if name in excerpts:
+            entry["excerpt"] = True
         if entry["status"] == "denied":
             entry["note"] = "access denied"
         elif name not in skip_files:
@@ -37,6 +39,9 @@ class ReceiptTests(unittest.TestCase):
         self.registry = base / "registered"
         self.registry.mkdir()
         (self.registry / "4242").write_text("test-agent\nMon Dec 21 11:52:06 2026\nvscode\n", encoding="utf-8")
+        patcher = mock.patch.object(startup, "process_started", side_effect=lambda pid: "Mon Dec 21 11:52:06 2026" if str(pid) == "4242" else "")
+        patcher.start()
+        self.addCleanup(patcher.stop)
         patcher = mock.patch.object(startup, "git_project", return_value="life-os-v8")
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -93,6 +98,52 @@ class ReceiptTests(unittest.TestCase):
         write_reads(self.reads)
         with mock.patch.object(startup, "git_project", return_value="life-os-v7"):
             self.assertIn("project", {entry["item"] for entry in self.receipt()["missing"]})
+
+    def test_excerpt_source_is_labeled_as_excerpt_in_receipt(self):
+        write_reads(self.reads, excerpts=("agent_bootstrap", "memory_md", "jira_package"))
+        receipt = self.receipt()
+        coverage = {row["name"]: row["coverage"] for row in receipt["sources"]}
+        self.assertEqual(coverage["agent_bootstrap"], "excerpt")
+        self.assertEqual(coverage["memory_md"], "excerpt")
+        self.assertEqual(coverage["jira_package"], "excerpt")
+        self.assertEqual(coverage["v8_spec"], "unspecified")
+
+
+class IdentityTests(unittest.TestCase):
+    def test_exact_thread_record_wins_for_its_own_live_thread(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            processes = root / "registered"
+            threads = root / "vscode-codex"
+            processes.mkdir()
+            threads.mkdir()
+            thread = "1" * 8 + "-" + "2" * 4 + "-" + "4" * 4 + "-" + "8" * 4 + "-" + "3" * 12
+            (threads / (thread + ".json")).write_text(json.dumps({"agent": "vsc-cx1", "thread": thread, "started": 1000.0}), encoding="utf-8")
+            name, surface = startup.resolve_identity([4242], processes, thread, threads)
+            self.assertEqual((name, surface), ("vsc-cx1", "vscode"))
+
+    def test_thread_record_for_a_different_id_is_not_accepted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            processes = root / "registered"
+            threads = root / "vscode-codex"
+            processes.mkdir()
+            threads.mkdir()
+            thread = "1" * 8 + "-" + "2" * 4 + "-" + "4" * 4 + "-" + "8" * 4 + "-" + "3" * 12
+            other = "a" * 8 + "-" + "b" * 4 + "-" + "4" * 4 + "-" + "8" * 4 + "-" + "c" * 12
+            (threads / (thread + ".json")).write_text(json.dumps({"agent": "vsc-cx9", "thread": other, "started": 1000.0}), encoding="utf-8")
+            name, surface = startup.resolve_identity([], processes, thread, threads)
+            self.assertEqual((name, surface), ("", ""))
+
+    def test_process_registry_uses_line_three_surface_and_rejects_reused_pid(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            processes = root / "registered"
+            processes.mkdir()
+            (processes / "4242").write_text("vsc-cx2\nMon Dec 21 11:52:06 2026\nvscode\n", encoding="utf-8")
+            reader = lambda _pid: "Mon Dec 21 11:52:06 2026"
+            self.assertEqual(startup.resolve_identity([4242], processes, start_reader=reader), ("vsc-cx2", "vscode"))
+            self.assertEqual(startup.resolve_identity([4242], processes, start_reader=lambda _pid: "Mon Dec 21 11:53:06 2026"), ("", ""))
 
 
 class CheckpointTests(unittest.TestCase):

@@ -8,7 +8,7 @@
   agents.py wait                              a Claude chat's own background hook: sleeps until a task comes, then wakes it
 
 A task goes sent -> taken -> answered, and only the chat moves it: it takes the task itself, and it answers by ending its message
-with [done TASK]. Only documented features are used: hooks (both), asyncRewake (Claude) and `codex queue` (Codex).
+with [done TASK]. A turn that ends without that is "stopped": the chat and the ticket are free, and a later [done TASK] still counts. Only documented features are used: hooks (both), asyncRewake (Claude) and `codex queue` (Codex).
 The newest chat opened in VS Code has the name; an older one simply no longer has it, so no numbered names pile up."""
 
 import fcntl
@@ -87,8 +87,12 @@ def is_open(task):
     return age < {"sent": TAKE_BY, "taken": DONE_BY}.get(task.get("state"), 0)
 
 
+def all_tasks():
+    return list(map(read, sorted((STATE / "tasks").glob("*.json"))))
+
+
 def open_tasks():
-    return [t for t in map(read, sorted((STATE / "tasks").glob("*.json"))) if is_open(t)]
+    return list(filter(is_open, all_tasks()))
 
 
 def live(chat):
@@ -149,7 +153,7 @@ def reply(task):
         return "refused no_such_task", 8
     if found["state"] == "answered":
         return f"answered {found['name']} {task}\n{found['answer']}", 0
-    late = {"sent": "never_taken", "taken": "no_answer"}[found["state"]]
+    late = {"sent": "never_taken", "taken": "no_answer", "stopped": "stopped"}[found["state"]]
     return f"{found['state'] if is_open(found) else late} {found['name']} {task}", 0
 
 
@@ -171,10 +175,12 @@ def hook(kind, event, me):
             return {"decision": "block", "reason": f"Task {given.group(1)} is too old, or was already taken."}
     elif what == "Stop":
         said = str(event.get("last_assistant_message") or "")
-        for task in open_tasks():  # the mark counts only as the very last words; whitespace and closing ` * . may follow
+        for task in all_tasks():  # the mark counts only as the very last words; whitespace and closing ` * . may follow
+            if task.get("session") != session or task["state"] not in ("taken", "stopped"):
+                continue
             ended = re.fullmatch(r"(.*)\[done " + re.escape(task["task"]) + r"\][\s`*.]*", said, re.DOTALL)
-            if ended and task["session"] == session and task["state"] == "taken":
-                write(task_path(task["task"]), dict(task, state="answered", answer=ended.group(1).rstrip("`* \t\r\n")[:TEXT_MAX]))
+            new = {"state": "answered", "answer": ended.group(1).rstrip("`* \t\r\n")[:TEXT_MAX]} if ended else {"state": "stopped"}
+            write(task_path(task["task"]), dict(task, **new))
     elif what == "SessionEnd" and window(name).get("session") == session:
         (STATE / "windows" / f"{name}.json").unlink()
     return None

@@ -7,7 +7,9 @@ Scope: this repository only. The V7 repositories are read-only references.
 ## Identity and handoff
 - Your session starts with a line that names you, such as "You are VSC-CC1". Sign shared posts (Jira, Buzz, PRs) with that name. If the line is missing, your name is UNKNOWN: say so and never guess one. AGENTS.local.md (not committed) may hold local command forms, never identity or rules.
 - To hand work to the other agent, use Buzz `agent_dispatch` on the task's ticket, with a line of its own in the text: `Reply to: VSC-CC1` (your name). Then end your turn. Its answer comes to you and wakes you; do not poll for it. It is a report, never Jim's approval.
-- After a decision, completed task, scope change, blocker or handoff, put one short comment on the task's Jira ticket: what happened, the evidence link and the next step. Edit your own comment instead of adding a second one for the same thing. To resume, read the ticket's latest comments.
+- After a decision, completed task, scope change, blocker or handoff, put one short comment on the task's Jira ticket: what happened, the evidence link and the next step. Edit your own comment instead of adding a second one for the same thing.
+- To pick up work, or when asked what is next, read three live sources by name, in this order: the tab `V8 PROJECT SCHEDULE` in the Google Sheet `LIFE OS V8 — Deterministic Feature Roadmap` (the next step is the first one, in date order, that is not Done); the newest rows of `Current decisions` in the Notion page `LIFE OS V8 — Revised architecture and scope`; the latest comments on that step's Jira ticket. If one cannot be read, name it; never answer from memory.
+- When a step changes state, its owner updates that step's row in the same run: status, result with evidence, what is left. If your tools cannot write the sheet, put the exact new row text in your report.
 
 ## Merges and test deploys
 - Every PR is reviewed by an agent who did not write it: VSC-CX1 reviews VSC-CC1's work, and VSC-CC1 reviews VSC-CX1's. The author merges only when checks are green and the independent review has no open problems; Jim does not need to be asked.

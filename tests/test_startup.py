@@ -142,7 +142,8 @@ class IdentityTests(unittest.TestCase):
             processes = Path(directory)
             (processes / "4242").write_text("vsc-cx2\nMon Dec 21 11:52:00 2026\nvscode\n", encoding="utf-8")
             stub, start = self.sysctl_stub(4242, seconds=1797870720)
-            with mock.patch.object(startup.ctypes, "CDLL", return_value=type("Lib", (), {"sysctl": stub})()):
+            with mock.patch.object(startup.sys, "platform", "darwin"), \
+                    mock.patch.object(startup.ctypes, "CDLL", return_value=type("Lib", (), {"sysctl": stub})()):
                 self.assertEqual(startup.process_started(4242), start)
             (processes / "4242").write_text(f"vsc-cx2\n{start}\nvscode\n", encoding="utf-8")
             self.assertEqual(startup.resolve_identity([4242], processes, start_reader=lambda _pid: start), ("vsc-cx2", "vscode"))

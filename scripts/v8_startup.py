@@ -284,11 +284,11 @@ def canonical_checkpoints(reads):
                 continue
             if not isinstance(entry, dict) or entry.get("schema") != "v8.checkpoint.1":
                 continue
+            if any(not isinstance(entry.get(field), str) for field in ("case", "title") + CHECKPOINT_FIELDS):
+                continue
             if entry.get("kind") not in KINDS or not isinstance(entry.get("revision"), int) or entry["revision"] < 1:
                 continue
             if entry.get("id") != checkpoint_id(entry.get("case", ""), entry.get("kind", ""), entry.get("title", "")):
-                continue
-            if any(not isinstance(entry.get(field), str) for field in ("case", "title") + CHECKPOINT_FIELDS):
                 continue
             if not isinstance(entry.get("updated"), str):
                 continue

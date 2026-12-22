@@ -385,6 +385,18 @@ class CheckpointTests(unittest.TestCase):
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
             self.assertIsNone(startup.last_checkpoint(reads))
 
+    def test_malformed_checkpoint_fields_are_ignored_without_crashing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            reads = Path(directory) / "reads"
+            reads.mkdir()
+            write_reads(reads)
+            malformed = {"schema": "v8.checkpoint.1", "id": "invalid", "case": [], "kind": "decision",
+                         "title": "Title", "revision": 1, "updated": "now", "wording": "text",
+                         "rationale": "text", "conditions": "text", "evidence": "text", "next": "text"}
+            source = reads / "jira_package.txt"
+            source.write_text("<!-- checkpoint-data:" + json.dumps(malformed) + " -->\n", encoding="utf-8")
+            self.assertEqual(startup.canonical_checkpoints(reads), [])
+
     def test_local_prepared_checkpoint_is_not_authoritative(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

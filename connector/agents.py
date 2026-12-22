@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """V8 connector: name an agent, send it a task, read its answer. Standard library only; runs on the Mac as ~/.lifeos/bin/v8_agents.py.
 
-  agents.py list                              one line per name: the chat is live or gone, and the task it is on
+  agents.py list                              the open chats, one line each, in the form Buzz reads
   agents.py send NAME TASK TICKET < text      give one task; a task id is used once, and a ticket has one owner at a time
   agents.py reply TASK                        where the task stands, then its answer
   agents.py hook claude|codex                 called by the chat itself on its lifecycle events, never by hand
   agents.py wait                              a Claude chat's own background hook: sleeps until a task comes, then wakes it
 
 A task goes sent -> taken -> answered, and only the chat moves it: it takes the task itself, and it answers by ending its message
-with [done TASK]. Only documented features are used: hooks (both), asyncRewake (Claude) and `codex queue` (Codex).
+with [done TASK]. A turn that ends without that is "stopped": the chat and the ticket are free, and a later [done TASK] still counts. Only documented features are used: hooks (both), asyncRewake (Claude) and `codex queue` (Codex).
 The newest chat opened in VS Code has the name; an older one simply no longer has it, so no numbered names pile up."""
 
 import fcntl
@@ -87,8 +87,12 @@ def is_open(task):
     return age < {"sent": TAKE_BY, "taken": DONE_BY}.get(task.get("state"), 0)
 
 
+def all_tasks():
+    return list(map(read, sorted((STATE / "tasks").glob("*.json"))))
+
+
 def open_tasks():
-    return [t for t in map(read, sorted((STATE / "tasks").glob("*.json"))) if is_open(t)]
+    return list(filter(is_open, all_tasks()))
 
 
 def live(chat):
@@ -102,7 +106,7 @@ def wording(task):
 
 
 def send(name, task, ticket, text):
-    if not (TASK.fullmatch(task) and TICKET.fullmatch(ticket) and text.strip() and len(text) <= TEXT_MAX):
+    if not (name in NAMES.values() and TASK.fullmatch(task) and TICKET.fullmatch(ticket) and text.strip() and len(text) <= TEXT_MAX):
         return "refused bad_request", 2
     with locked():  # two senders at once: one is served first, the other sees its task
         chat = window(name)
@@ -149,7 +153,7 @@ def reply(task):
         return "refused no_such_task", 8
     if found["state"] == "answered":
         return f"answered {found['name']} {task}\n{found['answer']}", 0
-    late = {"sent": "never_taken", "taken": "no_answer"}[found["state"]]
+    late = {"sent": "never_taken", "taken": "no_answer", "stopped": "stopped"}[found["state"]]
     return f"{found['state'] if is_open(found) else late} {found['name']} {task}", 0
 
 
@@ -171,10 +175,16 @@ def hook(kind, event, me):
             return {"decision": "block", "reason": f"Task {given.group(1)} is too old, or was already taken."}
     elif what == "Stop":
         said = str(event.get("last_assistant_message") or "")
-        for task in open_tasks():  # the mark counts only as the very last words; whitespace and closing ` * . may follow
+        for task in all_tasks():  # the mark counts only as the very last words; whitespace and closing ` * . may follow
+            if task.get("session") != session or task["state"] not in ("taken", "stopped"):
+                continue
             ended = re.fullmatch(r"(.*)\[done " + re.escape(task["task"]) + r"\][\s`*.]*", said, re.DOTALL)
-            if ended and task["session"] == session and task["state"] == "taken":
-                write(task_path(task["task"]), dict(task, state="answered", answer=ended.group(1).rstrip("`* \t\r\n")[:TEXT_MAX]))
+            # A Claude chat may be handed the task during another turn, so the first turn to end may not be the one that got it.
+            turns = task.get("turns", 0) + 1
+            new = {"state": "stopped" if kind == "codex" or turns > 1 else "taken", "turns": turns}
+            if ended:
+                new = {"state": "answered", "answer": ended.group(1).rstrip("`* \t\r\n")[:TEXT_MAX]}
+            write(task_path(task["task"]), dict(task, **new))
     elif what == "SessionEnd" and window(name).get("session") == session:
         (STATE / "windows" / f"{name}.json").unlink()
     return None
@@ -216,9 +226,10 @@ def main(argv):
         print("refused sandboxed: send through Buzz")
         return 9
     if argv == ["list"]:
-        for name in NAMES.values():
-            job = next((t["task"] for t in open_tasks() if t["name"] == name), "-")
-            print(name, "live" if live(window(name)) else "gone", job)
+        for chat in filter(live, map(window, NAMES.values())):
+            job = next((t for t in open_tasks() if t["name"] == chat["name"]), {})
+            print(chat["name"], job.get("ticket", "-"), "vscode", job.get("task", "registered"), chat["pid"], chat["began"],
+                  "UTC state=" + ("working" if job else "idle"), "project=life-os-v8")
         return 0
     if argv[:1] == ["send"] and len(argv) == 4:
         said, code = send(*argv[1:], sys.stdin.read(TEXT_MAX + 1))

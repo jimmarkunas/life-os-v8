@@ -45,9 +45,12 @@ class Connector(unittest.TestCase):
         self.assertEqual(self.send("task-2", "LOS8-2"), "refused busy vsc-cx1 task-1")
         self.event("SessionStart", "C", "claude")
         self.assertEqual(self.send("task-2", name="vsc-cc1"), "refused ticket_owned vsc-cx1 task-1")
-        for session, said in (("A", ""), ("A", "about something else"), ("A", "I cannot write [done task-1] yet, a test fails"), ("B", "[done task-1]")):
-            self.event("Stop", session, last_assistant_message=said)
-            self.assertEqual(self.state("task-1"), "taken")
+        self.event("Stop", "B", last_assistant_message="[done task-1]")
+        self.assertEqual(self.state("task-1"), "taken")
+        for said in ("", "about something else", "I cannot write [done task-1] yet, a test fails"):
+            self.event("Stop", last_assistant_message=said)
+            self.assertEqual(self.state("task-1"), "stopped")
+        self.assertEqual(self.send("task-3", name="vsc-cc1"), "sent vsc-cc1 task-3")  # a stopped task holds nothing up
         self.event("Stop", last_assistant_message="It works. **[done task-1]**\r\n")
         self.assertEqual(agents.reply("task-1")[0], "answered vsc-cx1 task-1\nIt works.")
 
@@ -66,6 +69,7 @@ class Connector(unittest.TestCase):
         self.table["command"] = "zsh"
         self.assertIsNone(self.event("SessionStart"))
         self.assertEqual(self.send("task-1"), "refused not_open vsc-cx1")
+        self.assertEqual(self.send("task-1", name="../../planted"), "refused bad_request")
         self.table["command"] = "Code Helper (Plugin)"
         self.assertIn("You are VSC-CX1.", str(self.event("SessionStart")))
         self.event("SessionStart", "B")
@@ -89,6 +93,11 @@ class Connector(unittest.TestCase):
         self.send("task-1", name="vsc-cc1")
         self.assertIn("(task task-1, LOS8-1) go", agents.wait({"session_id": "C"}, 0))
         self.assertIsNone(agents.wait({"session_id": "other"}, 0))
+        self.event("Stop", "C", "claude", last_assistant_message="Jim's own turn, which was running when the task came")
+        self.assertEqual(self.state("task-1"), "taken")
+        self.assertEqual(self.send("task-2", "LOS8-2", "vsc-cc1"), "refused busy vsc-cc1 task-1")
+        self.event("Stop", "C", "claude", last_assistant_message="no mark")
+        self.assertEqual(self.state("task-1"), "stopped")
         self.event("SessionEnd", "C", "claude")
         self.assertIsNone(agents.wait({"session_id": "C"}, 0))
 

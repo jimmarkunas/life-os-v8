@@ -1,4 +1,29 @@
 {
+  "attribution": {
+    "commit": "",
+    "pr": "",
+    "sessionUrl": false
+  },
+  "sandbox": {
+    "excludedCommands": [
+      "gh pr create *",
+      "gh pr view *",
+      "gh pr diff *",
+      "gh pr checks *",
+      "gh pr merge *",
+      "gh pr list *"
+    ]
+  },
+  "permissions": {
+    "allow": [
+      "Bash(gh pr create *)",
+      "Bash(gh pr view *)",
+      "Bash(gh pr diff *)",
+      "Bash(gh pr checks *)",
+      "Bash(gh pr merge *)",
+      "Bash(gh pr list *)"
+    ]
+  },
   "hooks": {
     "SessionStart": [
       {

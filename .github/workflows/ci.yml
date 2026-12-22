@@ -30,7 +30,7 @@ jobs:
           python-version: "3.x"
       - run: python3 scripts/scan.py --mode secrets
       - if: github.event_name == 'pull_request'
-        run: python3 scripts/scan_outgoing.py "origin/${{ github.base_ref }}..HEAD"
+        run: python3 scripts/scan.py --outgoing "origin/${{ github.base_ref }}..HEAD"
 
   privacy-scan:
     runs-on: ubuntu-latest

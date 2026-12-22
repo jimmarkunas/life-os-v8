@@ -4,9 +4,9 @@ Session start: read this file and the current task. Nothing else is required.
 
 Scope: this repository only. The V7 repositories are read-only references.
 
-## Identity and checkpoint
-- Your identity comes from the live window registry, never from a file: `python3 scripts/v8_startup.py identity`. Sign shared posts (Jira, Buzz, PRs) with that name. AGENTS.local.md (not committed) may hold local command forms, never identity or rules.
-- Checkpoint after a decision, completed task, scope change, blocker or handoff: `python3 scripts/v8_startup.py checkpoint ...` (see docs/identity-checkpoint.md). Write the record to the existing Notion page or Jira, replacing the block with the same checkpoint id; a retry never adds a second record. To resume, save that page or ticket text and run `python3 scripts/v8_startup.py checkpoint-last FILE`.
+## Identity and handoff
+- Your session starts with a line that names you, such as "You are VSC-CC1". Sign shared posts (Jira, Buzz, PRs) with that name. If the line is missing, your name is UNKNOWN: say so and never guess one. AGENTS.local.md (not committed) may hold local command forms, never identity or rules.
+- After a decision, completed task, scope change, blocker or handoff, put one short comment on the task's Jira ticket: what happened, the evidence link and the next step. Edit your own comment instead of adding a second one for the same thing. To resume, read the ticket's latest comments.
 
 ## Merges and test deploys
 - Every PR is reviewed by an agent who did not write it: VSC-CX1 reviews VSC-CC1's work, and VSC-CC1 reviews VSC-CX1's. The author merges only when checks are green and the independent review has no open problems; Jim does not need to be asked.

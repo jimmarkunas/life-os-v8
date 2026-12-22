@@ -41,31 +41,6 @@ def tracked_files():
     return [path for path in result.stdout.decode().split("\0") if path]
 
 
-def changed_lines(commit_range):
-    result = subprocess.run(
-        ["git", "diff", "--no-ext-diff", "--unified=0", "--no-color", commit_range],
-        check=True, stdout=subprocess.PIPE, text=True,
-    )
-    current = None
-    line_number = None
-    selected = {}
-    for line in result.stdout.splitlines():
-        if line.startswith("+++ b/"):
-            current = line[6:]
-        elif line.startswith("+++ "):
-            current = None
-        elif line.startswith("@@"):
-            match = re.search(r"\+(\d+)(?:,(\d+))? @@", line)
-            line_number = int(match.group(1)) if match else None
-        elif line.startswith("+") and not line.startswith("+++"):
-            if current is not None and line_number is not None:
-                selected.setdefault(current, []).append((line_number, line[1:]))
-                line_number += 1
-        elif line.startswith(" ") and line_number is not None:
-            line_number += 1
-    return selected
-
-
 def git(*args):
     return subprocess.run(
         ["git", *args], check=True, stdout=subprocess.PIPE, text=True
@@ -104,13 +79,14 @@ def added_lines(commit):
             line_number += 1
 
 
+def line_hits(content, groups, rule_map):
+    """Rule names that match one line, for the given rule groups."""
+    return [name for group in groups for name, pattern in rule_map[group] for match in pattern.finditer(content)
+            if not (name == "email_address" and allowed_email(match.group(0)))]
+
+
 def check_text(commit, path, line_number, content, rule_map, findings):
-    for group in ("secrets", "privacy"):
-        for name, pattern in rule_map[group]:
-            for match in pattern.finditer(content):
-                if name == "email_address" and allowed_email(match.group(0)):
-                    continue
-                findings.append(f"{commit}:{path}:{line_number}:{name}")
+    findings.extend(f"{commit}:{path}:{line_number}:{name}" for name in line_hits(content, ("secrets", "privacy"), rule_map))
 
 
 def outgoing_findings(commit_range):
@@ -139,7 +115,6 @@ def outgoing_findings(commit_range):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=("secrets", "privacy"))
-    parser.add_argument("--range", dest="commit_range")
     parser.add_argument("--outgoing", metavar="A..B", help="scan all outgoing commits, metadata, messages, and added lines")
     args = parser.parse_args()
     if args.outgoing:
@@ -153,21 +128,12 @@ def main():
         return 1 if findings else 0
     if not args.mode:
         parser.error("--mode is required unless --outgoing is used")
-    selected_rules = rules()[args.mode]
+    rule_map = rules()
     findings = 0
-
-    if args.commit_range:
-        files = changed_lines(args.commit_range)
-        inputs = ((path, entries) for path, entries in files.items())
-    else:
-        inputs = ((path, list(enumerate(open(path, encoding="utf-8", errors="replace"), 1))) for path in tracked_files())
-
-    for path, entries in inputs:
-        for line_number, content in entries:
-            for name, pattern in selected_rules:
-                for match in pattern.finditer(content):
-                    if name == "email_address" and allowed_email(match.group(0)):
-                        continue
+    for path in tracked_files():
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for line_number, content in enumerate(handle, 1):
+                for name in line_hits(content, (args.mode,), rule_map):
                     print(f"{path}:{line_number}: {name}")
                     findings += 1
     return 1 if findings else 0

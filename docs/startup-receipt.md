@@ -11,7 +11,7 @@ git-ignored `.v8/` folder.
 ```json
 {
   "sources": [
-    {"name": "v8_spec", "status": "read", "revision": "<revision read>", "current_revision": "<latest known, optional>", "file": "v8_spec.txt"},
+    {"name": "v8_spec", "status": "read", "revision": "<revision read>", "current_revision": "<server revision returned by the connector read>", "file": "v8_spec.txt"},
     {"name": "role_page", "status": "denied", "note": "<exact error>"}
   ],
   "facts": {"milestone": "...", "owners": "...", "blockers": "...", "capabilities": ["..."]}
@@ -20,7 +20,11 @@ git-ignored `.v8/` folder.
 
 Required source names: `v8_spec`, `role_page`, `agent_bootstrap`, `memory_md`, `jira_package`.
 Required facts: `milestone`, `owners`, `blockers`, `capabilities`.
-`current_revision` comes from a server-side revision where one exists (the Buzz capabilities startup sources).
+`current_revision` comes from the server revision returned by the connector read. A required source is stale when this
+revision is absent, differs from `revision`, or its saved content is older than five minutes. Re-read required sources
+with their connectors immediately before a consequential action, then run startup and the gate. The local script cannot
+independently contact Notion or Jira to verify a revision; it enforces the connector revision and short read-age window
+recorded in the manifest. Do not claim a server-side check from the local gate.
 Set `excerpt: true` on a source whose saved content is only the relevant excerpt. The receipt labels that coverage as
 `excerpt`; absent coverage metadata is `unspecified` and is never promoted to a full read.
 
@@ -62,7 +66,8 @@ python3 scripts/v8_startup.py gate --action merge
 ```
 
 The supported consequential action labels are `merge`, `deploy`, `credential-use`, `scope-change` and `access-change`.
-The gate compares the latest receipt with the current manifest, required source revisions and saved-content hashes.
+The gate compares the latest receipt with the current manifest, required source revisions, five-minute read-age window,
+and saved-content hashes.
 It prints `allowed` with the receipt hash only when identity, project, every required source and each required fact still
 match, and only when the process running the gate resolves to the same agent, surface and git project as the receipt.
 A stale, conflicting, missing or denied item prints `blocked` and the exact source or fact to refresh. Read that source

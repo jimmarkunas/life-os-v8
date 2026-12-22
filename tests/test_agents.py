@@ -101,6 +101,25 @@ class Connector(unittest.TestCase):
         self.event("SessionEnd", "C", "claude")
         self.assertIsNone(agents.wait({"session_id": "C"}, 0))
 
+    def test_the_agent_that_asked_gets_the_answer_once_and_an_answer_never_bounces(self):
+        self.event("SessionStart")
+        self.event("SessionStart", "C", "claude")
+        self.send("task-1", name="vsc-cc1")
+        agents.take("task-1", "C")
+        ask = lambda task, who: agents.send("vsc-cx1", task, "LOS8-1", f"please review\nReply to: {who}")[0]
+        self.assertEqual(ask("task-2", "VSC-CX1"), "refused bad_request")  # not to itself
+        self.assertEqual(self.send("task-2"), "refused ticket_owned vsc-cc1 task-1")  # nobody else may use the owner's ticket
+        self.assertEqual(ask("task-2", "VSC-CC1"), "sent vsc-cx1 task-2")
+        agents.take("task-2", "A")
+        for _ in range(2):
+            self.event("Stop", last_assistant_message="Clean. [done task-2]")
+        self.assertIn("VSC-CX1 answered your task task-2:\n\nClean.", agents.wait({"session_id": "C"}, 0))
+        self.assertEqual(self.state("task-2-answered"), "given")
+        self.event("Stop", "C", "claude", last_assistant_message="All reviewed. [done task-1]")
+        self.assertEqual(agents.reply("task-1")[0], "answered vsc-cc1 task-1\nAll reviewed.")
+        self.assertEqual(agents.open_tasks(), [])
+        self.assertEqual(len(agents.all_tasks()), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

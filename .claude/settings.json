@@ -10,6 +10,38 @@
             "timeout": 30
           }
         ]
+      },
+      {
+        "matcher": "startup|resume|clear",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ ! -f \"$HOME/.lifeos/v8/agents.py\" ] || /usr/bin/python3 -I \"$HOME/.lifeos/v8/agents.py\" hook claude",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ ! -f \"$HOME/.lifeos/v8/agents.py\" ] || /usr/bin/python3 -I \"$HOME/.lifeos/v8/agents.py\" hook claude",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ ! -f \"$HOME/.lifeos/v8/agents.py\" ] || /usr/bin/python3 -I \"$HOME/.lifeos/v8/agents.py\" hook claude",
+            "timeout": 10
+          }
+        ]
       }
     ]
   }

@@ -12,13 +12,13 @@ resolves the agent identity from the live window registry, and writes one receip
 
 import argparse
 import ctypes
-import ctypes.util
 import datetime
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import time
@@ -74,54 +74,88 @@ def write_json(path, data):
 
 # ---- identity: the live window registry, never a tracked file -------------------------------------------
 
-def proc_parent(pid):
-    """Parent process id from /proc (Linux), or 0 when it cannot be read."""
+def macos_process_info(pid, sysctl_call=None):
+    """Read and validate one 648-byte kern.proc.pid kinfo_proc record."""
+    if sysctl_call is None:
+        try:
+            sysctl_call = ctypes.CDLL(None, use_errno=True).sysctl
+        except (AttributeError, OSError):
+            return None
     try:
-        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
-        return int(stat.rsplit(")", 1)[1].split()[1])
-    except (OSError, ValueError, IndexError):
-        return 0
+        sysctl_call.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+                                ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+        sysctl_call.restype = ctypes.c_int
+    except (AttributeError, TypeError):
+        pass
+    record = ctypes.create_string_buffer(648)
+    size = ctypes.c_size_t(648)
+    mib = (ctypes.c_int * 4)(1, 14, 1, int(pid))
+    try:
+        result = sysctl_call(mib, 4, record, ctypes.byref(size), None, 0)
+    except (OSError, TypeError, ValueError):
+        return None
+    if result != 0 or size.value != 648:
+        return None
+    actual_pid = struct.unpack_from("=i", record.raw, 40)[0]
+    if actual_pid != int(pid):
+        return None
+    start_seconds = struct.unpack_from("=q", record.raw, 0)[0]
+    parent_pid = struct.unpack_from("=i", record.raw, 560)[0]
+    start = datetime.datetime.fromtimestamp(start_seconds).strftime("%a %b %e %H:%M:%S %Y")
+    return {"pid": actual_pid, "start": " ".join(start.split()), "parent": parent_pid}
+
+
+def linux_process_info(pid):
+    """Read parent and start time from Linux procfs."""
+    try:
+        fields = Path(f"/proc/{int(pid)}/stat").read_text(encoding="ascii").rsplit(")", 1)[1].split()
+        parent_pid = int(fields[1])
+        start_ticks = int(fields[19])
+        boot_seconds = next(int(line.split()[1]) for line in Path("/proc/stat").read_text().splitlines()
+                            if line.startswith("btime "))
+        start_seconds = boot_seconds + start_ticks / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError, StopIteration, ZeroDivisionError):
+        return None
+    start = datetime.datetime.fromtimestamp(start_seconds).strftime("%a %b %e %H:%M:%S %Y")
+    return {"pid": int(pid), "start": " ".join(start.split()), "parent": parent_pid}
+
+
+def process_info(pid):
+    if sys.platform == "darwin":
+        return macos_process_info(pid)
+    if sys.platform.startswith("linux"):
+        return linux_process_info(pid)
+    return None
+
+
+def proc_parent(pid):
+    """Parent process id from the native process table."""
+    info = process_info(pid)
+    return info["parent"] if info else 0
 
 
 def ancestors(pid=None, limit=40):
-    """Process ids from this process up to the top, through libproc on macOS and /proc elsewhere (no ps)."""
+    """Process ids from this process to its ancestors through sysctl or procfs."""
     current = pid or os.getpid()
     chain = []
-    if sys.platform != "darwin":
-        while current > 1 and len(chain) < limit:
-            chain.append(current)
-            current = proc_parent(current)
-        return chain
-    lib = ctypes.CDLL(ctypes.util.find_library("proc"))
-
-    class BsdInfo(ctypes.Structure):
-        _fields_ = [("flags", ctypes.c_uint32), ("status", ctypes.c_uint32), ("xstatus", ctypes.c_uint32),
-                    ("pid", ctypes.c_uint32), ("ppid", ctypes.c_uint32), ("pad", ctypes.c_char * 116)]
-
     while current > 1 and len(chain) < limit:
         chain.append(current)
-        info = BsdInfo()
-        size = lib.proc_pidinfo(current, 3, 0, ctypes.byref(info), ctypes.sizeof(info))
-        current = info.ppid if size > 0 else 0
+        current = proc_parent(current)
     return chain
 
 
 def registry_dir():
-    return Path(os.environ.get("V8_WINDOW_REGISTRY") or Path.home() / ".lifeos" / "agent-start" / "registered")
+    return Path.home() / ".lifeos" / "agent-start" / "registered"
 
 
 def thread_registry_dir():
-    return Path(os.environ.get("V8_CODEX_THREAD_REGISTRY") or Path.home() / ".lifeos" / "agent-start" / "vscode-codex")
+    return Path.home() / ".lifeos" / "agent-start" / "vscode-codex"
 
 
 def process_started(pid):
     """Return the normalized process start time used by the helper registry, or empty when it cannot be read."""
-    try:
-        result = subprocess.run(["/bin/ps", "-o", "lstart=", "-p", str(pid)], check=False,
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=2)
-    except (OSError, subprocess.TimeoutExpired):
-        return ""
-    return " ".join(result.stdout.split()) if result.returncode == 0 else ""
+    info = process_info(pid)
+    return info["start"] if info else ""
 
 
 def valid_name(name):
@@ -271,7 +305,7 @@ def last_checkpoint(reads):
     return records[-1] if records else None
 
 
-def build_receipt(reads, chain, registry):
+def build_receipt(reads, chain, registry, thread_registry=None, thread_id=None):
     started = time.monotonic()
     manifest_path = reads / "manifest.json"
     manifest = {}
@@ -287,7 +321,10 @@ def build_receipt(reads, chain, registry):
         if listed.count(row["name"]) > 1:
             row.update(status="missing", note="listed more than once in the reads manifest")
     facts = manifest.get("facts") if isinstance(manifest.get("facts"), dict) else {}
-    name, surface = resolve_identity(chain, registry, os.environ.get("CODEX_THREAD_ID", ""), thread_registry_dir())
+    if thread_id is None:
+        thread_id = os.environ.get("CODEX_THREAD_ID", "")
+    name, surface = resolve_identity(chain, registry, thread_id,
+                                     thread_registry or thread_registry_dir())
     project = git_project()
     missing = []
     if not name:

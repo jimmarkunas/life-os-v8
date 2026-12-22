@@ -1,7 +1,11 @@
 import argparse
+import ctypes
+import datetime
 import json
 import os
 from pathlib import Path
+import struct
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -41,6 +45,8 @@ class ReceiptTests(unittest.TestCase):
         self.reads.mkdir()
         self.registry = base / "registered"
         self.registry.mkdir()
+        self.thread_registry = base / "threads"
+        self.thread_registry.mkdir()
         (self.registry / "4242").write_text("test-agent\nMon Dec 21 11:52:06 2026\nvscode\n", encoding="utf-8")
         patcher = mock.patch.object(startup, "process_started", side_effect=lambda pid: "Mon Dec 21 11:52:06 2026" if str(pid) == "4242" else "")
         patcher.start()
@@ -50,7 +56,7 @@ class ReceiptTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def receipt(self, chain=(9999, 4242)):
-        return startup.build_receipt(self.reads, list(chain), self.registry)
+        return startup.build_receipt(self.reads, list(chain), self.registry, self.thread_registry, thread_id="")
 
     def test_complete_reads_allow_consequential_work_and_record_hashes_not_content(self):
         write_reads(self.reads)
@@ -113,6 +119,61 @@ class ReceiptTests(unittest.TestCase):
 
 
 class IdentityTests(unittest.TestCase):
+    @staticmethod
+    def sysctl_stub(pid, seconds=1797871200, parent=7, status=0, returned_size=648):
+        raw = bytearray(648)
+        struct.pack_into("=q", raw, 0, seconds)
+        struct.pack_into("=i", raw, 40, pid)
+        struct.pack_into("=i", raw, 560, parent)
+
+        class Stub:
+            argtypes = None
+            restype = None
+
+            def __call__(self, mib, mib_length, oldp, oldlenp, newp, newlen):
+                ctypes.memmove(oldp, bytes(raw), len(raw))
+                ctypes.cast(oldlenp, ctypes.POINTER(ctypes.c_size_t)).contents.value = returned_size
+                return status
+
+        return Stub(), " ".join(datetime.datetime.fromtimestamp(seconds).strftime("%a %b %e %H:%M:%S %Y").split())
+
+    def test_sysctl_start_time_matches_registry_and_a_different_start_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            processes = Path(directory)
+            (processes / "4242").write_text("vsc-cx2\nMon Dec 21 11:52:00 2026\nvscode\n", encoding="utf-8")
+            stub, start = self.sysctl_stub(4242, seconds=1797870720)
+            with mock.patch.object(startup.ctypes, "CDLL", return_value=type("Lib", (), {"sysctl": stub})()):
+                self.assertEqual(startup.process_started(4242), start)
+            (processes / "4242").write_text(f"vsc-cx2\n{start}\nvscode\n", encoding="utf-8")
+            self.assertEqual(startup.resolve_identity([4242], processes, start_reader=lambda _pid: start), ("vsc-cx2", "vscode"))
+            self.assertEqual(startup.resolve_identity([4242], processes, start_reader=lambda _pid: "different"), ("", ""))
+
+    def test_sysctl_failed_read_and_wrong_pid_are_refused(self):
+        failed, _ = self.sysctl_stub(4242, status=-1)
+        wrong_size, _ = self.sysctl_stub(4242, returned_size=647)
+        wrong_pid, _ = self.sysctl_stub(4243)
+        for stub in (failed, wrong_size, wrong_pid):
+            with self.subTest(stub=stub), mock.patch.object(startup.ctypes, "CDLL", return_value=type("Lib", (), {"sysctl": stub})()):
+                self.assertIsNone(startup.macos_process_info(4242))
+
+    def test_parent_walk_uses_process_info(self):
+        parents = {4242: 3131, 3131: 2020, 2020: 1}
+        with mock.patch.object(startup, "process_info", side_effect=lambda pid: {"parent": parents[pid]}):
+            self.assertEqual(startup.ancestors(pid=4242), [4242, 3131, 2020])
+
+    def test_registry_directories_ignore_environment_overrides(self):
+        with mock.patch.dict(os.environ, {"V8_WINDOW_REGISTRY": "elsewhere", "V8_CODEX_THREAD_REGISTRY": "elsewhere"}):
+            self.assertEqual(startup.registry_dir(), Path.home() / ".lifeos" / "agent-start" / "registered")
+            self.assertEqual(startup.thread_registry_dir(), Path.home() / ".lifeos" / "agent-start" / "vscode-codex")
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS process table only")
+    def test_macos_parent_read_matches_python_parent_pid(self):
+        parent = os.getppid()
+        info = startup.macos_process_info(parent)
+        self.assertIsNotNone(info)
+        self.assertEqual(info["pid"], parent)
+        self.assertEqual(startup.ancestors(pid=os.getpid())[1], parent)
+
     def test_exact_thread_record_wins_for_its_own_live_thread(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -43,6 +43,14 @@ more than once is `missing`.
 | `unrelated_work` | always `allowed` |
 | `elapsed_ms` | time to build the receipt |
 
+On macOS, the startup helper reads one process record with libc `sysctl` using the
+`kern.proc.pid` MIB. It requires a successful read of the complete 648-byte
+`kinfo_proc` record and verifies the returned PID before using its start time or
+parent PID. The SDK headers place `p_starttime.tv_sec` at byte 0, `p_pid` at byte
+40 and `e_ppid` at byte 560. On Linux it reads the process start ticks and parent
+PID from `/proc/<pid>/stat` and the boot time from `/proc/stat`. Any failed or
+incomplete read leaves identity unresolved; the helper does not invoke `ps`.
+
 The receipt holds hashes and revisions, never source content. Exit code is 0 when consequential work is allowed, 3 when withheld.
 
 ## Consequential action gate

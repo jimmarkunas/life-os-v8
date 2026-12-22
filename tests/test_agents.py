@@ -92,6 +92,26 @@ class Connector(unittest.TestCase):
         self.event("SessionEnd", "C", "claude")
         self.assertIsNone(agents.wait({"session_id": "C"}, 0))
 
+    def test_a_sandboxed_send_gets_the_real_result_once_and_a_planted_link_is_not_followed(self):
+        with mock.patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": str(agents.STATE / "project")}):
+            self.event("SessionStart", "C", "claude")
+        self.event("SessionStart")
+        ask = lambda: agents.ask(["send", "vsc-cx1", "task-1", "LOS8-1"], "go")
+        with mock.patch.object(agents.time, "sleep", lambda _: agents.relay()):
+            self.assertEqual(ask(), ("sent vsc-cx1 task-1", 0))
+            self.assertEqual(ask(), ("refused duplicate task-1", 6))
+        self.assertEqual(self.queue.call_count, 1)
+        with mock.patch.object(agents, "PATIENCE", 0):
+            self.assertTrue(ask()[0].startswith("queued"))
+            self.assertTrue(ask()[0].startswith("refused relay_busy"))
+        agents.outbox().unlink()
+        secret = agents.STATE / "secret.json"
+        agents.write(secret, {"id": "x", "argv": ["send", "vsc-cx1", "task-2", "LOS8-2"], "text": "go"})
+        agents.outbox().symlink_to(secret)
+        agents.relay()
+        self.assertEqual(self.state("task-2"), "refused")
+        self.assertTrue(secret.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

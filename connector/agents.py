@@ -9,6 +9,8 @@
 
 A task goes sent -> taken -> answered, and only the chat moves it: it takes the task itself, and it answers by ending its message
 with [done TASK]. Only documented features are used: hooks (both), asyncRewake (Claude) and `codex queue` (Codex).
+A sandboxed chat cannot check processes, write here or reach Codex. Its `send` and `list` leave the request in the project's .v8 folder
+and the open Claude chat's `wait` hook, which runs outside the sandbox, makes the same checks, does it and gives back the result.
 The newest chat opened in VS Code has the name; an older one simply no longer has it, so no numbered names pile up."""
 
 import fcntl
@@ -18,6 +20,7 @@ import re
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 STATE = Path.home() / ".lifeos" / "v8"
@@ -28,6 +31,7 @@ GIVEN = re.compile(r"\(task (" + TASK.pattern + r"), ")
 TAKE_BY = 600  # seconds a chat has to take a task; later it is refused, so a chat opened again tomorrow never runs an old one
 DONE_BY = 7200  # seconds a taken task holds its chat and ticket
 TEXT_MAX = 8000
+PATIENCE = 40  # seconds a sandboxed sender waits for the relay; longer than one delivery to Codex may take
 
 
 def read(path):
@@ -146,11 +150,74 @@ def take(task, session):
 def reply(task):
     found = read(task_path(task)) if TASK.fullmatch(task) else {}
     if not found:
-        return "refused no_such_task", 8
+        last = read(STATE / "said.json")  # a relayed send that was refused after its sender stopped waiting
+        return (last["said"], last["code"]) if last.get("task") == task else ("refused no_such_task", 8)
     if found["state"] == "answered":
         return f"answered {found['name']} {task}\n{found['answer']}", 0
     late = {"sent": "never_taken", "taken": "no_answer"}[found["state"]]
     return f"{found['state'] if is_open(found) else late} {found['name']} {task}", 0
+
+
+def act(argv, text):
+    if argv == ["list"]:
+        jobs = {t["name"]: t["task"] for t in open_tasks()}
+        return "\n".join(f"{name} {'live' if live(window(name)) else 'gone'} {jobs.get(name, '-')}" for name in NAMES.values()), 0
+    if argv[:1] == ["send"] and len(argv) == 4:
+        return send(*argv[1:], text)
+    return __doc__, 2
+
+
+def outbox():
+    project = window(NAMES["claude"]).get("project")
+    return Path(project) / ".v8" / "send.json" if project else None
+
+
+def ask(argv, text):
+    """Inside a sandbox: leave the request for the relay, and wait for what it says."""
+    box, mine = outbox(), uuid.uuid4().hex
+    if not box:
+        return "refused no_relay: open a new Claude chat in VS Code", 9
+    draft = box.with_name(f"send.{mine}")
+    try:
+        write(draft, {"id": mine, "argv": argv, "text": text})
+        try:
+            if time.time() - box.stat().st_mtime > TAKE_BY:
+                box.unlink()  # left when no relay was running
+        except FileNotFoundError:
+            pass
+        os.link(draft, box)  # whole, and only when no other request is waiting
+    except FileExistsError:
+        return "refused relay_busy: another request is waiting", 9
+    except OSError as error:
+        return f"refused no_relay: {error.strerror}", 9
+    finally:
+        draft.unlink(missing_ok=True)
+    until = time.time() + PATIENCE
+    while time.time() < until:
+        last = read(STATE / "said.json")
+        if last.get("id") == mine:
+            return last["said"], last["code"]
+        time.sleep(0.2)
+    if read(box).get("id") == mine:
+        return "queued: goes out when the open Claude chat ends its turn, or never after 10 minutes; `reply` tells which", 0
+    return "unknown: the relay took it but has not answered; ask `reply` before sending again", 9
+
+
+def relay():
+    """Outside the sandbox: do the one waiting request. It is only data: never a path or a command, and a link is not followed."""
+    box = outbox()
+    try:
+        with open(os.open(box, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as waiting:
+            age, raw = time.time() - os.fstat(waiting.fileno()).st_mtime, waiting.read(TEXT_MAX * 8)
+        box.unlink()  # before acting: a request is done at most once
+        asked = json.loads(raw)
+        argv, text = asked["argv"], asked["text"]
+        if age > TAKE_BY or not all(isinstance(part, str) for part in [asked["id"], text, *argv]):
+            return
+        said, code = act(argv, text)
+        write(STATE / "said.json", {"id": asked["id"], "task": argv[1] if len(argv) > 1 else "", "said": said, "code": code})
+    except (OSError, ValueError, KeyError, TypeError):
+        return  # nothing waiting, or not a request
 
 
 def hook(kind, event, me):
@@ -162,7 +229,8 @@ def hook(kind, event, me):
         chain = parents(me)
         host = next((pid for pid, _ in chain if os.path.basename(ps("comm", pid)) == kind), None)
         if host and any("Code Helper (Plugin)" in command for _, command in chain):
-            write(STATE / "windows" / f"{name}.json", {"name": name, "kind": kind, "session": session, "pid": host,
+            project = os.environ.get("CLAUDE_PROJECT_DIR") or str(event.get("cwd") or "")
+            write(STATE / "windows" / f"{name}.json", {"name": name, "kind": kind, "session": session, "pid": host, "project": project,
                                                        "began": ps("lstart", host), "program": ps("comm", host)})
     elif what == "UserPromptSubmit" and kind == "codex":
         given = GIVEN.match(str(event.get("prompt") or ""))
@@ -188,6 +256,7 @@ def wait(event, pause=1):
             break
         time.sleep(pause)
     while mine and session and window(NAMES["claude"]).get("session") == session and live(window(NAMES["claude"])):
+        relay()
         for task in open_tasks():
             if task["session"] == session and task["state"] == "sent" and take(task["task"], session):
                 return wording(task)
@@ -209,17 +278,14 @@ def main(argv):
         if said:
             print(json.dumps(said))
         return 0
-    if argv == ["list"]:
-        for name in NAMES.values():
-            job = next((t["task"] for t in open_tasks() if t["name"] == name), "-")
-            print(name, "live" if live(window(name)) else "gone", job)
-        return 0
-    if argv[:1] == ["send"] and len(argv) == 4:
-        said, code = send(*argv[1:], sys.stdin.read(TEXT_MAX + 1))
-    elif argv[:1] == ["reply"] and len(argv) == 2:
+    if argv[:1] == ["reply"] and len(argv) == 2:
         said, code = reply(argv[1])
     else:
-        said, code = __doc__, 2
+        text = sys.stdin.read(TEXT_MAX + 1) if argv[:1] == ["send"] else ""
+        try:
+            said, code = act(argv, text)
+        except PermissionError:  # a sandbox: nothing was recorded or sent
+            said, code = ask(argv, text)
     print(said)
     return code
 

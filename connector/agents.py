@@ -232,6 +232,7 @@ def hook(kind, event, me):
             project = os.environ.get("CLAUDE_PROJECT_DIR") or str(event.get("cwd") or "")
             write(STATE / "windows" / f"{name}.json", {"name": name, "kind": kind, "session": session, "pid": host, "project": project,
                                                        "began": ps("lstart", host), "program": ps("comm", host)})
+            return {"hookSpecificOutput": {"hookEventName": what, "additionalContext": f"You are {name.upper()}."}}
     elif what == "UserPromptSubmit" and kind == "codex":
         given = GIVEN.match(str(event.get("prompt") or ""))
         if given and task_path(given.group(1)).exists() and not take(given.group(1), session):

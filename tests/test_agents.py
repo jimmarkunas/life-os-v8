@@ -93,6 +93,11 @@ class Connector(unittest.TestCase):
         self.send("task-1", name="vsc-cc1")
         self.assertIn("(task task-1, LOS8-1) go", agents.wait({"session_id": "C"}, 0))
         self.assertIsNone(agents.wait({"session_id": "other"}, 0))
+        self.event("Stop", "C", "claude", last_assistant_message="Jim's own turn, which was running when the task came")
+        self.assertEqual(self.state("task-1"), "taken")
+        self.assertEqual(self.send("task-2", "LOS8-2", "vsc-cc1"), "refused busy vsc-cc1 task-1")
+        self.event("Stop", "C", "claude", last_assistant_message="no mark")
+        self.assertEqual(self.state("task-1"), "stopped")
         self.event("SessionEnd", "C", "claude")
         self.assertIsNone(agents.wait({"session_id": "C"}, 0))
 

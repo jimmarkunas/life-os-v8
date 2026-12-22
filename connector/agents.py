@@ -179,7 +179,11 @@ def hook(kind, event, me):
             if task.get("session") != session or task["state"] not in ("taken", "stopped"):
                 continue
             ended = re.fullmatch(r"(.*)\[done " + re.escape(task["task"]) + r"\][\s`*.]*", said, re.DOTALL)
-            new = {"state": "answered", "answer": ended.group(1).rstrip("`* \t\r\n")[:TEXT_MAX]} if ended else {"state": "stopped"}
+            # A Claude chat may be handed the task during another turn, so the first turn to end may not be the one that got it.
+            turns = task.get("turns", 0) + 1
+            new = {"state": "stopped" if kind == "codex" or turns > 1 else "taken", "turns": turns}
+            if ended:
+                new = {"state": "answered", "answer": ended.group(1).rstrip("`* \t\r\n")[:TEXT_MAX]}
             write(task_path(task["task"]), dict(task, **new))
     elif what == "SessionEnd" and window(name).get("session") == session:
         (STATE / "windows" / f"{name}.json").unlink()

@@ -52,6 +52,16 @@ class Connector(unittest.TestCase):
             self.assertEqual(self.state("task-1"), "stopped")
         self.assertEqual(self.send("task-3", name="vsc-cc1"), "sent vsc-cc1 task-3")  # a stopped task holds nothing up
         self.event("Stop", last_assistant_message="It works. **[done task-1]**\r\n")
+        self.assertIsNone(self.event("UserPromptSubmit", prompt=f"(task {self.send('task-4', 'LOS8-4').split()[-1]}, LOS8-4) go"))
+        self.event("Stop", last_assistant_message="[done task-1]")  # the mark of another task
+        self.assertEqual(self.state("task-4"), "stopped")
+        expired = {"task": "task-0", "ticket": "LOS8-9", "name": "vsc-cx1", "session": "A", "state": "taken", "sent": 1}
+        agents.write(agents.task_path("task-0"), expired)
+        self.send("task-5", "LOS8-5")
+        agents.take("task-5", "A")
+        self.event("Stop", last_assistant_message="Clean. [done tsk-5]")  # a slip of the pen
+        self.assertEqual(agents.reply("task-5")[0], "answered vsc-cx1 task-5\nClean.")
+        self.assertEqual(self.state("task-0"), "stopped")
         self.assertEqual(agents.reply("task-1")[0], "answered vsc-cx1 task-1\nIt works.")
 
     def test_an_old_or_repeated_task_never_runs(self):
@@ -100,6 +110,25 @@ class Connector(unittest.TestCase):
         self.assertEqual(self.state("task-1"), "stopped")
         self.event("SessionEnd", "C", "claude")
         self.assertIsNone(agents.wait({"session_id": "C"}, 0))
+
+    def test_the_agent_that_asked_gets_the_answer_once_and_an_answer_never_bounces(self):
+        self.event("SessionStart")
+        self.event("SessionStart", "C", "claude")
+        self.send("task-1", name="vsc-cc1")
+        agents.take("task-1", "C")
+        ask = lambda task, who: agents.send("vsc-cx1", task, "LOS8-1", f"please review\nReply to: {who}")[0]
+        self.assertEqual(ask("task-2", "VSC-CX1"), "refused bad_request")  # not to itself
+        self.assertEqual(self.send("task-2"), "refused ticket_owned vsc-cc1 task-1")  # nobody else may use the owner's ticket
+        self.assertEqual(ask("task-2", "VSC-CC1"), "sent vsc-cx1 task-2")
+        agents.take("task-2", "A")
+        for _ in range(2):
+            self.event("Stop", last_assistant_message="Clean. [done task-2]")
+        self.assertIn("VSC-CX1 answered your task task-2:\n\nClean.", agents.wait({"session_id": "C"}, 0))
+        self.assertEqual(self.state("task-2-answered"), "given")
+        self.event("Stop", "C", "claude", last_assistant_message="All reviewed. [done task-1]")
+        self.assertEqual(agents.reply("task-1")[0], "answered vsc-cc1 task-1\nAll reviewed.")
+        self.assertEqual(agents.open_tasks(), [])
+        self.assertEqual(len(agents.all_tasks()), 3)
 
 
 if __name__ == "__main__":

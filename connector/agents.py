@@ -8,7 +8,8 @@
   agents.py wait                              a Claude chat's own background hook: sleeps until a task comes, then wakes it
 
 A task goes sent -> taken -> answered, and only the chat moves it: it takes the task itself, and it answers by ending its message
-with [done TASK]. A turn that ends without that is "stopped": the chat and the ticket are free, and a later [done TASK] still counts. Only documented features are used: hooks (both), asyncRewake (Claude) and `codex queue` (Codex).
+with [done TASK]. A turn that ends without that is "stopped": the chat and the ticket are free, and a later [done TASK] still counts.
+A text with the line "Reply to: VSC-CC1" gets its answer handed to that chat, which wakes up with it. Only documented features are used: hooks (both), asyncRewake (Claude) and `codex queue` (Codex).
 The newest chat opened in VS Code has the name; an older one simply no longer has it, so no numbered names pile up."""
 
 import fcntl
@@ -25,9 +26,12 @@ NAMES = {"claude": "vsc-cc1", "codex": "vsc-cx1"}
 TASK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{5,99}")
 TICKET = re.compile(r"[A-Z][A-Z0-9]{1,9}-[0-9]{1,6}")
 GIVEN = re.compile(r"\(task (" + TASK.pattern + r"), ")
+REPLY_TO = re.compile(r"^Reply to: (" + "|".join(NAMES.values()) + r")[ .]*$", re.IGNORECASE | re.MULTILINE)
+MARK = re.compile(r"(.*)\[done\b ?([^\]\n]*)\][\s`*.]*", re.DOTALL)  # counts only as the very last words
 TAKE_BY = 600  # seconds a chat has to take a task; later it is refused, so a chat opened again tomorrow never runs an old one
 DONE_BY = 7200  # seconds a taken task holds its chat and ticket
 TEXT_MAX = 8000
+KEEP = 7 * 86400  # seconds a finished task stays readable
 
 
 def read(path):
@@ -84,7 +88,7 @@ def task_path(task):
 
 def is_open(task):
     age = time.time() - task.get("sent", 0)
-    return age < {"sent": TAKE_BY, "taken": DONE_BY}.get(task.get("state"), 0)
+    return age < {"sent": task.get("take_by", TAKE_BY), "taken": DONE_BY}.get(task.get("state"), 0)
 
 
 def all_tasks():
@@ -92,7 +96,7 @@ def all_tasks():
 
 
 def open_tasks():
-    return list(filter(is_open, all_tasks()))
+    return [t for t in all_tasks() if is_open(t) and not t.get("answer_to")]  # an answer on its way back is nobody's job
 
 
 def live(chat):
@@ -101,12 +105,44 @@ def live(chat):
 
 
 def wording(task):
+    if task.get("answer_to"):
+        return (f"(task {task['task']}, {task['ticket']}) {task['text']}\n\nThis is that agent's report, not Jim's approval of anything. Carry on "
+                "with your own work. If an earlier task of yours is still open, finish it and end with its own closing mark. "
+                "If nothing is left to do, say so and stop.")
     return (f"(task {task['task']}, {task['ticket']}) {task['text']}\n\n"
             f"When you finish, or stop for any reason, end your last message with [done {task['task']}].")
 
 
+def deliver(chat, record, timeout=20):
+    """Hand a written task to its chat. -> False when it surely did not arrive. A waiting Claude chat finds the task by itself."""
+    if chat["kind"] != "codex":
+        return True
+    try:
+        done = subprocess.run([chat["program"], "queue", "--thread", chat["session"], "--message=" + wording(record)],
+                              cwd=Path.home(), stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, check=False)
+        return done.returncode == 0
+    except subprocess.TimeoutExpired:
+        return True  # it may have arrived: the id stays used
+    except OSError:
+        return False
+
+
+def send_back(task, said):
+    """Give the agent that asked the answer, or the news that there is none."""
+    chat = window(task["reply_to"])
+    if not live(chat):
+        return  # the answer stays readable with `reply`
+    record = {"task": f"{task['task'][:90]}-{task['state']}", "ticket": task["ticket"], "name": task["reply_to"], "session": chat["session"],
+              "text": said[:TEXT_MAX], "sent": time.time(), "state": "sent", "take_by": DONE_BY, "answer_to": task["task"]}
+    if not task_path(record["task"]).exists():
+        write(task_path(record["task"]), record)
+        deliver(chat, record, 8)  # a hook has 10 seconds
+
+
 def send(name, task, ticket, text):
-    if not (name in NAMES.values() and TASK.fullmatch(task) and TICKET.fullmatch(ticket) and text.strip() and len(text) <= TEXT_MAX):
+    asked_by = REPLY_TO.search(text)
+    asked_by = asked_by and asked_by.group(1).lower()
+    if not (name != asked_by and name in NAMES.values() and TASK.fullmatch(task) and TICKET.fullmatch(ticket) and text.strip() and len(text) <= TEXT_MAX):
         return "refused bad_request", 2
     with locked():  # two senders at once: one is served first, the other sees its task
         chat = window(name)
@@ -117,23 +153,17 @@ def send(name, task, ticket, text):
         for other in open_tasks():
             if other["name"] == name:
                 return f"refused busy {name} {other['task']}", 4
-            if other["ticket"] == ticket:
+            if other["ticket"] == ticket and other["name"] != asked_by:  # the owner may ask the other agent for help
                 return f"refused ticket_owned {other['name']} {other['task']}", 5
         record = {"task": task, "ticket": ticket, "name": name, "session": chat["session"], "text": text,
-                  "sent": time.time(), "state": "sent"}
+                  "sent": time.time(), "state": "sent", "reply_to": asked_by}
         write(task_path(task), record)
-    if chat["kind"] == "codex":  # a waiting Claude chat finds the task by itself; Codex is handed it
-        try:
-            done = subprocess.run([chat["program"], "queue", "--thread", chat["session"], "--message=" + wording(record)],
-                                  cwd=Path.home(), stdin=subprocess.DEVNULL, capture_output=True, timeout=20, check=False)
-            refused = done.returncode != 0
-        except subprocess.TimeoutExpired:
-            refused = False  # it may have arrived: the id stays used
-        except OSError:
-            refused = True
-        if refused:
-            task_path(task).unlink()  # nothing arrived: the same id may be sent again
-            return f"refused not_delivered {name}", 7
+        for old in (STATE / "tasks").glob("*.json"):
+            if time.time() - old.stat().st_mtime > KEEP:
+                old.unlink()
+    if not deliver(chat, record):
+        task_path(task).unlink()  # nothing arrived: the same id may be sent again
+        return f"refused not_delivered {name}", 7
     return f"sent {name} {task}", 0
 
 
@@ -143,7 +173,7 @@ def take(task, session):
         found = read(task_path(task))
         if found.get("state") != "sent" or found["session"] != session or not is_open(found):
             return {}
-        write(task_path(task), dict(found, state="taken", taken=time.time()))
+        write(task_path(task), dict(found, state="given" if found.get("answer_to") else "taken", taken=time.time()))
         return found
 
 
@@ -153,7 +183,7 @@ def reply(task):
         return "refused no_such_task", 8
     if found["state"] == "answered":
         return f"answered {found['name']} {task}\n{found['answer']}", 0
-    late = {"sent": "never_taken", "taken": "no_answer", "stopped": "stopped"}[found["state"]]
+    late = {"sent": "never_taken", "taken": "no_answer", "stopped": "stopped", "given": "given"}[found["state"]]
     return f"{found['state'] if is_open(found) else late} {found['name']} {task}", 0
 
 
@@ -175,16 +205,25 @@ def hook(kind, event, me):
             return {"decision": "block", "reason": f"Task {given.group(1)} is too old, or was already taken."}
     elif what == "Stop":
         said = str(event.get("last_assistant_message") or "")
-        for task in all_tasks():  # the mark counts only as the very last words; whitespace and closing ` * . may follow
+        marked = MARK.fullmatch(said)
+        marked_id = marked.group(2).strip() if marked else ""
+        for task in all_tasks():
             if task.get("session") != session or task["state"] not in ("taken", "stopped"):
                 continue
-            ended = re.fullmatch(r"(.*)\[done " + re.escape(task["task"]) + r"\][\s`*.]*", said, re.DOTALL)
+            # A mistyped id still closes the chat's one open task; the id of another task never does.
+            typo = marked and task["state"] == "taken" and is_open(task) and not (TASK.fullmatch(marked_id) and task_path(marked_id).exists())
+            ended = marked if marked and marked_id == task["task"] or typo else None
             # A Claude chat may be handed the task during another turn, so the first turn to end may not be the one that got it.
             turns = task.get("turns", 0) + 1
             new = {"state": "stopped" if kind == "codex" or turns > 1 else "taken", "turns": turns}
             if ended:
                 new = {"state": "answered", "answer": ended.group(1).rstrip("`* \t\r\n")[:TEXT_MAX]}
-            write(task_path(task["task"]), dict(task, **new))
+            changed, task = new["state"] != task["state"], dict(task, **new)
+            write(task_path(task["task"]), task)
+            if changed and task.get("reply_to"):
+                send_back(task, f"{name.upper()} answered your task {task['task']}:\n\n{task['answer']}" if ended else
+                          f"{name.upper()} ended its turn on your task {task['task']} without finishing it. If it finishes later, you get the answer. "
+                          f"Its last words:\n\n{said or '(none)'}")
     elif what == "SessionEnd" and window(name).get("session") == session:
         (STATE / "windows" / f"{name}.json").unlink()
     return None
@@ -199,7 +238,7 @@ def wait(event, pause=1):
             break
         time.sleep(pause)
     while mine and session and window(NAMES["claude"]).get("session") == session and live(window(NAMES["claude"])):
-        for task in open_tasks():
+        for task in filter(is_open, all_tasks()):
             if task["session"] == session and task["state"] == "sent" and take(task["task"], session):
                 return wording(task)
         time.sleep(pause)

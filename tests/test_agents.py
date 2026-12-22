@@ -45,7 +45,7 @@ class Connector(unittest.TestCase):
         self.assertEqual(self.send("task-2", "LOS8-2"), "refused busy vsc-cx1 task-1")
         self.event("SessionStart", "C", "claude")
         self.assertEqual(self.send("task-2", name="vsc-cc1"), "refused ticket_owned vsc-cx1 task-1")
-        for session, said in (("A", ""), ("A", "about something else"), ("B", "[done task-1]")):
+        for session, said in (("A", ""), ("A", "about something else"), ("A", "I cannot write [done task-1] yet, a test fails"), ("B", "[done task-1]")):
             self.event("Stop", session, last_assistant_message=said)
             self.assertEqual(self.state("task-1"), "taken")
         self.event("Stop", last_assistant_message="It works. [done task-1]")

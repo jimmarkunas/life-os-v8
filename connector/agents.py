@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""V8 connector: name an agent, send it a task, read its answer. Standard library only; runs on the Mac from ~/.lifeos/v8.
+"""V8 connector: name an agent, send it a task, read its answer. Standard library only; runs on the Mac as ~/.lifeos/bin/v8_agents.py.
 
   agents.py list                              one line per name: the chat is live or gone, and the task it is on
   agents.py send NAME TASK TICKET < text      give one task; a task id is used once, and a ticket has one owner at a time
@@ -169,11 +169,11 @@ def hook(kind, event, me):
         if given and task_path(given.group(1)).exists() and not take(given.group(1), session):
             return {"decision": "block", "reason": f"Task {given.group(1)} is too old, or was already taken."}
     elif what == "Stop":
-        said = str(event.get("last_assistant_message") or "")
+        said = str(event.get("last_assistant_message") or "").rstrip(" \n`*.")  # the mark counts only as the very last words
         for task in open_tasks():
             mark = f"[done {task['task']}]"
-            if task["session"] == session and task["state"] == "taken" and mark in said:
-                write(task_path(task["task"]), dict(task, state="answered", answer=said.replace(mark, "").strip()[:TEXT_MAX]))
+            if task["session"] == session and task["state"] == "taken" and said.endswith(mark):
+                write(task_path(task["task"]), dict(task, state="answered", answer=said[: -len(mark)].rstrip(" \n`*")[:TEXT_MAX]))
     elif what == "SessionEnd" and window(name).get("session") == session:
         (STATE / "windows" / f"{name}.json").unlink()
     return None

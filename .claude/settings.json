@@ -16,12 +16,12 @@
         "hooks": [
           {
             "type": "command",
-            "command": "[ ! -f \"$HOME/.lifeos/v8/agents.py\" ] || /usr/bin/python3 -I \"$HOME/.lifeos/v8/agents.py\" hook claude",
+            "command": "[ ! -f \"$HOME/.lifeos/bin/v8_agents.py\" ] || /usr/bin/python3 -I \"$HOME/.lifeos/bin/v8_agents.py\" hook claude",
             "timeout": 10
           },
           {
             "type": "command",
-            "command": "[ ! -f \"$HOME/.lifeos/v8/agents.py\" ] || /usr/bin/python3 -I \"$HOME/.lifeos/v8/agents.py\" wait",
+            "command": "[ ! -f \"$HOME/.lifeos/bin/v8_agents.py\" ] || /usr/bin/python3 -I \"$HOME/.lifeos/bin/v8_agents.py\" wait",
             "asyncRewake": true,
             "timeout": 86400
           }
@@ -33,12 +33,12 @@
         "hooks": [
           {
             "type": "command",
-            "command": "[ ! -f \"$HOME/.lifeos/v8/agents.py\" ] || /usr/bin/python3 -I \"$HOME/.lifeos/v8/agents.py\" hook claude",
+            "command": "[ ! -f \"$HOME/.lifeos/bin/v8_agents.py\" ] || /usr/bin/python3 -I \"$HOME/.lifeos/bin/v8_agents.py\" hook claude",
             "timeout": 10
           },
           {
             "type": "command",
-            "command": "[ ! -f \"$HOME/.lifeos/v8/agents.py\" ] || /usr/bin/python3 -I \"$HOME/.lifeos/v8/agents.py\" wait",
+            "command": "[ ! -f \"$HOME/.lifeos/bin/v8_agents.py\" ] || /usr/bin/python3 -I \"$HOME/.lifeos/bin/v8_agents.py\" wait",
             "asyncRewake": true,
             "timeout": 86400
           }
@@ -50,7 +50,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "[ ! -f \"$HOME/.lifeos/v8/agents.py\" ] || /usr/bin/python3 -I \"$HOME/.lifeos/v8/agents.py\" hook claude",
+            "command": "[ ! -f \"$HOME/.lifeos/bin/v8_agents.py\" ] || /usr/bin/python3 -I \"$HOME/.lifeos/bin/v8_agents.py\" hook claude",
             "timeout": 10
           }
         ]

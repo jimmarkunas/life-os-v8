@@ -211,7 +211,7 @@ def hook(kind, event, me):
             if task.get("session") != session or task["state"] not in ("taken", "stopped"):
                 continue
             # A mistyped id still closes the chat's one open task; the id of another task never does.
-            typo = marked and task["state"] == "taken" and not (TASK.fullmatch(marked_id) and task_path(marked_id).exists())
+            typo = marked and task["state"] == "taken" and is_open(task) and not (TASK.fullmatch(marked_id) and task_path(marked_id).exists())
             ended = marked if marked and marked_id == task["task"] or typo else None
             # A Claude chat may be handed the task during another turn, so the first turn to end may not be the one that got it.
             turns = task.get("turns", 0) + 1

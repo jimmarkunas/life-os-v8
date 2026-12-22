@@ -55,10 +55,13 @@ class Connector(unittest.TestCase):
         self.assertIsNone(self.event("UserPromptSubmit", prompt=f"(task {self.send('task-4', 'LOS8-4').split()[-1]}, LOS8-4) go"))
         self.event("Stop", last_assistant_message="[done task-1]")  # the mark of another task
         self.assertEqual(self.state("task-4"), "stopped")
+        expired = {"task": "task-0", "ticket": "LOS8-9", "name": "vsc-cx1", "session": "A", "state": "taken", "sent": 1}
+        agents.write(agents.task_path("task-0"), expired)
         self.send("task-5", "LOS8-5")
         agents.take("task-5", "A")
         self.event("Stop", last_assistant_message="Clean. [done tsk-5]")  # a slip of the pen
         self.assertEqual(agents.reply("task-5")[0], "answered vsc-cx1 task-5\nClean.")
+        self.assertEqual(self.state("task-0"), "stopped")
         self.assertEqual(agents.reply("task-1")[0], "answered vsc-cx1 task-1\nIt works.")
 
     def test_an_old_or_repeated_task_never_runs(self):

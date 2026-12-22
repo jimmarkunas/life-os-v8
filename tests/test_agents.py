@@ -66,6 +66,7 @@ class Connector(unittest.TestCase):
         self.table["command"] = "zsh"
         self.assertIsNone(self.event("SessionStart"))
         self.assertEqual(self.send("task-1"), "refused not_open vsc-cx1")
+        self.assertEqual(self.send("task-1", name="../../planted"), "refused bad_request")
         self.table["command"] = "Code Helper (Plugin)"
         self.assertIn("You are VSC-CX1.", str(self.event("SessionStart")))
         self.event("SessionStart", "B")

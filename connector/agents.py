@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """V8 connector: name an agent, send it a task, read its answer. Standard library only; runs on the Mac as ~/.lifeos/bin/v8_agents.py.
 
-  agents.py list                              one line per name: the chat is live or gone, and the task it is on
+  agents.py list                              the open chats, one line each, in the form Buzz reads
   agents.py send NAME TASK TICKET < text      give one task; a task id is used once, and a ticket has one owner at a time
   agents.py reply TASK                        where the task stands, then its answer
   agents.py hook claude|codex                 called by the chat itself on its lifecycle events, never by hand
@@ -102,7 +102,7 @@ def wording(task):
 
 
 def send(name, task, ticket, text):
-    if not (TASK.fullmatch(task) and TICKET.fullmatch(ticket) and text.strip() and len(text) <= TEXT_MAX):
+    if not (name in NAMES.values() and TASK.fullmatch(task) and TICKET.fullmatch(ticket) and text.strip() and len(text) <= TEXT_MAX):
         return "refused bad_request", 2
     with locked():  # two senders at once: one is served first, the other sees its task
         chat = window(name)
@@ -216,9 +216,10 @@ def main(argv):
         print("refused sandboxed: send through Buzz")
         return 9
     if argv == ["list"]:
-        for name in NAMES.values():
-            job = next((t["task"] for t in open_tasks() if t["name"] == name), "-")
-            print(name, "live" if live(window(name)) else "gone", job)
+        for chat in filter(live, map(window, NAMES.values())):
+            job = next((t for t in open_tasks() if t["name"] == chat["name"]), {})
+            print(chat["name"], job.get("ticket", "-"), "vscode", job.get("task", "registered"), chat["pid"], chat["began"],
+                  "UTC state=" + ("working" if job else "idle"), "project=life-os-v8")
         return 0
     if argv[:1] == ["send"] and len(argv) == 4:
         said, code = send(*argv[1:], sys.stdin.read(TEXT_MAX + 1))

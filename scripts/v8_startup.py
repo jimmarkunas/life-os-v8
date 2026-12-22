@@ -40,6 +40,7 @@ KINDS = ("decision", "completed", "scope", "blocker", "handoff")
 CHECKPOINT_FIELDS = ("wording", "rationale", "conditions", "evidence", "next")
 # The gate cannot fetch live canon, so a receipt and the saved reads behind it expire.
 MAX_AGE_SECONDS = 3600
+MAX_SOURCE_AGE_SECONDS = 300
 TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 
@@ -215,7 +216,7 @@ def git_project():
 # ---- receipt ---------------------------------------------------------------------------------------------
 
 def check_source(name, entry, reads):
-    """-> the receipt row of one required source. A source counts as read only when its content file exists and is not empty."""
+    """Return a source row only when its connector revision is current and read recently."""
     row = {"name": name, "status": "missing", "revision": None, "sha256": None, "read_at": None,
            "coverage": "unspecified", "note": ""}
     if not isinstance(entry, dict):
@@ -229,22 +230,44 @@ def check_source(name, entry, reads):
         row["status"] = claimed
         row["note"] = str(entry.get("note", ""))[:200]
         return row
-    path = (reads / str(entry.get("file", ""))).resolve()
+    file_name = entry.get("file")
+    if not isinstance(file_name, str) or not file_name:
+        row["note"] = "source content path is missing or malformed"
+        return row
+    path = (reads / file_name).resolve()
     if reads.resolve() not in path.parents or not path.is_file() or path.stat().st_size == 0:
         row["note"] = "claimed read but no content file" if claimed == "read" else "no content file"
         return row
     row["sha256"] = sha256_file(path)
     row["read_at"] = datetime.datetime.fromtimestamp(path.stat().st_mtime, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     current = entry.get("current_revision")
-    if not revision:
+    if not isinstance(revision, str) or not revision.strip():
         row["status"] = "missing"
         row["note"] = "content present but no revision recorded"
-    elif current and current != revision:
+    elif not isinstance(current, str) or not current.strip():
+        row["status"] = "stale"
+        row["note"] = "current server revision is missing; reread this source"
+    elif current != revision:
         row["status"] = "stale"
         row["note"] = f"read revision differs from current revision {current}"
     else:
-        row["status"] = "read"
+        age = (datetime.datetime.now(datetime.timezone.utc)
+               - datetime.datetime.fromtimestamp(path.stat().st_mtime, datetime.timezone.utc)).total_seconds()
+        if age < -60 or age > MAX_SOURCE_AGE_SECONDS:
+            row["status"] = "stale"
+            row["note"] = "source read is not recent; reread this source"
+        else:
+            row["status"] = "read"
     return row
+
+
+class CheckpointAmbiguousError(ValueError):
+    """Canonical sources disagree about the latest checkpoint for an id."""
+
+
+def checkpoint_digest(entry):
+    body = {field: entry.get(field) for field in ("case", "kind", "title") + CHECKPOINT_FIELDS}
+    return hashlib.sha256(json.dumps(body, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def canonical_checkpoints(reads):
@@ -264,8 +287,14 @@ def canonical_checkpoints(reads):
         if (not isinstance(source, dict) or source.get("name") not in REQUIRED_SOURCES
                 or counts.get(str(source.get("name"))) != 1 or source.get("status") != "read"):
             continue
+        if check_source(source["name"], source, reads)["status"] != "read":
+            continue
         revision = source.get("revision")
-        if not revision or not source.get("current_revision") or source["current_revision"] != revision:
+        if not isinstance(source.get("file"), str):
+            continue
+        if (not isinstance(revision, str) or not revision.strip()
+                or not isinstance(source.get("current_revision"), str)
+                or source["current_revision"] != revision):
             continue
         path = (reads / str(source.get("file", ""))).resolve()
         if reads.resolve() not in path.parents or not path.is_file():
@@ -286,17 +315,37 @@ def canonical_checkpoints(reads):
                 continue
             if any(not isinstance(entry.get(field), str) for field in ("case", "title") + CHECKPOINT_FIELDS):
                 continue
-            if entry.get("kind") not in KINDS or not isinstance(entry.get("revision"), int) or entry["revision"] < 1:
+            if (entry.get("kind") not in KINDS or not isinstance(entry.get("revision"), int)
+                    or isinstance(entry.get("revision"), bool) or entry["revision"] < 1):
                 continue
-            if entry.get("id") != checkpoint_id(entry.get("case", ""), entry.get("kind", ""), entry.get("title", "")):
+            if entry.get("id") != checkpoint_id(entry["case"], entry["kind"], entry["title"]):
                 continue
-            if not isinstance(entry.get("updated"), str):
+            if not isinstance(entry.get("updated"), str) or not isinstance(entry.get("sha256"), str):
+                continue
+            try:
+                updated = datetime.datetime.fromisoformat(entry["updated"].replace("Z", "+00:00"))
+                updated_timestamp = updated.timestamp()
+            except (ValueError, OverflowError, OSError):
+                continue
+            if updated.tzinfo is None or entry["sha256"] != checkpoint_digest(entry):
                 continue
             records.append({"id": entry["id"], "revision": entry["revision"], "case": entry["case"],
                             "kind": entry["kind"], "sha256": hashlib.sha256(json.dumps(entry, sort_keys=True).encode("utf-8")).hexdigest(),
-                            "updated": entry["updated"],
+                            "updated": entry["updated"], "_updated_timestamp": updated_timestamp, "_entry": entry,
                             "source": {"name": source.get("name"), "revision": revision, "sha256": sha256_file(path)}})
-    return sorted(records, key=lambda item: (item["updated"], item["id"]))
+    by_id = {}
+    for record in records:
+        by_id.setdefault(record["id"], []).append(record)
+    selected = []
+    for copies in by_id.values():
+        highest_revision = max(item["revision"] for item in copies)
+        highest = [item for item in copies if item["revision"] == highest_revision]
+        if len({json.dumps(item["_entry"], sort_keys=True) for item in highest}) != 1:
+            raise CheckpointAmbiguousError("ambiguous canonical checkpoint")
+        selected.append(highest[0])
+    for item in selected:
+        item.pop("_entry", None)
+    return sorted(selected, key=lambda item: (item.pop("_updated_timestamp"), item["id"]))
 
 
 def last_checkpoint(reads):
@@ -314,8 +363,15 @@ def build_receipt(reads, chain, registry, thread_registry=None, thread_id=None):
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         except ValueError:
             manifest = {}
-    entries = {item.get("name"): item for item in manifest.get("sources", []) if isinstance(item, dict)}
-    listed = [item.get("name") for item in manifest.get("sources", []) if isinstance(item, dict)]
+    if not isinstance(manifest, dict):
+        manifest = {}
+    manifest_sources = manifest.get("sources")
+    if not isinstance(manifest_sources, list):
+        manifest_sources = []
+    entries = {item["name"]: item for item in manifest_sources
+               if isinstance(item, dict) and isinstance(item.get("name"), str)}
+    listed = [item["name"] for item in manifest_sources
+              if isinstance(item, dict) and isinstance(item.get("name"), str)]
     sources = [check_source(name, entries.get(name), reads) for name in REQUIRED_SOURCES]
     for row in sources:
         if listed.count(row["name"]) > 1:
@@ -337,7 +393,11 @@ def build_receipt(reads, chain, registry, thread_registry=None, thread_id=None):
     for key in REQUIRED_FACTS:
         if not facts.get(key):
             missing.append({"item": f"fact:{key}", "why": "not provided from a read source"})
-    checkpoint = last_checkpoint(reads)
+    try:
+        checkpoint = last_checkpoint(reads)
+    except CheckpointAmbiguousError:
+        checkpoint = None
+        missing.append({"item": "checkpoint:ambiguous", "why": "canonical sources contain conflicting copies at one revision"})
     receipt = {
         "schema": SCHEMA,
         "created": now(),
@@ -486,7 +546,7 @@ def prepare_checkpoint(args, store=None):
     ident = args.id or checkpoint_id(args.case, args.kind, args.title)
     body = {"case": args.case, "kind": args.kind, "title": args.title}
     body.update({field: getattr(args, field) for field in CHECKPOINT_FIELDS})
-    digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode("utf-8")).hexdigest()
+    digest = checkpoint_digest(body)
     path = store / f"{ident}.json"
     if path.is_file():
         entry = json.loads(path.read_text(encoding="utf-8"))

@@ -95,6 +95,26 @@ class ReceiptTests(unittest.TestCase):
         names = {entry["item"] for entry in self.receipt()["missing"]}
         self.assertEqual(names, {"fact:" + key for key in startup.REQUIRED_FACTS})
 
+    def test_malformed_manifest_shapes_withhold_instead_of_crashing(self):
+        for raw in ("[]", '{"sources": 5}', '{"sources": null}',
+                    '{"sources":[{"name":"v8_spec","status":"read","revision":"r1","current_revision":"r1","file":5}]}'):
+            with self.subTest(raw=raw):
+                (self.reads / "manifest.json").write_text(raw, encoding="utf-8")
+                receipt = self.receipt()
+                self.assertEqual(receipt["consequential_work"], "withheld")
+                self.assertIn("source:v8_spec", {item["item"] for item in receipt["missing"]})
+
+    def test_sources_without_current_revision_or_with_old_read_time_are_stale(self):
+        write_reads(self.reads)
+        manifest_path = self.reads / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["sources"][0].pop("current_revision")
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.assertEqual(self.receipt()["sources"][0]["status"], "stale")
+        write_reads(self.reads)
+        os.utime(self.reads / "v8_spec.txt", (1, 1))
+        self.assertEqual(self.receipt()["sources"][0]["status"], "stale")
+
     def test_identity_comes_from_the_registry_and_unknown_is_withheld(self):
         write_reads(self.reads)
         self.assertEqual(self.receipt(chain=(4242,))["identity"]["agent"], "test-agent")
@@ -396,6 +416,65 @@ class CheckpointTests(unittest.TestCase):
             source = reads / "jira_package.txt"
             source.write_text("<!-- checkpoint-data:" + json.dumps(malformed) + " -->\n", encoding="utf-8")
             self.assertEqual(startup.canonical_checkpoints(reads), [])
+
+    def test_checkpoint_requires_iso8601_updated_and_matching_digest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            reads = Path(directory) / "reads"
+            reads.mkdir()
+            write_reads(reads)
+            _, entry = startup.prepare_checkpoint(self.args(), Path(directory) / "prepared")
+            invalid_time = dict(entry, updated="zzzz")
+            invalid_digest = dict(entry, updated=startup.now(), sha256="wrong")
+            source = reads / "jira_package.txt"
+            source.write_text("\n".join("<!-- checkpoint-data:" + json.dumps(dict(item, schema="v8.checkpoint.1")) + " -->" for item in (invalid_time, invalid_digest)), encoding="utf-8")
+            self.assertEqual(startup.canonical_checkpoints(reads), [])
+
+    def test_checkpoint_recovery_uses_highest_revision_per_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            reads = Path(directory) / "reads"
+            reads.mkdir()
+            write_reads(reads)
+            store = Path(directory) / "prepared"
+            _, first = startup.prepare_checkpoint(self.args(), store)
+            _, second = startup.prepare_checkpoint(self.args(evidence="revision two"), store)
+            first["updated"] = "2026-12-30T00:00:00Z"
+            first["sha256"] = startup.checkpoint_digest(first)
+            second["updated"] = "2026-12-20T00:00:00Z"
+            second["sha256"] = startup.checkpoint_digest(second)
+            source = reads / "jira_package.txt"
+            source.write_text("\n".join("<!-- checkpoint-data:" + json.dumps(dict(item, schema="v8.checkpoint.1")) + " -->" for item in (first, second)), encoding="utf-8")
+            self.assertEqual([item["revision"] for item in startup.canonical_checkpoints(reads)], [2])
+
+    def test_same_id_same_revision_conflict_is_ambiguous(self):
+        with tempfile.TemporaryDirectory() as directory:
+            reads = Path(directory) / "reads"
+            reads.mkdir()
+            write_reads(reads)
+            _, entry = startup.prepare_checkpoint(self.args(), Path(directory) / "prepared")
+            conflict = dict(entry, evidence="conflicting copy")
+            conflict["sha256"] = startup.checkpoint_digest(conflict)
+            source = reads / "jira_package.txt"
+            source.write_text("\n".join("<!-- checkpoint-data:" + json.dumps(dict(item, schema="v8.checkpoint.1")) + " -->" for item in (entry, conflict)), encoding="utf-8")
+            with self.assertRaises(startup.CheckpointAmbiguousError):
+                startup.canonical_checkpoints(reads)
+
+    def test_ambiguous_checkpoint_withholds_the_startup_receipt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            reads = Path(directory) / "reads"
+            reads.mkdir()
+            write_reads(reads)
+            _, entry = startup.prepare_checkpoint(self.args(), Path(directory) / "prepared")
+            conflict = dict(entry, evidence="conflicting copy")
+            conflict["sha256"] = startup.checkpoint_digest(conflict)
+            source = reads / "jira_package.txt"
+            source.write_text("\n".join("<!-- checkpoint-data:" + json.dumps(dict(item, schema="v8.checkpoint.1")) + " -->" for item in (entry, conflict)), encoding="utf-8")
+            registry = Path(directory) / "registered"
+            registry.mkdir()
+            with mock.patch.object(startup, "resolve_identity", return_value=("vsc-cx1", "vscode")), \
+                    mock.patch.object(startup, "git_project", return_value="life-os-v8"):
+                receipt = startup.build_receipt(reads, [], registry)
+            self.assertEqual(receipt["consequential_work"], "withheld")
+            self.assertIn("checkpoint:ambiguous", {item["item"] for item in receipt["missing"]})
 
     def test_local_prepared_checkpoint_is_not_authoritative(self):
         with tempfile.TemporaryDirectory() as directory:

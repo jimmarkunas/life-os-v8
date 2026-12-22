@@ -136,6 +136,36 @@ class CheckpointTests(unittest.TestCase):
         self.assertNotEqual(a, startup.checkpoint_id("CASE-2", "decision", "Title"))
 
 
+    def marked(self, *entries):
+        return "\n".join("<!-- checkpoint-data:" + json.dumps(dict(item, schema="v8.checkpoint.1")) + " -->" for item in entries)
+
+    def test_recovery_finds_the_checkpoint_in_text_read_from_a_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _, entry = startup.prepare_checkpoint(self.args(), Path(directory))
+            found = startup.find_checkpoints(["comment\n" + startup.render_entry(entry).replace("\n", "  \n") + "  \n"])
+            self.assertEqual([item["id"] for item in found], [entry["id"]])
+
+    def test_malformed_bad_time_and_bad_digest_are_ignored(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _, entry = startup.prepare_checkpoint(self.args(), Path(directory))
+            malformed = dict(entry, case=[])
+            bad_time = dict(entry, updated="zzzz")
+            bad_digest = dict(entry, sha256="wrong")
+            self.assertEqual(startup.find_checkpoints([self.marked(malformed, bad_time, bad_digest)]), [])
+
+    def test_highest_revision_wins_and_same_revision_conflict_is_ambiguous(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Path(directory)
+            _, first = startup.prepare_checkpoint(self.args(), store)
+            _, second = startup.prepare_checkpoint(self.args(evidence="revision two"), store)
+            first = dict(first, updated="2026-12-30T00:00:00Z")
+            first["sha256"] = startup.checkpoint_digest(first)
+            self.assertEqual([item["revision"] for item in startup.find_checkpoints([self.marked(first, second)])], [2])
+            conflict = dict(second, evidence="conflicting copy")
+            conflict["sha256"] = startup.checkpoint_digest(conflict)
+            with self.assertRaises(startup.CheckpointAmbiguousError):
+                startup.find_checkpoints([self.marked(second, conflict)])
+
     def test_identity_command_prints_agent_and_exits_3_when_unknown(self):
         with mock.patch.object(startup, "resolve_identity", return_value=("vsc-cc1", "vscode")):
             self.assertEqual(startup.main(["identity"]), 0)

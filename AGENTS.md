@@ -6,7 +6,7 @@ Scope: this repository only. The V7 repositories are read-only references.
 
 ## Identity and checkpoint
 - Your identity comes from the live window registry, never from a file: `python3 scripts/v8_startup.py identity`. Sign shared posts (Jira, Buzz, PRs) with that name.
-- Checkpoint after a decision, completed task, scope change, blocker or handoff: `python3 scripts/v8_startup.py checkpoint ...` (see docs/identity-checkpoint.md). Write the record to the existing Notion page or Jira, replacing the block with the same checkpoint id. A retry never adds a second record.
+- Checkpoint after a decision, completed task, scope change, blocker or handoff: `python3 scripts/v8_startup.py checkpoint ...` (see docs/identity-checkpoint.md). Write the record to the existing Notion page or Jira, replacing the block with the same checkpoint id. A retry never adds a second record. To resume, save the text of that page or ticket and run `python3 scripts/v8_startup.py checkpoint-last FILE`.
 - Local machine-specific command forms may live in AGENTS.local.md (not committed). It never holds identity or rules.
 
 ## Merges and test deploys

@@ -2,6 +2,7 @@
 """V8 agent identity and resumable checkpoint (standard library only, no network, no credentials).
 
   v8_startup.py identity     print the agent name and surface from the live window registry (exit 3 when unknown)
+  v8_startup.py checkpoint-last FILE...   newest valid checkpoint found in text the agent read from Notion or Jira
   v8_startup.py checkpoint --case C --kind K --title T --wording W --rationale R
                            --conditions X --evidence E --next N [--id ID]   prepare one checkpoint entry
 """
@@ -214,6 +215,66 @@ def render_entry(entry):
     return "\n".join(lines)
 
 
+class CheckpointAmbiguousError(ValueError):
+    """Two copies of one checkpoint id disagree at the same revision."""
+
+
+def find_checkpoints(texts):
+    """Valid checkpoint markers in the given text: highest revision per id; ambiguous copies raise."""
+    copies = {}
+    for content in texts:
+        for line in content.splitlines():
+            line = line.strip()
+            if len(line) > 32768 or not (line.startswith("<!-- checkpoint-data:") and line.endswith(" -->")):
+                continue
+            try:
+                entry = json.loads(line[len("<!-- checkpoint-data:"):-len(" -->")])
+            except ValueError:
+                continue
+            if not isinstance(entry, dict) or entry.get("schema") != "v8.checkpoint.1":
+                continue
+            if any(not isinstance(entry.get(field), str) for field in ("case", "title") + CHECKPOINT_FIELDS):
+                continue
+            revision = entry.get("revision")
+            if entry.get("kind") not in KINDS or not isinstance(revision, int) or isinstance(revision, bool) or revision < 1:
+                continue
+            if entry.get("id") != checkpoint_id(entry["case"], entry["kind"], entry["title"]):
+                continue
+            if not isinstance(entry.get("updated"), str) or not isinstance(entry.get("sha256"), str):
+                continue
+            try:
+                stamp = datetime.datetime.fromisoformat(entry["updated"].replace("Z", "+00:00"))
+                stamp_value = stamp.timestamp()
+            except (ValueError, OverflowError, OSError):
+                continue
+            if stamp.tzinfo is None or entry["sha256"] != checkpoint_digest(entry):
+                continue
+            copies.setdefault(entry["id"], []).append((stamp_value, entry))
+    chosen = []
+    for items in copies.values():
+        top = max(item[1]["revision"] for item in items)
+        best = [item for item in items if item[1]["revision"] == top]
+        if len({json.dumps(item[1], sort_keys=True) for item in best}) != 1:
+            raise CheckpointAmbiguousError("ambiguous checkpoint: conflicting copies at one revision")
+        chosen.append(best[0])
+    return [entry for _, entry in sorted(chosen, key=lambda item: (item[0], item[1]["id"]))]
+
+
+def cmd_checkpoint_last(args):
+    try:
+        found = find_checkpoints(Path(name).read_text(encoding="utf-8", errors="replace") for name in args.files)
+    except CheckpointAmbiguousError as error:
+        print(str(error), file=sys.stderr)
+        return 3
+    if not found:
+        print("checkpoint none")
+        return 0
+    last = found[-1]
+    print(f"checkpoint {last['id']} revision={last['revision']} case={last['case']} kind={last['kind']} updated={last['updated']}")
+    print(f"Next: {last['next']}")
+    return 0
+
+
 def cmd_checkpoint(args):
     status, entry = prepare_checkpoint(args)
     print(f"checkpoint {entry['id']} {status} revision={entry['revision']} sha256={entry['sha256'][:12]}")
@@ -226,6 +287,9 @@ def parser():
     sub = top.add_subparsers(dest="command", required=True)
     ident = sub.add_parser("identity")
     ident.set_defaults(run=cmd_identity)
+    last = sub.add_parser("checkpoint-last")
+    last.add_argument("files", nargs="+")
+    last.set_defaults(run=cmd_checkpoint_last)
     check = sub.add_parser("checkpoint")
     check.add_argument("--case", required=True)
     check.add_argument("--kind", required=True, choices=KINDS)

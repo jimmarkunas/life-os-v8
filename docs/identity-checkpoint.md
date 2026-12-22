@@ -30,3 +30,14 @@ prepared entry per id in the git-ignored `.v8/checkpoints/` and reports `created
 revision + 1) or `unchanged` (a retry). It prints a human-readable block and a compact JSON `checkpoint-data` marker.
 The agent writes both into the existing Notion V8 page or Jira, replacing the block with the same marker if one exists,
 so a retry never adds a second record. The local file is a working copy, not evidence.
+
+## Recovering the last checkpoint
+
+```sh
+python3 scripts/v8_startup.py checkpoint-last FILE...
+```
+
+Reads the text you saved from the Notion page or Jira (the files you pass) and prints the newest valid checkpoint. A
+marker counts only when its schema, fields, id, ISO time with zone and `sha256` digest all check out; the highest
+revision per id wins; two different copies at one revision exit with code 3 instead of guessing. The digest is a
+checksum, not authentication. Local `.v8/checkpoints/` files are never read here.

@@ -48,7 +48,7 @@ class Connector(unittest.TestCase):
         for session, said in (("A", ""), ("A", "about something else"), ("A", "I cannot write [done task-1] yet, a test fails"), ("B", "[done task-1]")):
             self.event("Stop", session, last_assistant_message=said)
             self.assertEqual(self.state("task-1"), "taken")
-        self.event("Stop", last_assistant_message="It works. [done task-1]")
+        self.event("Stop", last_assistant_message="It works. **[done task-1]**\r\n")
         self.assertEqual(agents.reply("task-1")[0], "answered vsc-cx1 task-1\nIt works.")
 
     def test_an_old_or_repeated_task_never_runs(self):

@@ -169,11 +169,11 @@ def hook(kind, event, me):
         if given and task_path(given.group(1)).exists() and not take(given.group(1), session):
             return {"decision": "block", "reason": f"Task {given.group(1)} is too old, or was already taken."}
     elif what == "Stop":
-        said = str(event.get("last_assistant_message") or "").rstrip(" \n`*.")  # the mark counts only as the very last words
-        for task in open_tasks():
-            mark = f"[done {task['task']}]"
-            if task["session"] == session and task["state"] == "taken" and said.endswith(mark):
-                write(task_path(task["task"]), dict(task, state="answered", answer=said[: -len(mark)].rstrip(" \n`*")[:TEXT_MAX]))
+        said = str(event.get("last_assistant_message") or "")
+        for task in open_tasks():  # the mark counts only as the very last words; whitespace and closing ` * . may follow
+            ended = re.fullmatch(r"(.*)\[done " + re.escape(task["task"]) + r"\][\s`*.]*", said, re.DOTALL)
+            if ended and task["session"] == session and task["state"] == "taken":
+                write(task_path(task["task"]), dict(task, state="answered", answer=ended.group(1).rstrip("`* \t\r\n")[:TEXT_MAX]))
     elif what == "SessionEnd" and window(name).get("session") == session:
         (STATE / "windows" / f"{name}.json").unlink()
     return None

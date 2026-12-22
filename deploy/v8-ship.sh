@@ -5,6 +5,10 @@
 # Rollback targets only the release the host recorded as previous, which must be on origin/main.
 # It runs the existing v8-test-deploy.sh / v8-test-rollback.sh on the test host over ssh, so nothing is copied or pasted.
 # Host alias: V8_TEST_HOST in the environment, or a V8_TEST_HOST=<alias> line in the untracked .v8/ship.env.
+# Sandboxed agents (no direct ssh): when HTTPS_PROXY is set, ssh goes through it with
+#   -o "ProxyCommand=nc -X connect -x <host:port> %h %p"
+# where <host:port> is HTTPS_PROXY without scheme, user part and path; anything else is refused (exit 2).
+# With HTTPS_PROXY empty, plain ssh is used, as from a normal terminal. Strict host key checking and BatchMode stay on.
 # Last line: live_sha=<sha read back from /health> PASS|FAIL. Exit 0 on PASS, 1 on FAIL, 2 when refused before touching the host.
 set -euo pipefail
 
@@ -21,9 +25,15 @@ if [ -z "$HOST" ] && [ -f "$ROOT/.v8/ship.env" ]; then
 fi
 [[ "$HOST" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || refuse "set V8_TEST_HOST (an ssh host alias) in the environment or in .v8/ship.env"
 
-remote() { ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -- "$HOST" "$@"; }
+SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=yes)
+if [ -n "${HTTPS_PROXY:-}" ]; then
+  p=${HTTPS_PROXY#*://}; p=${p#*@}; p=${p%%/*}
+  [[ "$p" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*:[0-9]{1,5}$ ]] || refuse "HTTPS_PROXY is not host:port after removing scheme, user part and path"
+  SSH_OPTS+=(-o "ProxyCommand=nc -X connect -x $p %h %p")
+fi
+remote() { ssh "${SSH_OPTS[@]}" -- "$HOST" "$@"; }
 live_sha() {  # sha from /health, only when the answer is HTTP 200 with a JSON body
-  remote "curl -s --max-time 5 -w '\n%{http_code}' http://127.0.0.1:$PORT/health" 2>/dev/null | python3 -c 'import sys,json
+  remote "curl -s --max-time 5 -w '\n%{http_code}' http://127.0.0.1:$PORT/health" | python3 -c 'import sys,json
 raw = sys.stdin.read()
 body, _, code = raw.rpartition("\n")
 try:
@@ -41,7 +51,7 @@ git fetch --quiet origin main || refuse "cannot fetch origin/main"
 
 if [ "${1:-}" = "--rollback" ]; then
   [ $# -eq 1 ] || refuse "usage: $0 [<sha>] | --rollback"
-  prev=$(remote 'cat "$HOME/v8-acceptance/app/state/previous"' 2>/dev/null || true)
+  prev=$(remote 'cat "$HOME/v8-acceptance/app/state/previous"' || true)
   expected=${prev#releases/}
   [[ "$expected" =~ ^[0-9a-f]{40}$ ]] || refuse "no previous release is recorded on the test host"
   # a rollback only returns to a release that was itself deployed from origin/main

@@ -64,6 +64,7 @@ class ShipTest(unittest.TestCase):
         self.env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", STUB_LOG=str(self.log),
                         STUB_PREV=str(self.files["prev"]), STUB_HEALTH=str(self.files["health"]),
                         STUB_RUNS=str(self.files["runs"]), V8_TEST_HOST="test-host")
+        self.env.pop("HTTPS_PROXY", None)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -91,6 +92,20 @@ class ShipTest(unittest.TestCase):
         result = self.ship(env=env)
         self.assertEqual(result.returncode, 1)
         self.assertTrue(result.stdout.strip().splitlines()[-1].endswith("FAIL"))
+
+    def test_proxy_adds_proxycommand(self):
+        env = dict(self.env, HTTPS_PROXY="http://user:pw@127.0.0.1:3128/path")
+        result = self.ship(env=env)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("ProxyCommand=nc -X connect -x 127.0.0.1:3128 %h %p", self.log.read_text())
+        self.assertNotIn("pw", self.log.read_text())
+
+    def test_bad_proxy_is_refused_and_no_proxy_stays_plain(self):
+        bad = self.ship(env=dict(self.env, HTTPS_PROXY="http://bad host:99"))
+        self.assertEqual(bad.returncode, 2)
+        self.assertFalse(self.remote_ran())
+        self.ship()
+        self.assertNotIn("ProxyCommand", self.log.read_text())
 
     def test_non_200_health_is_fail_even_with_matching_sha(self):
         env = dict(self.env, STUB_HTTP="503")

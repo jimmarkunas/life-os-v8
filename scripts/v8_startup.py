@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import struct
 import sys
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / ".v8"
@@ -167,7 +168,12 @@ def resolve_identity(chain, registry, thread_id="", thread_registry=None, start_
 
 
 def cmd_identity(args):
-    name, surface = resolve_identity(ancestors(), registry_dir(), os.environ.get("CODEX_THREAD_ID", ""), thread_registry_dir())
+    thread = os.environ.get("CODEX_THREAD_ID", "")
+    for wait in range(21 if thread else 1):  # the Mac names a new Codex chat within 30 seconds
+        time.sleep(2 if wait else 0)
+        name, surface = resolve_identity(ancestors(), registry_dir(), thread, thread_registry_dir())
+        if name:
+            break
     print(f"agent={name or 'UNKNOWN'} surface={surface or 'UNKNOWN'}")
     return 0 if name else 3
 

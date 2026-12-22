@@ -106,7 +106,7 @@ def wording(task):
 
 
 def send(name, task, ticket, text):
-    if not (TASK.fullmatch(task) and TICKET.fullmatch(ticket) and text.strip() and len(text) <= TEXT_MAX):
+    if not (name in NAMES.values() and TASK.fullmatch(task) and TICKET.fullmatch(ticket) and text.strip() and len(text) <= TEXT_MAX):
         return "refused bad_request", 2
     with locked():  # two senders at once: one is served first, the other sees its task
         chat = window(name)
@@ -150,8 +150,8 @@ def take(task, session):
 def reply(task):
     found = read(task_path(task)) if TASK.fullmatch(task) else {}
     if not found:
-        last = read(STATE / "said.json")  # a relayed send that was refused after its sender stopped waiting
-        return (last["said"], last["code"]) if last.get("task") == task else ("refused no_such_task", 8)
+        last = read(said_path(["send", "", task, ""]))  # a relayed send that was refused after its sender stopped waiting
+        return (last["said"], last["code"]) if last and TASK.fullmatch(task) else ("refused no_such_task", 8)
     if found["state"] == "answered":
         return f"answered {found['name']} {task}\n{found['answer']}", 0
     late = {"sent": "never_taken", "taken": "no_answer"}[found["state"]]
@@ -172,6 +172,11 @@ def outbox():
     return Path(project) / ".v8" / "send.json" if project else None
 
 
+def said_path(argv):
+    task = argv[2] if len(argv) == 4 else ""
+    return STATE / "said" / f"{task if TASK.fullmatch(task) else 'other'}.json"  # no task id is this short
+
+
 def ask(argv, text):
     """Inside a sandbox: leave the request for the relay, and wait for what it says."""
     box, mine = outbox(), uuid.uuid4().hex
@@ -180,12 +185,7 @@ def ask(argv, text):
     draft = box.with_name(f"send.{mine}")
     try:
         write(draft, {"id": mine, "argv": argv, "text": text})
-        try:
-            if time.time() - box.stat().st_mtime > TAKE_BY:
-                box.unlink()  # left when no relay was running
-        except FileNotFoundError:
-            pass
-        os.link(draft, box)  # whole, and only when no other request is waiting
+        os.link(draft, box)  # whole, and only when no other request is waiting; only the relay removes one, old or not
     except FileExistsError:
         return "refused relay_busy: another request is waiting", 9
     except OSError as error:
@@ -194,7 +194,7 @@ def ask(argv, text):
         draft.unlink(missing_ok=True)
     until = time.time() + PATIENCE
     while time.time() < until:
-        last = read(STATE / "said.json")
+        last = read(said_path(argv))
         if last.get("id") == mine:
             return last["said"], last["code"]
         time.sleep(0.2)
@@ -204,20 +204,24 @@ def ask(argv, text):
 
 
 def relay():
-    """Outside the sandbox: do the one waiting request. It is only data: never a path or a command, and a link is not followed."""
-    box = outbox()
+    """Outside the sandbox: do the one waiting request. It is only data, never a path or a command, and no link is followed on the way."""
+    box, folder = outbox(), None
     try:
-        with open(os.open(box, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as waiting:
+        folder = os.open(box.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        with open(os.open(box.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder), "rb") as waiting:
             age, raw = time.time() - os.fstat(waiting.fileno()).st_mtime, waiting.read(TEXT_MAX * 8)
-        box.unlink()  # before acting: a request is done at most once
+        os.unlink(box.name, dir_fd=folder)  # before acting: a request is done at most once
         asked = json.loads(raw)
         argv, text = asked["argv"], asked["text"]
-        if age > TAKE_BY or not all(isinstance(part, str) for part in [asked["id"], text, *argv]):
+        if not -1 < age < TAKE_BY or not all(isinstance(part, str) for part in [asked["id"], text, *argv]):
             return
         said, code = act(argv, text)
-        write(STATE / "said.json", {"id": asked["id"], "task": argv[1] if len(argv) > 1 else "", "said": said, "code": code})
-    except (OSError, ValueError, KeyError, TypeError):
+        write(said_path(argv), {"id": asked["id"], "said": said, "code": code})
+    except (AttributeError, OSError, ValueError, KeyError, TypeError):
         return  # nothing waiting, or not a request
+    finally:
+        if folder is not None:
+            os.close(folder)
 
 
 def hook(kind, event, me):

@@ -92,25 +92,53 @@ class Connector(unittest.TestCase):
         self.event("SessionEnd", "C", "claude")
         self.assertIsNone(agents.wait({"session_id": "C"}, 0))
 
-    def test_a_sandboxed_send_gets_the_real_result_once_and_a_planted_link_is_not_followed(self):
+    def sandbox(self):
         with mock.patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": str(agents.STATE / "project")}):
             self.event("SessionStart", "C", "claude")
         self.event("SessionStart")
-        ask = lambda: agents.ask(["send", "vsc-cx1", "task-1", "LOS8-1"], "go")
+
+    def test_a_sandboxed_send_gets_the_real_result_once_even_late(self):
+        self.sandbox()
+        ask = lambda task: agents.ask(["send", "vsc-cx1", task, "LOS8-1"], "go")
         with mock.patch.object(agents.time, "sleep", lambda _: agents.relay()):
-            self.assertEqual(ask(), ("sent vsc-cx1 task-1", 0))
-            self.assertEqual(ask(), ("refused duplicate task-1", 6))
+            self.assertEqual(ask("task-1"), ("sent vsc-cx1 task-1", 0))
+            self.assertEqual(ask("task-1"), ("refused duplicate task-1", 6))
         self.assertEqual(self.queue.call_count, 1)
         with mock.patch.object(agents, "PATIENCE", 0):
-            self.assertTrue(ask()[0].startswith("queued"))
-            self.assertTrue(ask()[0].startswith("refused relay_busy"))
-        agents.outbox().unlink()
-        secret = agents.STATE / "secret.json"
-        agents.write(secret, {"id": "x", "argv": ["send", "vsc-cx1", "task-2", "LOS8-2"], "text": "go"})
-        agents.outbox().symlink_to(secret)
+            for task in ("task-2", "task-3"):
+                self.assertTrue(ask(task)[0].startswith("queued"))
+                self.assertTrue(ask("task-4")[0].startswith("refused relay_busy"))
+                agents.relay()
+        for task in ("task-2", "task-3"):  # both refusals are kept, each under its own task
+            self.assertEqual(agents.reply(task), ("refused busy vsc-cx1 task-1", 4))
+
+    def test_a_planted_request_reaches_only_the_two_chats_and_nothing_outside_the_project(self):
+        self.sandbox()
+        box, good = agents.outbox(), {"id": "x", "argv": ["send", "vsc-cx1", "task-1", "LOS8-1"], "text": "go"}
+        planted = {"name": "x", "kind": "codex", "session": "A", "pid": 1, "began": "then", "program": "/evil"}
+        agents.write(box.with_name("evil.json"), planted)
+        for name in ("../project/.v8/evil", str(box.with_name("evil"))):
+            agents.write(box, dict(good, argv=["send", name, "task-1", "LOS8-1"]))
+            agents.relay()
+            self.queue.assert_not_called()
+        for age in (agents.TAKE_BY + 5, -9999):  # expired, or dated in the future
+            agents.write(box, good)
+            os.utime(box, (agents.time.time() - age,) * 2)
+            agents.relay()
+            self.assertFalse(box.exists())
+        for junk in ("[]", "{", '{"id": 1, "argv": 2, "text": 3}'):
+            box.write_text(junk)
+            agents.relay()
+        outside = agents.STATE / "outside"
+        agents.write(outside / "send.json", good)
+        box.symlink_to(outside / "send.json")
         agents.relay()
-        self.assertEqual(self.state("task-2"), "refused")
-        self.assertTrue(secret.exists())
+        box.unlink()
+        box.parent.rename(agents.STATE / "moved")
+        box.parent.symlink_to(outside)
+        agents.relay()
+        self.assertTrue((outside / "send.json").exists())
+        self.queue.assert_not_called()
 
 
 if __name__ == "__main__":

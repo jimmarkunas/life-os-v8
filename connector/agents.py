@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 """V8 connector: name an agent, send it a task, read its answer. Standard library only; runs on the Mac from ~/.lifeos/v8.
 
-  agents.py list                              one line per named chat: name, live or gone, the task it is on
+  agents.py list                              one line per name: the chat is live or gone, and the task it is on
   agents.py send NAME TASK TICKET < text      give one task; a task id is used once, and a ticket has one owner at a time
-  agents.py reply TASK                        the state of a task, then its answer
-  agents.py hook claude|codex                 called by the chat itself (SessionStart, Stop, SessionEnd), never by hand
+  agents.py reply TASK                        where the task stands, then its answer
+  agents.py hook claude|codex                 called by the chat itself on its lifecycle events, never by hand
+  agents.py wait                              a Claude chat's own background hook: sleeps until a task comes, then wakes it
 
-Only documented features are used: hooks (both), a Claude session's inbox socket, and `codex queue`.
+A task goes sent -> taken -> answered, and only the chat moves it: it takes the task itself, and it answers by ending its message
+with [done TASK]. Only documented features are used: hooks (both), asyncRewake (Claude) and `codex queue` (Codex).
 The newest chat opened in VS Code has the name; an older one simply no longer has it, so no numbered names pile up."""
 
 import fcntl
 import json
 import os
 import re
-import socket
 import subprocess
 import sys
 import time
@@ -23,16 +24,18 @@ STATE = Path.home() / ".lifeos" / "v8"
 NAMES = {"claude": "vsc-cc1", "codex": "vsc-cx1"}
 TASK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{5,99}")
 TICKET = re.compile(r"[A-Z][A-Z0-9]{1,9}-[0-9]{1,6}")
-OPEN_FOR = 3600  # seconds an unanswered task holds its chat and ticket; after that it is stale and may be replaced
+GIVEN = re.compile(r"\(task (" + TASK.pattern + r"), ")
+TAKE_BY = 600  # seconds a chat has to take a task; later it is refused, so a chat opened again tomorrow never runs an old one
+DONE_BY = 7200  # seconds a taken task holds its chat and ticket
 TEXT_MAX = 8000
 
 
 def read(path):
     try:
         found = json.loads(path.read_text(encoding="utf-8"))
-        return found if isinstance(found, dict) else None
+        return found if isinstance(found, dict) else {}
     except (OSError, ValueError):
-        return None
+        return {}
 
 
 def write(path, record):
@@ -43,8 +46,22 @@ def write(path, record):
     os.replace(temporary, path)
 
 
+def locked(name="lock", wait=True):
+    """An open lock file (close it to let go), or None when another process has it and we do not wait."""
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    handle = open(STATE / name, "w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        return handle
+    except BlockingIOError:
+        handle.close()
+        return None
+
+
 def ps(field, pid):
-    done = subprocess.run(["/bin/ps", "-o", field + "=", "-p", str(pid)], capture_output=True, text=True, check=False)
+    # One clock and language for everyone: a chat and a sender with different settings must read the same start time.
+    done = subprocess.run(["/bin/ps", "-o", field + "=", "-p", str(pid)], capture_output=True, text=True, check=False,
+                          env={"LC_ALL": "C", "TZ": "UTC"})
     return done.stdout.strip()
 
 
@@ -61,12 +78,17 @@ def window(name):
     return read(STATE / "windows" / f"{name}.json")
 
 
-def tasks():
-    return [t for t in (read(p) for p in sorted((STATE / "tasks").glob("*.json"))) if t]
+def task_path(task):
+    return STATE / "tasks" / f"{task}.json"
 
 
 def is_open(task):
-    return task["state"] == "sent" and time.time() - task["sent"] < OPEN_FOR
+    age = time.time() - task.get("sent", 0)
+    return age < {"sent": TAKE_BY, "taken": DONE_BY}.get(task.get("state"), 0)
+
+
+def open_tasks():
+    return [t for t in map(read, sorted((STATE / "tasks").glob("*.json"))) if is_open(t)]
 
 
 def live(chat):
@@ -74,104 +96,123 @@ def live(chat):
     return bool(chat) and ps("lstart", chat["pid"]) == chat["began"] != ""
 
 
-def deliver(chat, text):
-    """Hand the text to the chat. True when its program took it."""
-    if chat["kind"] == "codex":
-        done = subprocess.run(
-            [chat["program"], "queue", "--thread", chat["session"], "--message=" + text],
-            cwd=Path.home(), stdin=subprocess.DEVNULL, capture_output=True, timeout=20, check=False)
-        return done.returncode == 0
-    with socket.socket(socket.AF_UNIX) as inbox:
-        inbox.settimeout(10)
-        inbox.connect(chat["socket"])
-        message = {"type": "user", "message": {"role": "user", "content": text}}
-        inbox.sendall((json.dumps(message) + "\n").encode())
-    return True
+def wording(task):
+    return (f"(task {task['task']}, {task['ticket']}) {task['text']}\n\n"
+            f"When you finish, or stop for any reason, end your last message with [done {task['task']}].")
 
 
 def send(name, task, ticket, text):
     if not (TASK.fullmatch(task) and TICKET.fullmatch(ticket) and text.strip() and len(text) <= TEXT_MAX):
         return "refused bad_request", 2
-    chat = window(name)
-    if not live(chat):
-        return f"refused not_open {name}", 3
-    path = STATE / "tasks" / f"{task}.json"
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with open(STATE / "lock", "w") as lock:  # two senders at once: one is served first, the other sees its task
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if path.exists():
+    with locked():  # two senders at once: one is served first, the other sees its task
+        chat = window(name)
+        if not live(chat):
+            return f"refused not_open {name}", 3
+        if task_path(task).exists():
             return f"refused duplicate {task}", 6
-        for other in filter(is_open, tasks()):
-            if other["session"] == chat["session"]:
+        for other in open_tasks():
+            if other["name"] == name:
                 return f"refused busy {name} {other['task']}", 4
             if other["ticket"] == ticket:
                 return f"refused ticket_owned {other['name']} {other['task']}", 5
-        write(path, {"task": task, "ticket": ticket, "name": name, "session": chat["session"], "sent": time.time(), "state": "sent"})
-    try:
-        taken = deliver(chat, f"(task {task}, {ticket}) {text}")
-    except subprocess.TimeoutExpired:
-        return f"unconfirmed {name} {task}", 0  # it may have arrived, so the id stays used
-    except OSError:
-        taken = False
-    if not taken:
-        path.unlink()  # nothing arrived: the same id may be sent again
-        return f"refused not_delivered {name}", 7
+        record = {"task": task, "ticket": ticket, "name": name, "session": chat["session"], "text": text,
+                  "sent": time.time(), "state": "sent"}
+        write(task_path(task), record)
+    if chat["kind"] == "codex":  # a waiting Claude chat finds the task by itself; Codex is handed it
+        try:
+            done = subprocess.run([chat["program"], "queue", "--thread", chat["session"], "--message=" + wording(record)],
+                                  cwd=Path.home(), stdin=subprocess.DEVNULL, capture_output=True, timeout=20, check=False)
+            refused = done.returncode != 0
+        except subprocess.TimeoutExpired:
+            refused = False  # it may have arrived: the id stays used
+        except OSError:
+            refused = True
+        if refused:
+            task_path(task).unlink()  # nothing arrived: the same id may be sent again
+            return f"refused not_delivered {name}", 7
     return f"sent {name} {task}", 0
 
 
+def take(task, session):
+    """The chat takes its task, once and in time. -> the task, or {} when it may not run."""
+    with locked():
+        found = read(task_path(task))
+        if found.get("state") != "sent" or found["session"] != session or not is_open(found):
+            return {}
+        write(task_path(task), dict(found, state="taken", taken=time.time()))
+        return found
+
+
 def reply(task):
-    found = read(STATE / "tasks" / f"{task}.json") if TASK.fullmatch(task) else None
+    found = read(task_path(task)) if TASK.fullmatch(task) else {}
     if not found:
         return "refused no_such_task", 8
-    if found["state"] == "sent":
-        return ("working" if is_open(found) else "no_answer") + f" {found['name']} {task}", 0
-    return f"answered {found['name']} {task}\n{found['answer']}", 0
+    if found["state"] == "answered":
+        return f"answered {found['name']} {task}\n{found['answer']}", 0
+    late = {"sent": "never_taken", "taken": "no_answer"}[found["state"]]
+    return f"{found['state'] if is_open(found) else late} {found['name']} {task}", 0
 
 
-def hook(kind, event, environ, me):
-    """One lifecycle event from the chat itself. Prints nothing and never fails the chat."""
-    name, session = NAMES[kind], str(event.get("session_id") or "")
+def hook(kind, event, me):
+    """One lifecycle event from the chat itself. -> what to print, usually nothing."""
+    name, session, what = NAMES[kind], str(event.get("session_id") or ""), event.get("hook_event_name")
     if not session or event.get("agent_id"):  # a subagent is not a chat of its own
-        return
-    what = event.get("hook_event_name")
+        return None
     if what == "SessionStart":
         chain = parents(me)
-        host = next((pid for pid, command in chain if os.path.basename(ps("comm", pid)) == kind), None)
-        if host is None or not any("Code Helper (Plugin)" in command for _, command in chain):
-            return
-        write(STATE / "windows" / f"{name}.json", {
-            "name": name, "kind": kind, "session": session, "pid": host, "began": ps("lstart", host),
-            "program": ps("comm", host), "socket": environ.get("CLAUDE_CODE_MESSAGING_SOCKET", "")})
+        host = next((pid for pid, _ in chain if os.path.basename(ps("comm", pid)) == kind), None)
+        if host and any("Code Helper (Plugin)" in command for _, command in chain):
+            write(STATE / "windows" / f"{name}.json", {"name": name, "kind": kind, "session": session, "pid": host,
+                                                       "began": ps("lstart", host), "program": ps("comm", host)})
+    elif what == "UserPromptSubmit" and kind == "codex":
+        given = GIVEN.match(str(event.get("prompt") or ""))
+        if given and task_path(given.group(1)).exists() and not take(given.group(1), session):
+            return {"decision": "block", "reason": f"Task {given.group(1)} is too old, or was already taken."}
     elif what == "Stop":
         said = str(event.get("last_assistant_message") or "")
-        for task in tasks():
-            if task["session"] == session and task["state"] == "sent" and seen(event.get("transcript_path"), task["task"]):
-                write(STATE / "tasks" / f"{task['task']}.json",
-                      dict(task, state="answered", answer=said[:TEXT_MAX], answered=time.time()))
-    elif what == "SessionEnd" and (window(name) or {}).get("session") == session:
+        for task in open_tasks():
+            mark = f"[done {task['task']}]"
+            if task["session"] == session and task["state"] == "taken" and mark in said:
+                write(task_path(task["task"]), dict(task, state="answered", answer=said.replace(mark, "").strip()[:TEXT_MAX]))
+    elif what == "SessionEnd" and window(name).get("session") == session:
         (STATE / "windows" / f"{name}.json").unlink()
+    return None
 
 
-def seen(transcript, task):
-    """Did the chat really receive this task before it finished? Its own transcript says so."""
-    try:
-        return f"(task {task}," in Path(transcript).read_text(encoding="utf-8", errors="replace")
-    except (OSError, TypeError):
-        return False
+def wait(event, pause=1):
+    """A Claude chat's background hook: one per chat. -> the task to wake it with, or None once the chat closed or lost its name."""
+    session = str(event.get("session_id") or "")
+    mine = locked(f"wait-{re.sub(r'[^A-Za-z0-9-]', '', session)}", wait=False)
+    for _ in range(10):  # the hook that takes the name runs beside this one
+        if window(NAMES["claude"]).get("session") == session:
+            break
+        time.sleep(pause)
+    while mine and session and window(NAMES["claude"]).get("session") == session and live(window(NAMES["claude"])):
+        for task in open_tasks():
+            if task["session"] == session and task["state"] == "sent" and take(task["task"], session):
+                return wording(task)
+        time.sleep(pause)
+    return None
 
 
 def main(argv):
-    if argv[:1] == ["hook"] and argv[1:] in (["claude"], ["codex"]):
+    if argv in (["hook", "claude"], ["hook", "codex"], ["wait"]):
         try:
-            hook(argv[1], json.load(sys.stdin), os.environ, os.getppid())
+            event = json.load(sys.stdin)
+            said = wait(event) if argv == ["wait"] else hook(argv[1], event, os.getppid())
         except Exception as error:  # the chat matters more than its name
             print(f"v8 connector: {type(error).__name__}", file=sys.stderr)
+            return 0
+        if argv == ["wait"] and said:
+            print(said, file=sys.stderr)
+            return 2  # asyncRewake: exit code 2 wakes the chat with this text
+        if said:
+            print(json.dumps(said))
         return 0
     if argv == ["list"]:
         for name in NAMES.values():
-            chat = window(name)
-            job = next((t["task"] for t in tasks() if chat and t["session"] == chat["session"] and is_open(t)), "-")
-            print(name, "live" if live(chat) else "gone", job)
+            job = next((t["task"] for t in open_tasks() if t["name"] == name), "-")
+            print(name, "live" if live(window(name)) else "gone", job)
         return 0
     if argv[:1] == ["send"] and len(argv) == 4:
         said, code = send(*argv[1:], sys.stdin.read(TEXT_MAX + 1))

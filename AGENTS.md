@@ -10,7 +10,7 @@ Scope: this repository only. The V7 repositories are read-only references.
 - Local machine-specific command forms may live in AGENTS.local.md (not committed). It never holds identity or rules.
 
 ## Merges and test deploys
-- Merge a PR when its checks are green and VSC-CX1 has reviewed it with no open problems. Merge it yourself; Jim does not need to be asked.
+- Every PR is reviewed by an agent who did not write it: VSC-CX1 reviews VSC-CC1's work, and VSC-CC1 reviews VSC-CX1's. Merge only when checks are green and the independent review has no open problems.
 - Deploy to the test target, and roll back, with `deploy/v8-ship.sh` only. It refuses a commit that is not on main or whose main checks are not green.
 - Production, credentials, permissions and security settings need Jim's yes each time. A past yes covers only that action.
 

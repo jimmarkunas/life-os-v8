@@ -164,6 +164,7 @@ def hook(kind, event, me):
         if host and any("Code Helper (Plugin)" in command for _, command in chain):
             write(STATE / "windows" / f"{name}.json", {"name": name, "kind": kind, "session": session, "pid": host,
                                                        "began": ps("lstart", host), "program": ps("comm", host)})
+            return {"hookSpecificOutput": {"hookEventName": what, "additionalContext": f"You are {name.upper()}."}}
     elif what == "UserPromptSubmit" and kind == "codex":
         given = GIVEN.match(str(event.get("prompt") or ""))
         if given and task_path(given.group(1)).exists() and not take(given.group(1), session):
@@ -209,6 +210,11 @@ def main(argv):
         if said:
             print(json.dumps(said))
         return 0
+    try:
+        ps("pid", os.getpid())
+    except OSError:  # an agent's own sandbox hides processes, so it cannot tell who is open
+        print("refused sandboxed: send through Buzz")
+        return 9
     if argv == ["list"]:
         for name in NAMES.values():
             job = next((t["task"] for t in open_tasks() if t["name"] == name), "-")

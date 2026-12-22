@@ -64,10 +64,10 @@ class Connector(unittest.TestCase):
 
     def test_a_closed_chat_or_one_outside_vs_code_gets_nothing(self):
         self.table["command"] = "zsh"
-        self.event("SessionStart")
+        self.assertIsNone(self.event("SessionStart"))
         self.assertEqual(self.send("task-1"), "refused not_open vsc-cx1")
         self.table["command"] = "Code Helper (Plugin)"
-        self.event("SessionStart")
+        self.assertIn("You are VSC-CX1.", str(self.event("SessionStart")))
         self.event("SessionStart", "B")
         self.event("SessionEnd", "A")  # an old chat closing leaves the name with the new one
         self.assertEqual(agents.window("vsc-cx1")["session"], "B")

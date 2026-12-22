@@ -12,28 +12,49 @@ resolves the agent identity from the live window registry, and writes one receip
 
 import argparse
 import ctypes
-import ctypes.util
 import datetime
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / ".v8"
-SCHEMA = "v8.startup.receipt.1"
+SCHEMA = "v8.startup.receipt.2"
 REQUIRED_SOURCES = ("v8_spec", "role_page", "agent_bootstrap", "memory_md", "jira_package")
 REQUIRED_FACTS = ("milestone", "owners", "blockers", "capabilities")
+AUTHORITY = {
+    "identity": "verified_runtime_record",
+    "role": "role_page",
+    "policy": "v8_spec",
+    "memory": "context_only",
+    "local_instruction_files": "non_authoritative",
+}
+GATE_ACTIONS = ("merge", "deploy", "credential-use", "scope-change", "access-change", "unrelated")
 KINDS = ("decision", "completed", "scope", "blocker", "handoff")
 CHECKPOINT_FIELDS = ("wording", "rationale", "conditions", "evidence", "next")
+# The gate cannot fetch live canon, so a receipt and the saved reads behind it expire.
+MAX_AGE_SECONDS = 3600
+TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 
 def now():
-    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.datetime.now(datetime.timezone.utc).strftime(TIME_FORMAT)
+
+
+def fresh(stamp):
+    """True when a UTC stamp is at most MAX_AGE_SECONDS old and not from the future (one minute of skew)."""
+    try:
+        then = datetime.datetime.strptime(str(stamp), TIME_FORMAT).replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return False
+    age = (datetime.datetime.now(datetime.timezone.utc) - then).total_seconds()
+    return -60 <= age <= MAX_AGE_SECONDS
 
 
 def sha256_file(path):
@@ -53,40 +74,88 @@ def write_json(path, data):
 
 # ---- identity: the live window registry, never a tracked file -------------------------------------------
 
+def macos_process_info(pid, sysctl_call=None):
+    """Read and validate one 648-byte kern.proc.pid kinfo_proc record."""
+    if sysctl_call is None:
+        try:
+            sysctl_call = ctypes.CDLL(None, use_errno=True).sysctl
+        except (AttributeError, OSError):
+            return None
+    try:
+        sysctl_call.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+                                ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+        sysctl_call.restype = ctypes.c_int
+    except (AttributeError, TypeError):
+        pass
+    record = ctypes.create_string_buffer(648)
+    size = ctypes.c_size_t(648)
+    mib = (ctypes.c_int * 4)(1, 14, 1, int(pid))
+    try:
+        result = sysctl_call(mib, 4, record, ctypes.byref(size), None, 0)
+    except (OSError, TypeError, ValueError):
+        return None
+    if result != 0 or size.value != 648:
+        return None
+    actual_pid = struct.unpack_from("=i", record.raw, 40)[0]
+    if actual_pid != int(pid):
+        return None
+    start_seconds = struct.unpack_from("=q", record.raw, 0)[0]
+    parent_pid = struct.unpack_from("=i", record.raw, 560)[0]
+    start = datetime.datetime.fromtimestamp(start_seconds).strftime("%a %b %e %H:%M:%S %Y")
+    return {"pid": actual_pid, "start": " ".join(start.split()), "parent": parent_pid}
+
+
+def linux_process_info(pid):
+    """Read parent and start time from Linux procfs."""
+    try:
+        fields = Path(f"/proc/{int(pid)}/stat").read_text(encoding="ascii").rsplit(")", 1)[1].split()
+        parent_pid = int(fields[1])
+        start_ticks = int(fields[19])
+        boot_seconds = next(int(line.split()[1]) for line in Path("/proc/stat").read_text().splitlines()
+                            if line.startswith("btime "))
+        start_seconds = boot_seconds + start_ticks / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError, StopIteration, ZeroDivisionError):
+        return None
+    start = datetime.datetime.fromtimestamp(start_seconds).strftime("%a %b %e %H:%M:%S %Y")
+    return {"pid": int(pid), "start": " ".join(start.split()), "parent": parent_pid}
+
+
+def process_info(pid):
+    if sys.platform == "darwin":
+        return macos_process_info(pid)
+    if sys.platform.startswith("linux"):
+        return linux_process_info(pid)
+    return None
+
+
+def proc_parent(pid):
+    """Parent process id from the native process table."""
+    info = process_info(pid)
+    return info["parent"] if info else 0
+
+
 def ancestors(pid=None, limit=40):
-    """Process ids from this process up to the top, through libproc (no ps)."""
-    lib = ctypes.CDLL(ctypes.util.find_library("proc"))
-
-    class BsdInfo(ctypes.Structure):
-        _fields_ = [("flags", ctypes.c_uint32), ("status", ctypes.c_uint32), ("xstatus", ctypes.c_uint32),
-                    ("pid", ctypes.c_uint32), ("ppid", ctypes.c_uint32), ("pad", ctypes.c_char * 116)]
-
-    chain = []
+    """Process ids from this process to its ancestors through sysctl or procfs."""
     current = pid or os.getpid()
+    chain = []
     while current > 1 and len(chain) < limit:
         chain.append(current)
-        info = BsdInfo()
-        size = lib.proc_pidinfo(current, 3, 0, ctypes.byref(info), ctypes.sizeof(info))
-        current = info.ppid if size > 0 else 0
+        current = proc_parent(current)
     return chain
 
 
 def registry_dir():
-    return Path(os.environ.get("V8_WINDOW_REGISTRY") or Path.home() / ".lifeos" / "agent-start" / "registered")
+    return Path.home() / ".lifeos" / "agent-start" / "registered"
 
 
 def thread_registry_dir():
-    return Path(os.environ.get("V8_CODEX_THREAD_REGISTRY") or Path.home() / ".lifeos" / "agent-start" / "vscode-codex")
+    return Path.home() / ".lifeos" / "agent-start" / "vscode-codex"
 
 
 def process_started(pid):
     """Return the normalized process start time used by the helper registry, or empty when it cannot be read."""
-    try:
-        result = subprocess.run(["/bin/ps", "-o", "lstart=", "-p", str(pid)], check=False,
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=2)
-    except (OSError, subprocess.TimeoutExpired):
-        return ""
-    return " ".join(result.stdout.split()) if result.returncode == 0 else ""
+    info = process_info(pid)
+    return info["start"] if info else ""
 
 
 def valid_name(name):
@@ -178,16 +247,65 @@ def check_source(name, entry, reads):
     return row
 
 
-def last_checkpoint():
-    files = sorted((STATE / "checkpoints").glob("*.json"), key=lambda p: p.stat().st_mtime) if (STATE / "checkpoints").is_dir() else []
-    if not files:
-        return None
-    entry = json.loads(files[-1].read_text(encoding="utf-8"))
-    return {"id": entry["id"], "revision": entry["revision"], "case": entry["case"], "kind": entry["kind"],
-            "sha256": entry["sha256"], "updated": entry["updated"], "source": "local prepared entry"}
+def canonical_checkpoints(reads):
+    """Find checkpoint records embedded in current source reads, never in local prepared state."""
+    try:
+        manifest = json.loads((reads / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return []
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("sources"), list):
+        return []
+    counts = {}
+    for item in manifest["sources"]:
+        if isinstance(item, dict) and item.get("name"):
+            counts[str(item["name"])] = counts.get(str(item["name"]), 0) + 1
+    records = []
+    for source in manifest["sources"]:
+        if (not isinstance(source, dict) or source.get("name") not in REQUIRED_SOURCES
+                or counts.get(str(source.get("name"))) != 1 or source.get("status") != "read"):
+            continue
+        revision = source.get("revision")
+        if not revision or not source.get("current_revision") or source["current_revision"] != revision:
+            continue
+        path = (reads / str(source.get("file", ""))).resolve()
+        if reads.resolve() not in path.parents or not path.is_file():
+            continue
+        try:
+            content = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+        for line in content.splitlines():
+            line = line.rstrip()
+            if len(line) > 32768 or not (line.startswith("<!-- checkpoint-data:") and line.endswith(" -->")):
+                continue
+            try:
+                entry = json.loads(line[len("<!-- checkpoint-data:"):-len(" -->")])
+            except ValueError:
+                continue
+            if not isinstance(entry, dict) or entry.get("schema") != "v8.checkpoint.1":
+                continue
+            if any(not isinstance(entry.get(field), str) for field in ("case", "title") + CHECKPOINT_FIELDS):
+                continue
+            if entry.get("kind") not in KINDS or not isinstance(entry.get("revision"), int) or entry["revision"] < 1:
+                continue
+            if entry.get("id") != checkpoint_id(entry.get("case", ""), entry.get("kind", ""), entry.get("title", "")):
+                continue
+            if not isinstance(entry.get("updated"), str):
+                continue
+            records.append({"id": entry["id"], "revision": entry["revision"], "case": entry["case"],
+                            "kind": entry["kind"], "sha256": hashlib.sha256(json.dumps(entry, sort_keys=True).encode("utf-8")).hexdigest(),
+                            "updated": entry["updated"],
+                            "source": {"name": source.get("name"), "revision": revision, "sha256": sha256_file(path)}})
+    return sorted(records, key=lambda item: (item["updated"], item["id"]))
 
 
-def build_receipt(reads, chain, registry):
+def last_checkpoint(reads):
+    """Return the newest checkpoint in current connector-saved source material."""
+    records = canonical_checkpoints(reads)
+    return records[-1] if records else None
+
+
+def build_receipt(reads, chain, registry, thread_registry=None, thread_id=None):
     started = time.monotonic()
     manifest_path = reads / "manifest.json"
     manifest = {}
@@ -197,9 +315,16 @@ def build_receipt(reads, chain, registry):
         except ValueError:
             manifest = {}
     entries = {item.get("name"): item for item in manifest.get("sources", []) if isinstance(item, dict)}
+    listed = [item.get("name") for item in manifest.get("sources", []) if isinstance(item, dict)]
     sources = [check_source(name, entries.get(name), reads) for name in REQUIRED_SOURCES]
+    for row in sources:
+        if listed.count(row["name"]) > 1:
+            row.update(status="missing", note="listed more than once in the reads manifest")
     facts = manifest.get("facts") if isinstance(manifest.get("facts"), dict) else {}
-    name, surface = resolve_identity(chain, registry, os.environ.get("CODEX_THREAD_ID", ""), thread_registry_dir())
+    if thread_id is None:
+        thread_id = os.environ.get("CODEX_THREAD_ID", "")
+    name, surface = resolve_identity(chain, registry, thread_id,
+                                     thread_registry or thread_registry_dir())
     project = git_project()
     missing = []
     if not name:
@@ -212,11 +337,12 @@ def build_receipt(reads, chain, registry):
     for key in REQUIRED_FACTS:
         if not facts.get(key):
             missing.append({"item": f"fact:{key}", "why": "not provided from a read source"})
-    checkpoint = last_checkpoint()
+    checkpoint = last_checkpoint(reads)
     receipt = {
         "schema": SCHEMA,
         "created": now(),
         "identity": {"agent": name or None, "surface": surface or None, "from": "live window registry"},
+        "authority": dict(AUTHORITY),
         "project": project or None,
         "sources": sources,
         "milestone": facts.get("milestone"),
@@ -256,6 +382,97 @@ def cmd_startup(args):
     return 0 if receipt["consequential_work"] == "allowed" else 3
 
 
+def evaluate_gate(action, reads=None, receipt_path=None):
+    """Validate the live agent, project, source revisions, hashes and age without executing or recording an action."""
+    if action not in GATE_ACTIONS:
+        raise ValueError("unsupported action")
+    result = {"action": action, "decision": "allowed", "refresh": [], "receipt_sha256": None}
+    if action == "unrelated":
+        result["reason"] = "unrelated action is outside the consequential gate"
+        return result
+    reads = reads or STATE / "reads"
+    receipt_path = receipt_path or STATE / "receipts" / "latest.json"
+    try:
+        raw = receipt_path.read_bytes()
+        receipt = json.loads(raw.decode("utf-8"))
+        result["receipt_sha256"] = hashlib.sha256(raw).hexdigest()
+    except (OSError, ValueError, UnicodeError):
+        result.update(decision="blocked", refresh=["receipt"])
+        return result
+    if not isinstance(receipt, dict):
+        result.update(decision="blocked", refresh=["receipt"])
+        return result
+    refresh = set()
+    if receipt.get("schema") != SCHEMA or receipt.get("authority") != AUTHORITY:
+        refresh.add("receipt")
+    identity = receipt.get("identity") if isinstance(receipt.get("identity"), dict) else {}
+    if not identity.get("agent") or not identity.get("surface"):
+        refresh.add("identity")
+    if receipt.get("project") != "life-os-v8":
+        refresh.add("project")
+    live = resolve_identity(ancestors(), registry_dir(), os.environ.get("CODEX_THREAD_ID", ""), thread_registry_dir())
+    if not all(live) or live != (identity.get("agent"), identity.get("surface")):
+        refresh.add("identity")
+    if git_project() != receipt.get("project"):
+        refresh.add("project")
+    if not fresh(receipt.get("created")):
+        refresh.add("receipt")
+    if receipt.get("consequential_work") != "allowed":
+        missing = receipt.get("missing") if isinstance(receipt.get("missing"), list) else []
+        for item in missing:
+            if isinstance(item, dict) and item.get("item"):
+                refresh.add(str(item["item"]))
+        if not missing:
+            refresh.add("receipt")
+    try:
+        manifest = json.loads((reads / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        result.update(decision="blocked", refresh=["source:manifest"])
+        return result
+    source_entries = manifest.get("sources") if isinstance(manifest, dict) else None
+    if not isinstance(source_entries, list):
+        result.update(decision="blocked", refresh=["source:manifest"])
+        return result
+    by_name = {}
+    for entry in source_entries:
+        if not isinstance(entry, dict) or not entry.get("name"):
+            continue
+        by_name.setdefault(str(entry["name"]), []).append(entry)
+    receipt_rows = receipt.get("sources") if isinstance(receipt.get("sources"), list) else []
+    old_by_name = {row.get("name"): row for row in receipt_rows if isinstance(row, dict)}
+    for name in REQUIRED_SOURCES:
+        entries = by_name.get(name, [])
+        if len(entries) != 1:
+            refresh.add("source:" + name)
+            continue
+        current = check_source(name, entries[0], reads)
+        old = old_by_name.get(name, {})
+        if (current["status"] != "read" or old.get("status") != "read" or not fresh(current.get("read_at"))
+                or current.get("revision") != old.get("revision")
+                or current.get("sha256") != old.get("sha256")
+                or current.get("coverage") != old.get("coverage")):
+            refresh.add("source:" + name)
+    facts = manifest.get("facts") if isinstance(manifest.get("facts"), dict) else {}
+    for key in REQUIRED_FACTS:
+        if not facts.get(key) or facts.get(key) != receipt.get(key):
+            refresh.add("fact:" + key)
+    if refresh:
+        result.update(decision="blocked", refresh=sorted(refresh))
+    return result
+
+
+def cmd_gate(args):
+    result = evaluate_gate(args.action)
+    print(f"action={result['action']} decision={result['decision']}")
+    if result["receipt_sha256"]:
+        print("receipt_sha256=" + result["receipt_sha256"])
+    for item in result["refresh"]:
+        print("refresh=" + item)
+    if result.get("reason"):
+        print("reason=" + result["reason"])
+    return 0 if result["decision"] == "allowed" else 4
+
+
 # ---- checkpoint ------------------------------------------------------------------------------------------
 
 def checkpoint_id(case, kind, title):
@@ -285,7 +502,9 @@ def prepare_checkpoint(args, store=None):
 
 def render_entry(entry):
     """The block the agent writes into the existing Notion V8 page or Jira. The marker line is how a retry finds and replaces it."""
+    payload = dict(entry, schema="v8.checkpoint.1")
     lines = [f"<!-- checkpoint:{entry['id']} -->",
+             "<!-- checkpoint-data:" + json.dumps(payload, sort_keys=True, separators=(",", ":")) + " -->",
              f"Checkpoint {entry['id']} (revision {entry['revision']}) - {entry['kind']} - {entry['case']} - {entry['title']}"]
     for field in CHECKPOINT_FIELDS:
         lines.append(f"{field.capitalize()}: {entry[field]}")
@@ -305,6 +524,9 @@ def parser():
     start = sub.add_parser("startup")
     start.add_argument("--reads")
     start.set_defaults(run=cmd_startup)
+    gate = sub.add_parser("gate")
+    gate.add_argument("--action", required=True, choices=GATE_ACTIONS)
+    gate.set_defaults(run=cmd_gate)
     check = sub.add_parser("checkpoint")
     check.add_argument("--case", required=True)
     check.add_argument("--kind", required=True, choices=KINDS)

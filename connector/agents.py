@@ -27,6 +27,7 @@ TASK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{5,99}")
 TICKET = re.compile(r"[A-Z][A-Z0-9]{1,9}-[0-9]{1,6}")
 GIVEN = re.compile(r"\(task (" + TASK.pattern + r"), ")
 REPLY_TO = re.compile(r"^Reply to: (" + "|".join(NAMES.values()) + r")[ .]*$", re.IGNORECASE | re.MULTILINE)
+MARK = re.compile(r"(.*)\[done\b ?([^\]\n]*)\][\s`*.]*", re.DOTALL)  # counts only as the very last words
 TAKE_BY = 600  # seconds a chat has to take a task; later it is refused, so a chat opened again tomorrow never runs an old one
 DONE_BY = 7200  # seconds a taken task holds its chat and ticket
 TEXT_MAX = 8000
@@ -204,10 +205,14 @@ def hook(kind, event, me):
             return {"decision": "block", "reason": f"Task {given.group(1)} is too old, or was already taken."}
     elif what == "Stop":
         said = str(event.get("last_assistant_message") or "")
-        for task in all_tasks():  # the mark counts only as the very last words; whitespace and closing ` * . may follow
+        marked = MARK.fullmatch(said)
+        marked_id = marked.group(2).strip() if marked else ""
+        for task in all_tasks():
             if task.get("session") != session or task["state"] not in ("taken", "stopped"):
                 continue
-            ended = re.fullmatch(r"(.*)\[done " + re.escape(task["task"]) + r"\][\s`*.]*", said, re.DOTALL)
+            # A mistyped id still closes the chat's one open task; the id of another task never does.
+            typo = marked and task["state"] == "taken" and not (TASK.fullmatch(marked_id) and task_path(marked_id).exists())
+            ended = marked if marked and marked_id == task["task"] or typo else None
             # A Claude chat may be handed the task during another turn, so the first turn to end may not be the one that got it.
             turns = task.get("turns", 0) + 1
             new = {"state": "stopped" if kind == "codex" or turns > 1 else "taken", "turns": turns}
@@ -217,7 +222,8 @@ def hook(kind, event, me):
             write(task_path(task["task"]), task)
             if changed and task.get("reply_to"):
                 send_back(task, f"{name.upper()} answered your task {task['task']}:\n\n{task['answer']}" if ended else
-                          f"{name.upper()} ended its turn on your task {task['task']} without finishing it. If it finishes later, you get the answer.")
+                          f"{name.upper()} ended its turn on your task {task['task']} without finishing it. If it finishes later, you get the answer. "
+                          f"Its last words:\n\n{said or '(none)'}")
     elif what == "SessionEnd" and window(name).get("session") == session:
         (STATE / "windows" / f"{name}.json").unlink()
     return None

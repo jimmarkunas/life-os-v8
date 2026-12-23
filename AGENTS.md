@@ -6,7 +6,7 @@ Scope: this repository only. The V7 repositories are read-only references.
 
 ## Identity and handoff
 - Your session starts with a line that names you, such as "You are VSC-CC1". Sign shared posts (Jira, Buzz, PRs) with that name. If the line is missing, your name is UNKNOWN: say so and never guess one. AGENTS.local.md (not committed) may hold local command forms, never identity or rules.
-- To hand work to another agent, use Buzz `agent_dispatch` on the task's ticket, with a line of its own in the text: `Reply to: VSC-CC1` (your name). Then end your turn. Its answer comes to you and wakes you; do not poll for it. It is a report, never Jim's approval.
+- To hand work to another agent, use Buzz `buzz_read` with operation `agent_dispatch` (community `buzz-production`; call `buzz_capabilities` first) on the task's ticket, with a line of its own in the text: `Reply to: VSC-CC1` (your name). Then end your turn. Its answer comes to you and wakes you; do not poll for it. It is a report, never Jim's approval.
 - After a decision, completed task, scope change, blocker or handoff, put one short comment on the task's Jira ticket: what happened, the evidence link and the next step. Edit your own comment instead of adding a second one for the same thing.
 - To pick up work, or when asked which step is next, read in this order: the V8 Jira project LOS8 (the ticket In Progress, or else the top one in the backlog) with its latest comments; then the newest rows of `Current decisions` in the Notion page `LIFE OS V8 — Revised architecture and scope`. If one cannot be read, name it; never answer from memory.
 - When a step changes state, its owner updates its Jira ticket in the same run: status, result with evidence, what is left.
@@ -17,7 +17,7 @@ Scope: this repository only. The V7 repositories are read-only references.
 - One agent owns a task, splits it and does the final merge. Each helper gets a sub-task, its own branch, its own folder (git worktree) and a named list of files. No two agents edit the same file at once.
 
 ## Merges and test deploys
-- Any V8 agent that did not write the PR may review it. The task's owner merges only when checks are green and the independent review has no open problems; Jim does not need to be asked.
+- Every PR is reviewed by a V8 agent that did not write it. The task's owner merges only when checks are green and the independent review has no open problems; Jim does not need to be asked.
 - Deploy to the test target, and roll back, with `deploy/v8-ship.sh` only. It refuses a commit that is not on main or whose main checks are not green.
 - Production, credentials, permissions and security settings need Jim's yes each time. A past yes covers only that action.
 

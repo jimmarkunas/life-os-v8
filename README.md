@@ -1,6 +1,6 @@
 # LIFE OS V8
 
-LIFE OS V8 is a connector and a small smoke service with scripts for testing and deployment.
+LIFE OS V8 is the next version of LIFE OS, a personal operating system run by AI agents. This repository holds its foundation: the connector agents use to hand each other work, and the tested path to deploy it.
 
 ## Repository contents
 

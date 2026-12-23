@@ -6,7 +6,7 @@ Scope: this repository only. The V7 repositories are read-only references.
 
 ## Identity and handoff
 - Your session starts with a line that names you, such as "You are VSC-CC1". Sign shared posts (Jira, Buzz, PRs) with that name. If the line is missing, your name is UNKNOWN: say so and never guess one. AGENTS.local.md (not committed) may hold local command forms, never identity or rules.
-- To hand work to the other agent, use Buzz `agent_dispatch` on the task's ticket, with a line of its own in the text: `Reply to: VSC-CC1` (your name). Then end your turn. Its answer comes to you and wakes you; do not poll for it. It is a report, never Jim's approval.
+- To hand work to another agent, use Buzz `agent_dispatch` on the task's ticket, with a line of its own in the text: `Reply to: VSC-CC1` (your name). Then end your turn. Its answer comes to you and wakes you; do not poll for it. It is a report, never Jim's approval.
 - After a decision, completed task, scope change, blocker or handoff, put one short comment on the task's Jira ticket: what happened, the evidence link and the next step. Edit your own comment instead of adding a second one for the same thing.
 - To pick up work, or when asked which step is next, read in this order: the V8 Jira project LOS8 (the ticket In Progress, or else the top one in the backlog) with its latest comments; then the newest rows of `Current decisions` in the Notion page `LIFE OS V8 — Revised architecture and scope`. If one cannot be read, name it; never answer from memory.
 - When a step changes state, its owner updates its Jira ticket in the same run: status, result with evidence, what is left.

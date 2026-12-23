@@ -9,8 +9,8 @@
 
 A task goes sent -> taken -> answered, and only the chat moves it: it takes the task itself, and it answers by ending its message
 with [done TASK]. A turn that ends without that is "stopped": the chat and the ticket are free, and a later [done TASK] still counts.
-A text with the line "Reply to: VSC-CC1" gets its answer handed to that chat, which wakes up with it. Only documented features are used: hooks (both), asyncRewake (Claude) and `codex queue` (Codex).
-The newest chat opened in VS Code has the name; an older one simply no longer has it, so no numbered names pile up."""
+A text with the line "Reply to: VSC-CC1" gets its answer handed to that chat, which wakes up with it. Only documented features are used: hooks (both), asyncRewake (Claude), `codex queue` (Codex) and `orca agent send` (Orca).
+The newest chat opened in its place (VS Code, Orca) has the name; an older one simply no longer has it, so no numbered names pile up."""
 
 import fcntl
 import json
@@ -22,7 +22,9 @@ import time
 from pathlib import Path
 
 STATE = Path.home() / ".lifeos" / "v8"
-NAMES = {"claude": "vsc-cc1", "codex": "vsc-cx1"}
+NAMES = {("vscode", "claude"): "vsc-cc1", ("vscode", "codex"): "vsc-cx1", ("orca", "codex"): "orca-cx5"}
+ORCA = "/usr/local/bin/orca"
+ORCA_CHAT = re.compile(r"(?:orca_session_id:)?([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})")
 TASK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{5,99}")
 TICKET = re.compile(r"[A-Z][A-Z0-9]{1,9}-[0-9]{1,6}")
 GIVEN = re.compile(r"\(task (" + TASK.pattern + r"), ")
@@ -82,6 +84,17 @@ def window(name):
     return read(STATE / "windows" / f"{name}.json")
 
 
+def named(session):
+    """The window record of the chat that holds a name now, or {}."""
+    return next((chat for chat in map(window, NAMES.values()) if session and chat.get("session") == session), {})
+
+
+def unname(session, keep=""):
+    name = named(session).get("name", keep)
+    if name != keep:
+        (STATE / "windows" / f"{name}.json").unlink(missing_ok=True)
+
+
 def task_path(task):
     return STATE / "tasks" / f"{task}.json"
 
@@ -117,9 +130,11 @@ def deliver(chat, record, timeout=20):
     """Hand a written task to its chat. -> False when it surely did not arrive. A waiting Claude chat finds the task by itself."""
     if chat["kind"] != "codex":
         return True
+    command = [chat["program"], "queue", "--thread", chat["session"], "--message=" + wording(record)]
+    if chat.get("orca"):
+        command = [ORCA, "agent", "send", "orca_session_id:" + chat["orca"], wording(record), "--json"]
     try:
-        done = subprocess.run([chat["program"], "queue", "--thread", chat["session"], "--message=" + wording(record)],
-                              cwd=Path.home(), stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, check=False)
+        done = subprocess.run(command, cwd=Path.home(), stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, check=False)
         return done.returncode == 0
     except subprocess.TimeoutExpired:
         return True  # it may have arrived: the id stays used
@@ -189,20 +204,28 @@ def reply(task):
 
 def hook(kind, event, me):
     """One lifecycle event from the chat itself. -> what to print, usually nothing."""
-    name, session, what = NAMES[kind], str(event.get("session_id") or ""), event.get("hook_event_name")
+    session, what = str(event.get("session_id") or ""), event.get("hook_event_name")
     if not session or event.get("agent_id"):  # a subagent is not a chat of its own
         return None
     if what == "SessionStart":
         chain = parents(me)
-        host = next((pid for pid, _ in chain if os.path.basename(ps("comm", pid)) == kind), None)
-        if host and any("Code Helper (Plugin)" in command for _, command in chain):
+        programs = [(pid, os.path.basename(ps("comm", pid))) for pid, _ in chain]
+        host = next((pid for pid, program in programs if program == kind), None)
+        orca = ORCA_CHAT.fullmatch(os.environ.get("ORCA_AGENT_SESSION_ID", ""))
+        place = "vscode" if any("Code Helper (Plugin)" in command for _, command in chain) else "orca" if orca else ""
+        if place == "orca" and sum(program in ("claude", "codex") for _, program in programs) != 1:
+            place = ""  # an agent run by an Orca chat inherits that chat's variable, but it is not that chat
+        name = NAMES.get((place, kind))
+        if host and name:
+            unname(session, keep=name)  # Orca and VS Code can open the same Codex thread: it has only its newest name
             write(STATE / "windows" / f"{name}.json", {"name": name, "kind": kind, "session": session, "pid": host,
-                                                       "began": ps("lstart", host), "program": ps("comm", host)})
+                                                       "began": ps("lstart", host), "program": ps("comm", host),
+                                                       "orca": orca.group(1) if place == "orca" else ""})
             return {"hookSpecificOutput": {"hookEventName": what, "additionalContext": f"You are {name.upper()}."}}
     elif what == "UserPromptSubmit" and kind == "codex":
         given = GIVEN.match(str(event.get("prompt") or ""))
-        if given and task_path(given.group(1)).exists() and not take(given.group(1), session):
-            return {"decision": "block", "reason": f"Task {given.group(1)} is too old, or was already taken."}
+        if given and not take(given.group(1), session):
+            return {"decision": "block", "reason": f"Task {given.group(1)} is unknown, too old, or was already taken."}
     elif what == "Stop":
         said = str(event.get("last_assistant_message") or "")
         marked = MARK.fullmatch(said)
@@ -221,11 +244,11 @@ def hook(kind, event, me):
             changed, task = new["state"] != task["state"], dict(task, **new)
             write(task_path(task["task"]), task)
             if changed and task.get("reply_to"):
-                send_back(task, f"{name.upper()} answered your task {task['task']}:\n\n{task['answer']}" if ended else
-                          f"{name.upper()} ended its turn on your task {task['task']} without finishing it. If it finishes later, you get the answer. "
+                send_back(task, f"{task['name'].upper()} answered your task {task['task']}:\n\n{task['answer']}" if ended else
+                          f"{task['name'].upper()} ended its turn on your task {task['task']} without finishing it. If it finishes later, you get the answer. "
                           f"Its last words:\n\n{said or '(none)'}")
-    elif what == "SessionEnd" and window(name).get("session") == session:
-        (STATE / "windows" / f"{name}.json").unlink()
+    elif what == "SessionEnd" and named(session).get("pid") in [pid for pid, _ in parents(me)]:  # the same thread may be open elsewhere by now
+        unname(session)
     return None
 
 
@@ -234,10 +257,10 @@ def wait(event, pause=1):
     session = str(event.get("session_id") or "")
     mine = locked(f"wait-{re.sub(r'[^A-Za-z0-9-]', '', session)}", wait=False)
     for _ in range(10):  # the hook that takes the name runs beside this one
-        if window(NAMES["claude"]).get("session") == session:
+        if named(session):
             break
         time.sleep(pause)
-    while mine and session and window(NAMES["claude"]).get("session") == session and live(window(NAMES["claude"])):
+    while mine and live(named(session)):
         for task in filter(is_open, all_tasks()):
             if task["session"] == session and task["state"] == "sent" and take(task["task"], session):
                 return wording(task)
@@ -265,9 +288,9 @@ def main(argv):
         print("refused sandboxed: send through Buzz")
         return 9
     if argv == ["list"]:
-        for chat in filter(live, map(window, NAMES.values())):
+        for place, chat in ((place, window(name)) for (place, _), name in NAMES.items() if live(window(name))):
             job = next((t for t in open_tasks() if t["name"] == chat["name"]), {})
-            print(chat["name"], job.get("ticket", "-"), "vscode", job.get("task", "registered"), chat["pid"], chat["began"],
+            print(chat["name"], job.get("ticket", "-"), place, job.get("task", "registered"), chat["pid"], chat["began"],
                   "UTC state=" + ("working" if job else "idle"), "project=life-os-v8")
         return 0
     if argv[:1] == ["send"] and len(argv) == 4:

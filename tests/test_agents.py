@@ -19,6 +19,10 @@ class Connector(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.table = {"command": "Code Helper (Plugin)", "lstart": "then", "ppid": "1"}
         self.queue = mock.Mock(return_value=mock.Mock(returncode=0))
+        env = mock.patch.dict(os.environ)  # the tests may themselves run inside Orca
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("ORCA_AGENT_SESSION_ID", None)
         for target, name, value in ((agents, "STATE", Path(folder.name)), (agents.subprocess, "run", self.queue),
                                     (agents, "ps", lambda field, pid: self.table[field])):
             patch = mock.patch.object(target, name, value)
@@ -84,6 +88,7 @@ class Connector(unittest.TestCase):
         self.assertIn("You are VSC-CX1.", str(self.event("SessionStart")))
         self.event("SessionStart", "B")
         self.event("SessionEnd", "A")  # an old chat closing leaves the name with the new one
+        agents.hook("codex", {"hook_event_name": "SessionEnd", "session_id": "B"}, 99999)  # so does the same thread closing in another program
         self.assertEqual(agents.window("vsc-cx1")["session"], "B")
         self.table["lstart"] = "later"  # the process id now belongs to something else
         self.assertEqual(self.send("task-1"), "refused not_open vsc-cx1")
@@ -92,6 +97,7 @@ class Connector(unittest.TestCase):
         self.event("SessionStart")
         self.queue.return_value.returncode = 1
         self.assertEqual(self.send("task-1"), "refused not_delivered vsc-cx1")
+        self.assertEqual(self.event("UserPromptSubmit", prompt="(task task-1, LOS8-1) go")["decision"], "block")  # it arrived after all
         self.queue.return_value.returncode = 0
         said = []
         both = [threading.Thread(target=lambda: said.append(self.send("task-1"))) for _ in range(2)]
@@ -129,6 +135,27 @@ class Connector(unittest.TestCase):
         self.assertEqual(agents.reply("task-1")[0], "answered vsc-cc1 task-1\nAll reviewed.")
         self.assertEqual(agents.open_tasks(), [])
         self.assertEqual(len(agents.all_tasks()), 3)
+
+    def test_only_a_codex_chat_that_orca_itself_runs_is_orca_cx5_and_its_task_goes_to_that_chat(self):
+        chat = "3540ecf3-47c3-4876-b825-" + "81bf5d6b3595"
+        self.event("SessionStart", "V")  # a VS Code chat beside it
+        self.table["command"] = "Orca Helper"
+        for value in ("", "something else"):
+            os.environ["ORCA_AGENT_SESSION_ID"] = value
+            self.assertIsNone(self.event("SessionStart"))
+        os.environ["ORCA_AGENT_SESSION_ID"] = chat
+        self.assertIsNone(self.event("SessionStart", kind="claude"))
+        self.table["ppid"] = "7"  # an agent under another agent
+        self.assertIsNone(self.event("SessionStart"))
+        self.table["ppid"] = "1"
+        self.assertIn("You are ORCA-CX5.", str(self.event("SessionStart")))
+        self.assertEqual(self.send("task-1", name="orca-cx5"), "sent orca-cx5 task-1")
+        self.assertEqual(self.queue.call_args[0][0][:4], [agents.ORCA, "agent", "send", "orca_session_id:" + chat])
+        self.assertEqual(self.send("task-2", "LOS8-2"), "sent vsc-cx1 task-2")
+        self.assertEqual(self.queue.call_args[0][0][1:4], ["queue", "--thread", "V"])
+        self.table["command"] = "Code Helper (Plugin)"
+        self.assertIn("You are VSC-CX1.", str(self.event("SessionStart")))  # the same thread, opened in VS Code
+        self.assertEqual(agents.window("orca-cx5"), {})
 
 
 if __name__ == "__main__":

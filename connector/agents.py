@@ -10,7 +10,7 @@
 A task goes sent -> taken -> answered, and only the chat moves it: it takes the task itself, and it answers by ending its message
 with [done TASK]. A turn that ends without that is "stopped": the chat and the ticket are free, and a later [done TASK] still counts.
 A text with the line "Reply to: VSC-CC1" gets its answer handed to that chat, which wakes up with it. Only documented features are used: hooks (both), asyncRewake (Claude), `codex queue` (Codex) and `orca agent send` (Orca).
-The newest chat opened in its place (VS Code, Orca) has the name; an older one simply no longer has it, so no numbered names pile up."""
+The newest chat opened in its place (VS Code, Orca, the Claude Mac app) has the name; an older one simply no longer has it, so no numbered names pile up."""
 
 import fcntl
 import json
@@ -22,7 +22,8 @@ import time
 from pathlib import Path
 
 STATE = Path.home() / ".lifeos" / "v8"
-NAMES = {("vscode", "claude"): "vsc-cc1", ("vscode", "codex"): "vsc-cx1", ("orca", "codex"): "orca-cx5"}
+NAMES = {("vscode", "claude"): "vsc-cc1", ("vscode", "codex"): "vsc-cx1", ("orca", "codex"): "orca-cx5",
+         ("claude-app", "claude"): "app-cc1"}
 ORCA = "/usr/local/bin/orca"
 ORCA_CHAT = re.compile(r"(?:orca_session_id:)?([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})")
 TASK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{5,99}")
@@ -213,8 +214,10 @@ def hook(kind, event, me):
         host = next((pid for pid, program in programs if program == kind), None)
         orca = ORCA_CHAT.fullmatch(os.environ.get("ORCA_AGENT_SESSION_ID", ""))
         place = "vscode" if any("Code Helper (Plugin)" in command for _, command in chain) else "orca" if orca else ""
-        if place == "orca" and sum(program in ("claude", "codex") for _, program in programs) != 1:
-            place = ""  # an agent run by an Orca chat inherits that chat's variable, but it is not that chat
+        if not place and os.environ.get("CLAUDE_CODE_ENTRYPOINT") == "claude-desktop":  # the Claude app sets this for its own chats
+            place = "claude-app"
+        if place != "vscode" and sum(program in ("claude", "codex") for _, program in programs) != 1:
+            place = ""  # an agent run by an Orca or Claude app chat inherits that chat's variable, but it is not that chat
         name = NAMES.get((place, kind))
         if host and name:
             unname(session, keep=name)  # Orca and VS Code can open the same Codex thread: it has only its newest name

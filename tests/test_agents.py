@@ -19,10 +19,11 @@ class Connector(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.table = {"command": "Code Helper (Plugin)", "lstart": "then", "ppid": "1"}
         self.queue = mock.Mock(return_value=mock.Mock(returncode=0))
-        env = mock.patch.dict(os.environ)  # the tests may themselves run inside Orca
+        env = mock.patch.dict(os.environ)  # the tests may themselves run inside a chat
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop("ORCA_AGENT_SESSION_ID", None)
+        os.environ.pop("CLAUDE_CODE_ENTRYPOINT", None)
         for target, name, value in ((agents, "STATE", Path(folder.name)), (agents.subprocess, "run", self.queue),
                                     (agents, "ps", lambda field, pid: self.table[field])):
             patch = mock.patch.object(target, name, value)
@@ -156,6 +157,29 @@ class Connector(unittest.TestCase):
         self.table["command"] = "Code Helper (Plugin)"
         self.assertIn("You are VSC-CX1.", str(self.event("SessionStart")))  # the same thread, opened in VS Code
         self.assertEqual(agents.window("orca-cx5"), {})
+
+    def test_only_a_chat_the_claude_app_itself_runs_is_app_cc1_and_only_it_gets_the_task(self):
+        self.event("SessionStart", "V", "claude")  # a VS Code chat beside it
+        self.table["command"] = "claude"
+        for value in ("", "cli", "orca", "claude-vscode"):
+            os.environ["CLAUDE_CODE_ENTRYPOINT"] = value
+            self.assertIsNone(self.event("SessionStart", kind="claude"))
+        os.environ["CLAUDE_CODE_ENTRYPOINT"] = "claude-desktop"
+        self.assertIsNone(self.event("SessionStart"))  # Codex
+        self.table["ppid"] = "7"  # an agent under another agent
+        self.assertIsNone(self.event("SessionStart", kind="claude"))
+        self.table["ppid"] = "1"
+        os.environ["ORCA_AGENT_SESSION_ID"] = "3540ecf3-47c3-4876-b825-" + "81bf5d6b3595"
+        self.assertIsNone(self.event("SessionStart", kind="claude"))
+        del os.environ["ORCA_AGENT_SESSION_ID"]
+        self.event("SessionStart", "old", "claude")
+        self.assertIn("You are APP-CC1.", str(self.event("SessionStart", kind="claude")))
+        self.assertEqual(agents.send("app-cc1", "task-1", "LOS8-1", "go\nReply to: VSC-CC1")[0], "sent app-cc1 task-1")
+        for other in ("V", "old"):
+            self.assertEqual(agents.take("task-1", other), {})
+        self.assertIn("go", agents.wait({"session_id": "A"}, 0))
+        self.assertEqual(agents.send("vsc-cc1", "task-2", "LOS8-1", "help\nReply to: APP-CC1")[0], "sent vsc-cc1 task-2")
+        self.assertEqual(agents.read(agents.task_path("task-2"))["reply_to"], "app-cc1")
 
 
 if __name__ == "__main__":

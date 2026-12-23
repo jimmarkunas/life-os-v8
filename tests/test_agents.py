@@ -88,6 +88,7 @@ class Connector(unittest.TestCase):
         self.assertIn("You are VSC-CX1.", str(self.event("SessionStart")))
         self.event("SessionStart", "B")
         self.event("SessionEnd", "A")  # an old chat closing leaves the name with the new one
+        agents.hook("codex", {"hook_event_name": "SessionEnd", "session_id": "B"}, 99999)  # so does the same thread closing in another program
         self.assertEqual(agents.window("vsc-cx1")["session"], "B")
         self.table["lstart"] = "later"  # the process id now belongs to something else
         self.assertEqual(self.send("task-1"), "refused not_open vsc-cx1")

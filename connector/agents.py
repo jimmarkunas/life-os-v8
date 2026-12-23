@@ -247,7 +247,7 @@ def hook(kind, event, me):
                 send_back(task, f"{task['name'].upper()} answered your task {task['task']}:\n\n{task['answer']}" if ended else
                           f"{task['name'].upper()} ended its turn on your task {task['task']} without finishing it. If it finishes later, you get the answer. "
                           f"Its last words:\n\n{said or '(none)'}")
-    elif what == "SessionEnd":
+    elif what == "SessionEnd" and named(session).get("pid") in [pid for pid, _ in parents(me)]:  # the same thread may be open elsewhere by now
         unname(session)
     return None
 

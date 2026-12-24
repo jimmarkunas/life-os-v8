@@ -7,8 +7,8 @@ description: Says what LIFE OS is working on now and what comes next, from Jira 
 
 Read only: change nothing.
 
-1. Jira: list project LOS8, tickets not done. Open the ones In Progress and read their step tables and newest comments. Use your own Jira tool; if you have none, use the LIFE OS Buzz connector (`jira_ticket`) and say that step tables could not be read.
-2. Notion: open the page `LIFE OS V8 — Revised architecture and scope` and read the newest row of `Current decisions`.
+1. Read in the order that the "which step is next" line in AGENTS.md of life-os-v8 gives (on GitHub if you have no local copy). Open the step table of each ticket you name.
+2. Use your own Jira and Notion tools. If you have none, use the LIFE OS Buzz connector (`jira_ticket`, `source_read`) and say that step tables could not be read.
 3. If a source cannot be read, name it. Never fill the gap from memory.
 
 Answer in this form, nothing more:

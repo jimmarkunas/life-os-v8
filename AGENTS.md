@@ -12,7 +12,8 @@ Scope: this repository only. The V7 repositories are read-only references.
 - When a step changes state, its owner updates its Jira ticket in the same run: status, result with evidence, what is left. A ticket is Done only when all its steps are.
 
 ## Jira
-- Epic: a big outcome, at most three open. Task: one result Jim can see working; it may take several PRs and holds its steps as a checklist. Every task sits under an epic with one component and one fix version.
+- At most three epics open. Task: one result Jim can see working; it may take several PRs and holds its steps as a checklist. Every task sits under an epic with one component and one fix version.
+- Component: a lasting part of the platform, in one of four layers: Foundation, Agents, Intelligence, Life apps. Pick the one the ticket changes most; the list with descriptions is in Jira. Add one only for a new lasting feature, never for a phase, test or single tool. Epic is the result being worked on; fix version is when it ships.
 - Sub-task: only when a second agent works on the same task at the same time. Bug: something finished that broke; a problem in unfinished work stays on its task.
 - One agent owns a task, splits it and does the final merge. Each helper gets a sub-task, its own branch, its own folder (git worktree) and a named list of files. No two agents edit the same file at once.
 

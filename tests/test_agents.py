@@ -184,6 +184,21 @@ class Connector(unittest.TestCase):
         self.assertEqual(self.send("task-3", name="orca-cx5"), "refused not_delivered orca-cx5")
         self.assertEqual(self.state("task-3"), "refused")
 
+    def test_session_end_frees_ticket_and_reopened_thread_can_answer(self):
+        self.event("SessionStart", "A", "claude")
+        self.event("SessionStart", "C")
+        self.assertEqual(agents.send("vsc-cc1", "task-1", "LOS8-1", "go\nReply to: VSC-CX1")[0], "sent vsc-cc1 task-1")
+        agents.take("task-1", "A")
+        self.event("SessionEnd", "A", "claude")
+        self.assertEqual(agents.read(agents.task_path("task-1"))["turns"], 1)
+        self.assertTrue(agents.task_path("task-1-stopped").exists())
+        self.event("Stop", "A", "claude", last_assistant_message="unrelated")
+        self.assertEqual(self.state("task-1"), "stopped")
+        self.assertEqual(self.send("task-2", "LOS8-1"), "sent vsc-cx1 task-2")
+        self.event("Stop", "A", "claude", last_assistant_message="done [done task-1]")
+        self.assertEqual(agents.reply("task-1")[0], "answered vsc-cc1 task-1\ndone")
+        self.assertTrue(agents.task_path("task-1-answered").exists())
+
     def test_only_a_chat_the_claude_app_itself_runs_is_app_cc1_and_only_it_gets_the_task(self):
         self.event("SessionStart", "V", "claude")  # a VS Code chat beside it
         self.table["command"] = "claude"

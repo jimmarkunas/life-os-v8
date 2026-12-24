@@ -104,6 +104,9 @@ def task_path(task):
 
 
 def is_open(task):
+    if (task.get("state") == "taken" and not task.get("answer_to") and task.get("pid")
+            and not live(task) and not live(named(task.get("session", "")))):
+        return False
     age = time.time() - task.get("sent", 0)
     return age < {"sent": task.get("take_by", TAKE_BY), "taken": DONE_BY}.get(task.get("state"), 0)
 
@@ -225,7 +228,10 @@ def take(task, session):
             return {}
         if found["session"] != session and (found["session"] or named(session).get("name") != found["name"]):
             return {}  # a task that started its chat has no session yet: it is for the new chat with that name
-        write(task_path(task), dict(found, session=session, state="given" if found.get("answer_to") else "taken", taken=time.time()))
+        chat = named(session)
+        write(task_path(task), dict(found, session=session, pid=chat.get("pid", found.get("pid", "")),
+                                    began=chat.get("began", found.get("began", "")),
+                                    state="given" if found.get("answer_to") else "taken", taken=time.time()))
         return found
 
 
@@ -287,6 +293,12 @@ def hook(kind, event, me):
                           f"{task['name'].upper()} ended its turn on your task {task['task']} without finishing it. If it finishes later, you get the answer. "
                           f"Its last words:\n\n{said or '(none)'}")
     elif what == "SessionEnd" and named(session).get("pid") in [pid for pid, _ in parents(me)]:  # the same thread may be open elsewhere by now
+        for task in all_tasks():
+            if task.get("session") == session and task.get("state") == "taken" and is_open(task):
+                task = dict(task, state="stopped", turns=1)
+                write(task_path(task["task"]), task)
+                if task.get("reply_to"):
+                    send_back(task, f"{task['name'].upper()} ended its turn on your task {task['task']} without finishing it. If it finishes later, you get the answer.")
         unname(session)
     return None
 

@@ -261,6 +261,10 @@ class Connector(unittest.TestCase):
             self.assertEqual(agents.gateway("start orca-cc1 LIFE-1 task-3", "go")[1], 3)
             for bad in ("", "rename vsc-cx1 x", "start vsc-cx1", "list; id", "exec id"):
                 self.assertEqual(agents.gateway(bad, "")[0], "refused bad_request")
+            self.assertEqual(agents.gateway("v1 list", ""), agents.gateway("list", ""))
+            for other in ("v2 list", "v2 start vsc-cx1 LIFE-9 task-9", "v0"):  # refused before anything starts
+                self.assertEqual(agents.gateway(other, "go"), ("refused contract 1", 18))
+            self.assertFalse(agents.task_path("task-9").exists())
         self.assertEqual(agents.whoami(["1", str(os.getpid())]), "vsc-cx1")
         self.assertEqual(agents.whoami(["1"], "V"), "")  # a chat that does not run this process
         self.assertEqual(agents.whoami([str(os.getpid())], "another chat in the same process"), "")

@@ -338,8 +338,8 @@ def hook(kind, event, me):
         place = "vscode" if any("Code Helper (Plugin)" in command for _, command in chain) else "orca" if orca else ""
         if place != "vscode" and kind == "claude" and os.environ.get("CLAUDE_CODE_ENTRYPOINT") == "claude-desktop":  # the Claude app sets this for its own chats
             place = "" if orca else "claude-app"  # both marks: it cannot tell which one it is
-        if place != "vscode" and sum(program in ("claude", "codex") for _, program in programs) != 1:
-            place = ""  # an agent run by an Orca or Claude app chat inherits that chat's variable, but it is not that chat
+        if (place != "vscode" or kind == "claude") and sum(program in ("claude", "codex") for _, program in programs) != 1:
+            place = ""  # an agent that a chat runs is inside that chat's window, or has its variable, but it is not that chat
         if host and (place, kind) in STEMS:
             with locked():  # two chats that open at once get two names
                 name = pick(place, kind, session, host, Path(str(event.get("cwd") or "/")))

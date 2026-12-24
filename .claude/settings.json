@@ -63,6 +63,17 @@
         ]
       }
     ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ ! -f \"$HOME/.lifeos/bin/v8_agents.py\" ] || /usr/bin/python3 -I \"$HOME/.lifeos/bin/v8_agents.py\" hook claude",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "hooks": [

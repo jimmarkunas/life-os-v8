@@ -11,7 +11,7 @@ A task goes sent -> taken -> answered, and only the chat moves it: it takes the 
 with [done TASK]. A turn that ends without that is "stopped": the chat and the ticket are free, and a later [done TASK] still counts.
 A text with the line "Reply to: VSC-CC1" gets its answer handed to that chat, which wakes up with it. Only documented features are used: hooks (both), asyncRewake (Claude), `codex queue` (Codex) and `orca agent send` (Orca).
 The newest chat opened in its place (VS Code, Orca, the Claude Mac app) has the name; an older one simply no longer has it, so no numbered names pile up.
-A task for ORCA-CX5 while its chat is closed starts a new one in Orca, in the same folder, with that task as its first message."""
+A task for ORCA-CX5 or ORCA-CC1 while its chat is closed starts a new one in Orca, in that name's folder, with the task as its first message."""
 
 import fcntl
 import json
@@ -23,11 +23,11 @@ import time
 from pathlib import Path
 
 STATE = Path.home() / ".lifeos" / "v8"
-NAMES = {("vscode", "claude"): "vsc-cc1", ("vscode", "codex"): "vsc-cx1", ("orca", "codex"): "orca-cx5",
+NAMES = {("vscode", "claude"): "vsc-cc1", ("vscode", "codex"): "vsc-cx1", ("orca", "codex"): "orca-cx5", ("orca", "claude"): "orca-cc1",
          ("claude-app", "claude"): "app-cc1"}
 ORCA = "/usr/local/bin/orca"
-ORCA_FOLDER = Path.home() / "orca" / "workspaces" / "life-os-v8" / "orca-cx5-v8"  # the chat's own worktree
-ORCA_START = ["agent", "launch", "--agent", "codex", "--surface", "chat", "--model", "gpt-6-luna", "--effort", "medium", "--json"]
+ORCA_FOLDERS = Path.home() / "orca" / "workspaces" / "life-os-v8"  # each chat's own worktree is <name>-v8
+ORCA_STARTS = {"orca-cx5": ("codex", "gpt-6-luna"), "orca-cc1": ("claude", "claude-sonnet-5-5")}
 ORCA_CHAT = re.compile(r"(?:orca_session_id:)?([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})")
 TASK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{5,99}")
 TICKET = re.compile(r"[A-Z][A-Z0-9]{1,9}-[0-9]{1,6}")
@@ -151,13 +151,14 @@ def deliver(chat, record, timeout=20):
 
 def startable(name):
     """Can a task start this chat when it is closed? Only Orca offers a command for that."""
-    return name == "orca-cx5" and ORCA_FOLDER.is_dir()
+    return name in ORCA_STARTS and (ORCA_FOLDERS / f"{name}-v8").is_dir()
 
 
 def start(record):
     """Open a new Orca chat, without bringing Orca to the front, with the task as its first message. -> False when it surely did not open."""
     def orca(*words, timeout=20):
         return subprocess.run([ORCA, *words], cwd=Path.home(), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, check=False)
+    program, model = ORCA_STARTS[record["name"]]
     try:
         for attempt in range(20):
             if "appRunning: true" in orca("status").stdout:
@@ -170,7 +171,8 @@ def start(record):
     except (OSError, subprocess.TimeoutExpired):
         return False  # no chat was asked for yet
     try:
-        done = orca(*ORCA_START, "--worktree", f"path:{ORCA_FOLDER}", "--prompt", wording(record), timeout=40)
+        done = orca("agent", "launch", "--agent", program, "--surface", "chat", "--model", model, "--effort", "medium", "--json",
+                    "--worktree", f"path:{ORCA_FOLDERS / (record['name'] + '-v8')}", "--prompt", wording(record), timeout=40)
         # Orca may open a terminal instead of a chat. That one gets no name, so its own hook refuses the task.
         return done.returncode == 0 and bool(re.search(r'"kind":\s*"structured"', done.stdout))
     except subprocess.TimeoutExpired:
@@ -256,8 +258,8 @@ def hook(kind, event, me):
         host = next((pid for pid, program in programs if program == kind), None)
         orca = ORCA_CHAT.fullmatch(os.environ.get("ORCA_AGENT_SESSION_ID", ""))
         place = "vscode" if any("Code Helper (Plugin)" in command for _, command in chain) else "orca" if orca else ""
-        if not place and os.environ.get("CLAUDE_CODE_ENTRYPOINT") == "claude-desktop":  # the Claude app sets this for its own chats
-            place = "claude-app"
+        if place != "vscode" and os.environ.get("CLAUDE_CODE_ENTRYPOINT") == "claude-desktop":  # the Claude app sets this for its own chats
+            place = "" if orca else "claude-app"  # both marks: it cannot tell which one it is
         if place != "vscode" and sum(program in ("claude", "codex") for _, program in programs) != 1:
             place = ""  # an agent run by an Orca or Claude app chat inherits that chat's variable, but it is not that chat
         name = NAMES.get((place, kind))
@@ -267,9 +269,10 @@ def hook(kind, event, me):
                                                        "began": ps("lstart", host), "program": ps("comm", host),
                                                        "orca": orca.group(1) if place == "orca" else ""})
             return {"hookSpecificOutput": {"hookEventName": what, "additionalContext": f"You are {name.upper()}."}}
-    elif what == "UserPromptSubmit" and kind == "codex":
+    elif what == "UserPromptSubmit":
         given = GIVEN.match(str(event.get("prompt") or ""))
-        if given and not take(given.group(1), session):
+        # An open Claude chat takes its tasks in `wait`; only one that a task started finds it in its first message.
+        if given and (kind == "codex" or not read(task_path(given.group(1))).get("session")) and not take(given.group(1), session):
             return {"decision": "block", "reason": f"Task {given.group(1)} is unknown, too old, or was already taken."}
     elif what == "Stop":
         said = str(event.get("last_assistant_message") or "")

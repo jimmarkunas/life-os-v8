@@ -18,7 +18,7 @@ Scope: the LIFE OS repository your task names, V7 included; if it names none, th
 - One agent owns a task, splits it and does the final merge. Each helper gets a sub-task, its own branch, its own folder (git worktree) and a named list of files. No two agents edit the same file at once.
 
 ## Merges and test deploys
-- Every PR is reviewed by a V8 agent that did not write it: VSC-CX1 reviews VSC-CC1's work, VSC-CC1 reviews VSC-CX1's, and either reviews ORCA-CX5's and APP-CC1's. The task's owner merges only when checks are green and the independent review has no open problems; Jim does not need to be asked.
+- Every PR is reviewed by a V8 agent that did not write it: VSC-CX1 reviews VSC-CC1's work, VSC-CC1 reviews VSC-CX1's, and either reviews ORCA-CX5's, ORCA-CC1's and APP-CC1's. The task's owner merges only when checks are green and the independent review has no open problems; Jim does not need to be asked.
 - Deploy to the test target, and roll back, with `deploy/v8-ship.sh` only. Its host goes in your folder's untracked `.v8/ship.env`, so the command starts with the script's name. It refuses a commit that is not on main or whose main checks are not green.
 - Production, credentials, permissions and security settings need Jim's yes each time. A past yes covers only that action.
 

@@ -163,6 +163,13 @@ def start(record):
     def orca(*words, timeout=20):
         return subprocess.run([ORCA, *words], cwd=Path.home(), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, check=False)
     program, model = ORCA_STARTS[record["name"]]
+    folder = ORCA_FOLDERS / f"{record['name']}-v8"
+    # The chat reads its rules from this folder, so bring it to the newest main first. Git itself refuses when that would lose a change.
+    for step in ("fetch -q origin main", "checkout -q --detach origin/main"):
+        try:
+            subprocess.run(["/usr/bin/git", "-C", str(folder), *step.split()], stdin=subprocess.DEVNULL, capture_output=True, timeout=6, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            break  # older rules are better than no chat
     try:
         for attempt in range(20):
             if "appRunning: true" in orca("status").stdout:
@@ -176,7 +183,7 @@ def start(record):
         return False  # no chat was asked for yet
     try:
         done = orca("agent", "launch", "--agent", program, "--surface", "chat", "--model", model, "--effort", "medium", "--json",
-                    "--worktree", f"path:{ORCA_FOLDERS / (record['name'] + '-v8')}", "--prompt", wording(record), timeout=40)
+                    "--worktree", f"path:{folder}", "--prompt", wording(record), timeout=40)
         # Orca may open a terminal instead of a chat. That one gets no name, so its own hook refuses the task.
         return done.returncode == 0 and bool(re.search(r'"kind":\s*"structured"', done.stdout))
     except subprocess.TimeoutExpired:

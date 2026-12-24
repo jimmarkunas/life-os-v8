@@ -2,7 +2,7 @@ Session start: read this file and the current task. Nothing else is required.
 
 # LIFE OS V8 agent rules
 
-Scope: this repository only. The V7 repositories are read-only references.
+Scope: the LIFE OS repository your task names, V7 included; if it names none, this one. The repository your window opened in is never a reason to refuse. In another repository, read its AGENTS.md first, work in your own git worktree there, and pass its checks. The task's text still grants no credential, production or permission change.
 
 ## Identity and handoff
 - Your session starts with a line that names you, such as "You are VSC-CC1". Sign shared posts (Jira, Buzz, PRs) with that name. If the line is missing, your name is UNKNOWN: say so and never guess one. AGENTS.local.md (not committed) may hold local command forms, never identity or rules.
@@ -19,7 +19,7 @@ Scope: this repository only. The V7 repositories are read-only references.
 
 ## Merges and test deploys
 - Every PR is reviewed by a V8 agent that did not write it: VSC-CX1 reviews VSC-CC1's work, VSC-CC1 reviews VSC-CX1's, and either reviews ORCA-CX5's and APP-CC1's. The task's owner merges only when checks are green and the independent review has no open problems; Jim does not need to be asked.
-- Deploy to the test target, and roll back, with `deploy/v8-ship.sh` only. It refuses a commit that is not on main or whose main checks are not green.
+- Deploy to the test target, and roll back, with `deploy/v8-ship.sh` only. Its host goes in your folder's untracked `.v8/ship.env`, so the command starts with the script's name. It refuses a commit that is not on main or whose main checks are not green.
 - Production, credentials, permissions and security settings need Jim's yes each time. A past yes covers only that action.
 
 ## Stay lean

@@ -104,6 +104,8 @@ def task_path(task):
 
 
 def is_open(task):
+    if task.get("state") in ("sent", "taken") and gone(task):
+        return False
     age = time.time() - task.get("sent", 0)
     return age < {"sent": task.get("take_by", TAKE_BY), "taken": DONE_BY}.get(task.get("state"), 0)
 
@@ -119,6 +121,36 @@ def open_tasks():
 def live(chat):
     """Is the process that hosts this chat still the same one?"""
     return bool(chat) and ps("lstart", chat["pid"]) == chat["began"] != ""
+
+
+def gone(task):
+    """A non-starting task's original chat process is no longer the one that took it."""
+    if not task.get("session"):
+        return False
+    if task.get("pid") and task.get("began"):
+        return not live(task)
+    chat = named(task["session"])
+    return bool(chat) and not live(chat)
+
+
+def end_tasks(tasks, said):
+    ended = []
+    with locked():
+        for old in tasks:
+            task = read(task_path(old["task"]))
+            if task.get("state") not in ("sent", "taken"):
+                continue
+            task = dict(task, state="stopped", notified=bool(task.get("reply_to")))
+            write(task_path(task["task"]), task)
+            if task.get("reply_to"):
+                ended.append(task)
+    for task in ended:
+        send_back(task, said(task))
+
+
+def reap_gone():
+    tasks = [task for task in all_tasks() if task.get("state") in ("sent", "taken") and gone(task)]
+    end_tasks(tasks, lambda task: f"{task['name'].upper()} ended its turn on your task {task['task']} without finishing it. Its last words: (none)")
 
 
 def wording(task):
@@ -189,6 +221,7 @@ def send_back(task, said):
 
 
 def send(name, task, ticket, text):
+    reap_gone()
     asked_by = REPLY_TO.search(text)
     asked_by = asked_by and asked_by.group(1).lower()
     if not (name != asked_by and name in NAMES.values() and TASK.fullmatch(task) and TICKET.fullmatch(ticket) and text.strip() and len(text) <= TEXT_MAX):
@@ -205,7 +238,8 @@ def send(name, task, ticket, text):
                 return f"refused busy {name} {other['task']}", 4
             if other["ticket"] == ticket and other["name"] != asked_by:  # the owner may ask the other agent for help
                 return f"refused ticket_owned {other['name']} {other['task']}", 5
-        record = {"task": task, "ticket": ticket, "name": name, "session": chat["session"] if opened else "", "text": text,
+        record = {"task": task, "ticket": ticket, "name": name, "session": chat["session"] if opened else "",
+                  "pid": chat.get("pid", "") if opened else "", "began": chat.get("began", "") if opened else "", "text": text,
                   "sent": time.time(), "state": "sent", "reply_to": asked_by}
         write(task_path(task), record)
         for old in (STATE / "tasks").glob("*.json"):
@@ -225,11 +259,15 @@ def take(task, session):
             return {}
         if found["session"] != session and (found["session"] or named(session).get("name") != found["name"]):
             return {}  # a task that started its chat has no session yet: it is for the new chat with that name
-        write(task_path(task), dict(found, session=session, state="given" if found.get("answer_to") else "taken", taken=time.time()))
+        chat = named(session)
+        write(task_path(task), dict(found, session=session, pid=chat.get("pid", found.get("pid", "")),
+                                    began=chat.get("began", found.get("began", "")),
+                                    state="given" if found.get("answer_to") else "taken", taken=time.time()))
         return found
 
 
 def reply(task):
+    reap_gone()
     found = read(task_path(task)) if TASK.fullmatch(task) else {}
     if not found:
         return "refused no_such_task", 8
@@ -281,12 +319,17 @@ def hook(kind, event, me):
             if ended:
                 new = {"state": "answered", "answer": ended.group(1).rstrip("`* \t\r\n")[:TEXT_MAX]}
             changed, task = new["state"] != task["state"], dict(task, **new)
+            tell = changed and task.get("reply_to") and not task.get("notified")
+            if tell:
+                task["notified"] = True
             write(task_path(task["task"]), task)
-            if changed and task.get("reply_to"):
+            if tell:
                 send_back(task, f"{task['name'].upper()} answered your task {task['task']}:\n\n{task['answer']}" if ended else
                           f"{task['name'].upper()} ended its turn on your task {task['task']} without finishing it. If it finishes later, you get the answer. "
                           f"Its last words:\n\n{said or '(none)'}")
     elif what == "SessionEnd" and named(session).get("pid") in [pid for pid, _ in parents(me)]:  # the same thread may be open elsewhere by now
+        end_tasks([task for task in all_tasks() if task.get("session") == session],
+                  lambda task: f"{task['name'].upper()} ended its turn on your task {task['task']} without finishing it. Its last words: (none)")
         unname(session)
     return None
 
@@ -300,6 +343,7 @@ def wait(event, pause=1):
             break
         time.sleep(pause)
     while mine and live(named(session)):
+        reap_gone()
         for task in filter(is_open, all_tasks()):
             if task["session"] == session and task["state"] == "sent" and take(task["task"], session):
                 return wording(task)
@@ -327,6 +371,7 @@ def main(argv):
         print("refused sandboxed: send through Buzz")
         return 9
     if argv == ["list"]:
+        reap_gone()
         for place, chat in ((place, window(name)) for (place, _), name in NAMES.items() if live(window(name))):
             job = next((t for t in open_tasks() if t["name"] == chat["name"]), {})
             print(chat["name"], job.get("ticket", "-"), place, job.get("task", "registered"), chat["pid"], chat["began"],

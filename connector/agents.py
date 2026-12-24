@@ -28,6 +28,7 @@ import time
 from pathlib import Path
 
 STATE = Path.home() / ".lifeos" / "v8"
+CONTRACT = "1"  # the version of what Buzz and this file say to each other; Buzz's half is CONTRACT in life-os-v7 lifeos/platform/agent_start.py
 STEMS = {("vscode", "claude"): "vsc-cc", ("vscode", "codex"): "vsc-cx", ("orca", "claude"): "orca-cc", ("orca", "codex"): "orca-cx",
          ("claude-app", "claude"): "app-cc"}
 NAME = re.compile("(?:" + "|".join(STEMS.values()) + ")[1-9][0-9]?")
@@ -473,8 +474,16 @@ def cancel(name, wanted=""):
 
 
 def gateway(command, text):
-    """What Buzz may ask for. Everything else is refused, and the task text is data."""
+    """What Buzz may ask for. Everything else is refused, and the task text is data.
+
+    A request may begin with the version it speaks ("v1 list"); one without speaks version 1. A version that is not ours is refused:
+    its text is dropped and nothing starts. Raise CONTRACT only when a request or an answer changes its form, and install this side first."""
     verb, *words = command.split() or [""]
+    spoken = re.fullmatch(r"v([0-9]{1,3})", verb)
+    if spoken:
+        verb, *words = words or [""]
+    if (spoken.group(1) if spoken else "1") != CONTRACT:
+        return f"refused contract {CONTRACT}", 18
     name = words[0] if words else ""
     if verb == "list" and not words:
         return "\n".join(rows().values()), 0

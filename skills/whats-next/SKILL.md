@@ -15,7 +15,7 @@ Answer in this form, nothing more:
 
 - **Now:** each step in progress, in plain words, with who has it and what it waits for.
 - **Next:** the first waiting step.
-- **Needs Jim:** one line for every step under Now or Next that waits for his decision or approval: the exact question. "Nothing" only when no step does.
+- **Needs Jim:** one line for every step under Now or Next that waits for his decision, approval or action: the exact question or step. "Nothing" only when no step does.
 - **Newest decision:** what and when.
 - **Sources:** each ticket and page, with its last update time.
 

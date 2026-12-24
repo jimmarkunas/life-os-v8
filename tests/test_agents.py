@@ -296,10 +296,24 @@ class Connector(unittest.TestCase):
         del os.environ["ORCA_AGENT_SESSION_ID"]
         self.assertIn("You are APP-CC1.", str(self.event("SessionStart", "old", "claude")))
         self.assertIn("You are APP-CC2.", str(self.event("SessionStart", "two", "claude")))
-        os.utime(agents.STATE / "windows" / "app-cc1.json", (1, 1))  # a third chat gets APP-CC2: an open chat keeps APP-CC1
+        log, windows = agents.STATE / "log", agents.STATE / "windows"
+        log.write_text("")
+        os.utime(windows / "app-cc1.json", (1, 1))  # nobody uses either chat, so a new one is APP-CC1 and the next one APP-CC2
+        os.utime(windows / "app-cc2.json", (2, 2))
+        self.assertIn("You are APP-CC1.", str(self.event("SessionStart", "left", "claude", transcript_path=str(log))))
         self.assertIn("You are APP-CC2.", str(self.event("SessionStart", kind="claude")))
+        agents.send("app-cc1", "task-0", "LOS8-7", "go")
+        agents.take("task-0", "left")
+        self.assertIsNone(self.event("UserPromptSubmit", kind="claude", prompt="hi"))  # it has a name
+        self.assertIn("You are APP-CC2.", str(self.event("UserPromptSubmit", "two", "claude", prompt="hi")))  # it lost its name
+        os.utime(windows / "app-cc2.json", (2, 2))
+        self.assertIn("You are APP-CC2.", str(self.event("UserPromptSubmit", kind="claude", prompt="hi")))
+        with mock.patch.object(agents, "WAKE_BY", -1):  # APP-CC1 took a task and never woke
+            for file in (log, windows / "app-cc1.json"):
+                os.utime(file, (3, 3))
+            self.assertEqual(self.state("task-0"), "no_answer")
         self.assertEqual(agents.send("app-cc2", "task-1", "LOS8-1", "go\nReply to: VSC-CC1")[0], "sent app-cc2 task-1")
-        for other in ("V", "old", "two"):
+        for other in ("V", "old", "left"):
             self.assertEqual(agents.take("task-1", other), {})
         self.assertIn("go", agents.wait({"session_id": "A"}, 0))
         self.assertEqual(agents.send("vsc-cc1", "task-2", "LOS8-1", "help\nReply to: APP-CC2")[0], "sent vsc-cc1 task-2")

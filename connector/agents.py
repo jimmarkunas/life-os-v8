@@ -44,6 +44,7 @@ START_BY = 20  # seconds the gateway has for its answer, less a margin
 REPLY_TO = re.compile(r"^Reply to: (" + NAME.pattern + r")[ .]*$", re.IGNORECASE | re.MULTILINE)
 MARK = re.compile(r"(.*)\[done\b ?([^\]\n]*)\][\s`*.]*", re.DOTALL)  # counts only as the very last words
 TAKE_BY = 600  # seconds a chat has to take a task; later it is refused, so a chat opened again tomorrow never runs an old one
+TWICE = 3  # seconds in which a second hook for the same prompt is the same delivery
 DONE_BY = 7200  # seconds a taken task holds its chat and ticket
 TEXT_MAX = 9000  # Buzz sends at most 8,000, and `gateway` puts a line in front
 KEEP = 7 * 86400  # seconds a finished task stays readable
@@ -266,9 +267,11 @@ def send_back(task, said):
         return  # the answer stays readable with `reply`
     record = {"task": f"{task['task'][:90]}-{task['state']}", "ticket": task["ticket"], "name": chat["name"], "session": chat["session"],
               "text": said[:TEXT_MAX], "sent": time.time(), "state": "sent", "take_by": DONE_BY, "answer_to": task["task"]}
-    if not task_path(record["task"]).exists():
+    with locked():  # the same event may run two hooks at once
+        if task_path(record["task"]).exists():
+            return
         write(task_path(record["task"]), record)
-        deliver(chat, record, 8)  # a hook has 10 seconds
+    deliver(chat, record, 8)  # a hook has 10 seconds
 
 
 def send(name, task, ticket, text):
@@ -304,6 +307,8 @@ def take(task, session):
     """The chat takes its task, once and in time. -> the task, or {} when it may not run."""
     with locked():
         found = read(task_path(task))
+        if session and found.get("session") == session and time.time() - found.get("taken", 0) < TWICE:
+            return found  # Codex runs the user's hook and a repository's own copy of it for one prompt
         if found.get("state") != "sent" or not is_open(found):
             return {}
         if found["session"] != session and (found["session"] or named(session).get("name") != found["name"]):

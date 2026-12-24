@@ -24,7 +24,7 @@ class Connector(unittest.TestCase):
         self.addCleanup(env.stop)
         os.environ.pop("ORCA_AGENT_SESSION_ID", None)
         os.environ.pop("CLAUDE_CODE_ENTRYPOINT", None)
-        for target, name, value in ((agents, "STATE", Path(folder.name)), (agents, "ORCA_FOLDERS", Path(folder.name) / "orca"), (agents.subprocess, "run", self.queue),
+        for target, name, value in ((agents, "STATE", Path(folder.name)), (agents, "ORCA_FOLDERS", Path(folder.name) / "orca"), (agents, "TWICE", 0), (agents.subprocess, "run", self.queue),
                                     (agents, "ps", lambda field, pid: self.table[field])):
             patch = mock.patch.object(target, name, value)
             patch.start()
@@ -46,6 +46,8 @@ class Connector(unittest.TestCase):
         self.event("Stop", last_assistant_message="[done task-1]")  # it never took the task
         self.assertEqual(self.state("task-1"), "sent")
         self.assertIsNone(self.event("UserPromptSubmit", prompt="(task task-1, LOS8-1) go"))
+        with mock.patch.object(agents, "TWICE", 3):  # the user's hook and a repository's own copy run for one prompt
+            self.assertIsNone(self.event("UserPromptSubmit", prompt="(task task-1, LOS8-1) go"))
         self.assertEqual(self.send("task-1"), "refused duplicate task-1")
         self.assertEqual(self.send("task-2", "LOS8-2"), "refused busy vsc-cx1 task-1")
         self.event("SessionStart", "C", "claude")

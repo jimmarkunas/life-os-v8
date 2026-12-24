@@ -31,6 +31,7 @@ Scope: LIFE OS is one system across all of Jim's GitHub repositories. Work in th
 
 ## Runs
 - Deliver one small outcome per run; report the rest as next steps. Read only what the task needs.
+- Claude agents run in a sandbox that already allows the whole job when commands have these forms. New worktree: your built-in worktree tool (EnterWorktree, ExitWorktree), never `git worktree add`. GitHub: `gh pr <verb> --repo <owner>/<name> ...`. Oracle: `ssh lifeos-edge-01 "<command>"`. Run each alone: no `cd`, no `&&` or pipe around it, no extra ssh options. A failure of any other form is not a blocker; use the form above.
 - After one permission or sandbox refusal, stop that step, name the exact refused file or command, and continue with work that does not need it. Never work around the refusal.
 - Report blockers to the coordinator named on the ticket, not to Jim, unless only Jim can decide.
 - Close with one report of at most five lines: result, evidence link, what is blocked, next step.

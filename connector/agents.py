@@ -146,10 +146,12 @@ def pick(place, kind, session, host, folder):
         # The app keeps old chats running unseen, so the two names go to the chats in use. APP-CC1 first: it is always on the left.
         waits = {task.get("reply_session") for task in open_tasks()}  # its answer is still to come
         idle = [name for name in same if name not in busy and others[name]["session"] not in waits and not turning(others[name])]
-        seen = on_screen({others[name]["session"] for name in idle})
-        unused = [name for name in idle if time.time() - max(used_at(others[name]), seen.get(others[name]["session"], 0)) > UNUSED]
-        # Two old chats in the background: APP-CC1 first. Else APP-CC1 is the left chat on screen, and the new one opens beside it.
-        return min(unused, key=number) if unused else max(idle, key=number, default="")
+        seen, first, last = on_screen({others[name]["session"] for name in idle}), f"{stem}1", f"{stem}{APP_CHATS}"
+        unused = {name: time.time() - max(used_at(others[name]), seen.get(others[name]["session"], 0)) for name in idle}
+        # Normally APP-CC1 is the left chat on screen, and the new one opens beside it. Start again at APP-CC1 only when Jim has left the old ones.
+        if len(idle) == len(same) and min(unused.values()) > UNUSED or unused.get(first, 0) > 6 * UNUSED:
+            return first
+        return last if last in idle else ""  # its next message asks again
     return f"{stem}{free}" if free < 100 else ""
 
 

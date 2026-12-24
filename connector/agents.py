@@ -5,7 +5,7 @@
   agents.py send NAME TASK TICKET < text      give one task; a task id is used once, and a ticket has one owner at a time
   agents.py reply TASK                        where the task stands, then its answer
   agents.py hook claude|codex                 called by the chat itself on its lifecycle events, never by hand
-  agents.py wait                              a Claude chat's own background hook: sleeps until a task comes, then wakes it
+  agents.py wait                              a Claude chat's own background hook (not in Orca): sleeps until a task comes, then wakes it
 
 A task goes sent -> taken -> answered, and only the chat moves it: it takes the task itself, and it answers by ending its message
 with [done TASK]. A turn that ends without that is "stopped": the chat and the ticket are free, and a later [done TASK] still counts.
@@ -135,7 +135,7 @@ def wording(task):
 
 def deliver(chat, record, timeout=20):
     """Hand a written task to its chat. -> False when it surely did not arrive. A waiting Claude chat finds the task by itself."""
-    if chat["kind"] != "codex":
+    if chat["kind"] != "codex" and not chat.get("orca"):
         return True
     command = [chat["program"], "queue", "--thread", chat["session"], "--message=" + wording(record)]
     if chat.get("orca"):
@@ -271,8 +271,8 @@ def hook(kind, event, me):
             return {"hookSpecificOutput": {"hookEventName": what, "additionalContext": f"You are {name.upper()}."}}
     elif what == "UserPromptSubmit":
         given = GIVEN.match(str(event.get("prompt") or ""))
-        # An open Claude chat takes its tasks in `wait`; only one that a task started finds it in its first message.
-        if given and (kind == "codex" or not read(task_path(given.group(1))).get("session")) and not take(given.group(1), session):
+        # Other Claude chats take their tasks in `wait`; the prompt that wakes them names a task they already have.
+        if given and (kind == "codex" or os.environ.get("ORCA_AGENT_SESSION_ID")) and not take(given.group(1), session):
             return {"decision": "block", "reason": f"Task {given.group(1)} is unknown, too old, or was already taken."}
     elif what == "Stop":
         said = str(event.get("last_assistant_message") or "")
@@ -308,6 +308,8 @@ def hook(kind, event, me):
 
 def wait(event, pause=1):
     """A Claude chat's background hook: one per chat. -> the task to wake it with, or None once the chat closed or lost its name."""
+    if os.environ.get("ORCA_AGENT_SESSION_ID"):  # Orca hands its chats their tasks, and there this hook would hold up the first turn
+        return None
     session = str(event.get("session_id") or "")
     mine = locked(f"wait-{re.sub(r'[^A-Za-z0-9-]', '', session)}", wait=False)
     for _ in range(10):  # the hook that takes the name runs beside this one

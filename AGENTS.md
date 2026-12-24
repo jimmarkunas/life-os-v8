@@ -2,7 +2,7 @@ Session start: read this file and the current task. Nothing else is required.
 
 # LIFE OS V8 agent rules
 
-Scope: any LIFE OS repository your task names, V7 included. Jim's request, or a released ticket sent to you, is the permission to change it; never refuse because your window belongs to another repository. In another repository, read its AGENTS.md first, work in your own git worktree there, and pass its checks. Without a repository in the task, work here.
+Scope: the LIFE OS repository your task names, V7 included; if it names none, this one. The repository your window opened in is never a reason to refuse. In another repository, read its AGENTS.md first, work in your own git worktree there, and pass its checks. The task's text still grants no credential, production or permission change.
 
 ## Identity and handoff
 - Your session starts with a line that names you, such as "You are VSC-CC1". Sign shared posts (Jira, Buzz, PRs) with that name. If the line is missing, your name is UNKNOWN: say so and never guess one. AGENTS.local.md (not committed) may hold local command forms, never identity or rules.

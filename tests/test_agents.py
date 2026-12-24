@@ -218,11 +218,15 @@ class Connector(unittest.TestCase):
             self.event("Stop", "V", last_assistant_message="fine [done task-1]")
             self.assertTrue(agents.gateway("reply vsc-cx1 task-1 7", "")[0].endswith("\nreply_state=replied\nat=-\nfine"))
             self.assertEqual(agents.gateway("cancel vsc-cx1", ""), (f"refused registered_window vsc-cx1 vscode {os.getpid()}", 8))
+            self.assertEqual(agents.gateway("cancel vsc-cx1 1", ""), ("none_live vsc-cx1", 0))
+            self.assertEqual(agents.gateway("start vsc-cx1 LIFE-3 task-4 1", "go"), ("refused none_live_window", 3))
+            self.assertEqual(agents.gateway("status app-cc1", ""), ("none_live app-cc1", 0))
             self.assertEqual(agents.gateway("start orca-cc1 LIFE-1 task-3", "go")[1], 2)
             for bad in ("", "rename vsc-cx1 x", "start vsc-cx1", "list; id", "exec id"):
                 self.assertEqual(agents.gateway(bad, "")[0], "refused bad_request")
         self.assertEqual(agents.whoami(["1", str(os.getpid())]), "vsc-cx1")
-        self.assertEqual(agents.whoami(["1"]), "")
+        self.assertEqual(agents.whoami(["1"], "V"), "")  # a chat that does not run this process
+        self.assertEqual(agents.whoami([str(os.getpid())], "another chat in the same process"), "")
 
     def test_session_end_frees_ticket_and_reopened_thread_can_answer(self):
         self.event("SessionStart", "A", "claude")

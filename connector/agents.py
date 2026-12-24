@@ -267,9 +267,11 @@ def send_back(task, said):
         return  # the answer stays readable with `reply`
     record = {"task": f"{task['task'][:90]}-{task['state']}", "ticket": task["ticket"], "name": chat["name"], "session": chat["session"],
               "text": said[:TEXT_MAX], "sent": time.time(), "state": "sent", "take_by": DONE_BY, "answer_to": task["task"]}
-    if not task_path(record["task"]).exists():
+    with locked():  # the same event may run two hooks at once
+        if task_path(record["task"]).exists():
+            return
         write(task_path(record["task"]), record)
-        deliver(chat, record, 8)  # a hook has 10 seconds
+    deliver(chat, record, 8)  # a hook has 10 seconds
 
 
 def send(name, task, ticket, text):

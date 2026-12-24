@@ -33,5 +33,64 @@
     "additionalDirectories": [
       "~/Developer/LIFEOS/life-os-v7"
     ]
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ ! -f \"$HOME/.lifeos/bin/v8_agents.py\" ] || /usr/bin/python3 -I \"$HOME/.lifeos/bin/v8_agents.py\" hook claude",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "[ ! -f \"$HOME/.lifeos/bin/v8_agents.py\" ] || /usr/bin/python3 -I \"$HOME/.lifeos/bin/v8_agents.py\" wait",
+            "asyncRewake": true,
+            "timeout": 86400
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ ! -f \"$HOME/.lifeos/bin/v8_agents.py\" ] || /usr/bin/python3 -I \"$HOME/.lifeos/bin/v8_agents.py\" hook claude",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ ! -f \"$HOME/.lifeos/bin/v8_agents.py\" ] || /usr/bin/python3 -I \"$HOME/.lifeos/bin/v8_agents.py\" hook claude",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "[ ! -f \"$HOME/.lifeos/bin/v8_agents.py\" ] || /usr/bin/python3 -I \"$HOME/.lifeos/bin/v8_agents.py\" wait",
+            "asyncRewake": true,
+            "timeout": 86400
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ ! -f \"$HOME/.lifeos/bin/v8_agents.py\" ] || /usr/bin/python3 -I \"$HOME/.lifeos/bin/v8_agents.py\" hook claude",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
   }
 }

@@ -1,0 +1,4 @@
+#!/bin/sh
+# The one command Buzz's restricted ssh key may run on this Mac (~/.lifeos/bin/start-agent). Everything it can do is `gateway` in agents.py.
+PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"; export PATH
+exec /usr/bin/python3 -I "$HOME/.lifeos/bin/v8_agents.py" gateway

@@ -41,16 +41,6 @@
         "hooks": [
           {
             "type": "command",
-            "command": "if [ \"${CLAUDE_CODE_ENTRYPOINT:-}\" = claude-vscode ] && [ -z \"${ORCA_PANE_KEY:-}\" ] && [ \"${CLAUDE_CODE_REMOTE:-}\" != true ]; then /usr/bin/python3 -I \"$HOME/.lifeos/bin/agent_sessions.py\" take vsc-cc1 \"$PPID\" vscode 2>/dev/null || :; fi",
-            "timeout": 30
-          }
-        ]
-      },
-      {
-        "matcher": "startup|resume|clear",
-        "hooks": [
-          {
-            "type": "command",
             "command": "[ ! -f \"$HOME/.lifeos/bin/v8_agents.py\" ] || /usr/bin/python3 -I \"$HOME/.lifeos/bin/v8_agents.py\" hook claude",
             "timeout": 10
           },

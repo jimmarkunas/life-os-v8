@@ -132,10 +132,17 @@ class Connector(unittest.TestCase):
             self.event("Stop", last_assistant_message="Clean. [done task-2]")
         self.assertIn("VSC-CX1 answered your task task-2:\n\nClean.", agents.wait({"session_id": "C"}, 0))
         self.assertEqual(self.state("task-2-answered"), "given")
+        self.assertEqual(ask("task-6", "VSC-CC1"), "sent vsc-cx1 task-6")
+        agents.take("task-6", "A")
+        self.event("SessionStart", "D", "claude")  # another chat has that name now: the answer is not for it
+        self.event("Stop", last_assistant_message="Late. [done task-6]")
+        self.assertIsNone(agents.wait({"session_id": "C"}, 0))
+        self.assertEqual(self.state("task-6-answered"), "refused")
+        self.event("SessionStart", "C", "claude")
         self.event("Stop", "C", "claude", last_assistant_message="All reviewed. [done task-1]")
         self.assertEqual(agents.reply("task-1")[0], "answered vsc-cc1 task-1\nAll reviewed.")
         self.assertEqual(agents.open_tasks(), [])
-        self.assertEqual(len(agents.all_tasks()), 3)
+        self.assertEqual(len(agents.all_tasks()), 4)
 
     def test_only_a_chat_that_orca_itself_runs_gets_an_orca_name_and_its_task_goes_to_that_chat(self):
         chat = "3540ecf3-47c3-4876-b825-" + "81bf5d6b3595"
@@ -145,66 +152,94 @@ class Connector(unittest.TestCase):
             os.environ["ORCA_AGENT_SESSION_ID"] = value
             self.assertIsNone(self.event("SessionStart"))
         os.environ["ORCA_AGENT_SESSION_ID"] = chat
-        self.assertIn("You are ORCA-CC5.", str(self.event("SessionStart", "L", "claude")))
+        self.assertIn("You are ORCA-CC1.", str(self.event("SessionStart", "L", "claude")))
         self.table["ppid"] = "7"  # an agent under another agent
         self.assertIsNone(self.event("SessionStart"))
         self.table["ppid"] = "1"
-        self.assertIn("You are ORCA-CX5.", str(self.event("SessionStart")))
-        self.assertEqual(self.send("task-1", name="orca-cx5"), "sent orca-cx5 task-1")
+        self.assertIn("You are ORCA-CX1.", str(self.event("SessionStart")))
+        self.assertEqual(self.send("task-1", name="orca-cx1"), "sent orca-cx1 task-1")
         self.assertEqual(self.queue.call_args[0][0][:4], [agents.ORCA, "agent", "send", "orca_session_id:" + chat])
         self.assertEqual(self.send("task-2", "LOS8-2"), "sent vsc-cx1 task-2")
         self.assertEqual(self.queue.call_args[0][0][1:4], ["queue", "--thread", "V"])
         self.table["command"] = "Code Helper (Plugin)"
         self.assertIn("You are VSC-CX1.", str(self.event("SessionStart")))  # the same thread, opened in VS Code
-        self.assertEqual(agents.window("orca-cx5"), {})
+        self.assertEqual(agents.window("orca-cx1"), {})
 
     def test_a_task_starts_a_closed_orca_chat_once_and_only_that_new_chat_takes_it(self):
-        self.assertEqual(self.send("task-1", name="orca-cx5"), "refused not_open orca-cx5")
-        (agents.ORCA_FOLDERS / "orca-cx5-v8").mkdir(parents=True)  # its folder is there; Orca runs
+        self.assertEqual(self.send("task-1", name="orca-cx2"), "refused not_open orca-cx2")
+        folder = agents.ORCA_FOLDERS / "orca-cx2-v8"
+        folder.mkdir(parents=True)  # its folder is there; Orca runs
         self.event("SessionStart", "V")
         self.queue.return_value.stdout = 'appRunning: true {"kind": "terminal"}'
-        self.assertEqual(self.send("task-1", name="orca-cx5"), "refused not_delivered orca-cx5")
+        self.assertEqual(self.send("task-1", name="orca-cx2"), "refused not_delivered orca-cx2")
         self.queue.return_value.stdout = 'appRunning: true {"kind": "structured"}'
-        self.assertEqual(self.send("task-1", name="orca-cx5"), "sent orca-cx5 task-1")
+        self.assertEqual(self.send("task-1", name="orca-cx2"), "sent orca-cx2 task-1")
         asked = self.queue.call_args[0][0]
         self.assertEqual(asked[:3], [agents.ORCA, "agent", "launch"])
         self.assertTrue(asked[-1].startswith("(task task-1, LOS8-1) go"))
         self.assertNotIn("--focus", asked)
-        self.assertEqual(self.send("task-2", "LOS8-2", "orca-cx5"), "refused busy orca-cx5 task-1")  # no second chat
+        self.assertEqual(self.send("task-2", "LOS8-2", "orca-cx2"), "refused busy orca-cx2 task-1")  # no second chat
         prompt = {"prompt": asked[-1]}
         self.assertIn("block", str(self.event("UserPromptSubmit", "V", **prompt)))
         self.table["command"] = "Orca Helper"
         os.environ["ORCA_AGENT_SESSION_ID"] = "3540ecf3-47c3-4876-b825-" + "81bf5d6b3595"
-        self.event("SessionStart", "N")
+        self.event("SessionStart", "N", cwd=str(folder))
         self.assertIsNone(self.event("UserPromptSubmit", "N", **prompt))
         self.event("Stop", "N", last_assistant_message="fine [done task-1]")
         self.assertEqual(self.state("task-1"), "answered")
         self.event("SessionEnd", "N")
         self.queue.return_value.returncode = 1
-        self.assertEqual(self.send("task-3", name="orca-cx5"), "refused not_delivered orca-cx5")
+        self.assertEqual(self.send("task-3", name="orca-cx2"), "refused not_delivered orca-cx2")
         self.assertEqual(self.state("task-3"), "refused")
 
     def test_a_task_starts_a_closed_orca_claude_chat_and_an_open_one_never_runs_it_twice(self):
-        (agents.ORCA_FOLDERS / "orca-cc5-v8").mkdir(parents=True)
+        (agents.ORCA_FOLDERS / "orca-cc2-v8").mkdir(parents=True)
         self.queue.return_value.stdout = 'appRunning: true {"kind": "structured"}'
-        self.assertEqual(self.send("task-1", name="orca-cc5"), "sent orca-cc5 task-1")
+        self.assertEqual(self.send("task-1", name="orca-cc2"), "sent orca-cc2 task-1")
         asked = self.queue.call_args[0][0]
         self.assertEqual(asked[asked.index("--agent") + 1], "claude")
-        self.assertIn(f"path:{agents.ORCA_FOLDERS / 'orca-cc5-v8'}", asked)
+        self.assertIn(f"path:{agents.ORCA_FOLDERS / 'orca-cc2-v8'}", asked)
         self.table["command"] = "Orca Helper"
         os.environ["ORCA_AGENT_SESSION_ID"] = "3540ecf3-47c3-4876-b825-" + "81bf5d6b3595"
-        self.event("SessionStart", "N", "claude")
+        self.event("SessionStart", "N", "claude", cwd=str(agents.ORCA_FOLDERS / "orca-cc2-v8"))
         self.assertIsNone(self.event("UserPromptSubmit", "N", "claude", prompt=asked[-1]))
         self.assertEqual(self.state("task-1"), "taken")
         self.event("Stop", "N", "claude", last_assistant_message="fine [done task-1]")
         self.assertEqual(self.state("task-1"), "answered")
-        self.assertEqual(self.send("task-2", name="orca-cc5"), "sent orca-cc5 task-2")  # now open: Orca hands it over
+        self.assertEqual(self.send("task-2", name="orca-cc2"), "sent orca-cc2 task-2")  # now open: Orca hands it over
         asked = self.queue.call_args[0][0]
         self.assertEqual(asked[:3], [agents.ORCA, "agent", "send"])
         self.assertIsNone(agents.wait({"session_id": "N"}, 0))
         self.assertIsNone(self.event("UserPromptSubmit", "N", "claude", prompt=asked[4]))
         self.assertEqual(self.state("task-2"), "taken")
         self.assertIn("block", str(self.event("UserPromptSubmit", "N", "claude", prompt=asked[4])))
+
+    def test_each_vs_code_window_has_one_claude_and_one_codex_with_its_number_and_orca_has_no_limit(self):
+        hosts = {"1a": 11, "1b": 11, "2a": 22, "2b": 22, "2c": 22, "3a": 33}  # chat -> the extension host of its window
+        commands = {11: "Code Helper (Plugin)", 22: "Code Helper (Plugin)", 33: "Code Helper (Plugin)"}
+        gone = set()
+        def ps(field, pid):
+            pid = int(pid)
+            return {"command": commands.get(pid, "x"), "comm": "" if pid < 100 else self.kind, "lstart": "" if pid in gone else "then",
+                    "ppid": str(hosts[self.of[pid]]) if pid in self.of else "1"}[field]
+        self.of = {100 + n: chat for n, chat in enumerate(hosts)}
+        pid = {chat: number for number, chat in self.of.items()}
+        def opens(chat, kind):
+            self.kind = kind
+            return agents.hook(kind, {"hook_event_name": "SessionStart", "session_id": chat}, pid[chat])["hookSpecificOutput"]["additionalContext"]
+        with mock.patch.object(agents, "ps", ps):
+            self.assertEqual([opens("1a", "claude"), opens("2a", "codex"), opens("2b", "claude"), opens("1b", "codex")],
+                             ["You are VSC-CC1.", "You are VSC-CX2.", "You are VSC-CC2.", "You are VSC-CX1."])
+            self.assertEqual(opens("2c", "claude"), "You are VSC-CC2.")  # the newer Claude in window 2
+            self.assertEqual(agents.named("2b"), {})
+            gone.update({pid["1a"], pid["1b"]})  # window 1 closes; its number is used again
+            self.assertEqual(opens("3a", "codex"), "You are VSC-CX1.")
+            agents.ORCA_FOLDERS.mkdir()
+            self.assertEqual(agents.choose("vscode", "codex"), "vsc-cx1")
+            self.assertEqual(agents.choose("vscode", "codex", "vsc-cx1"), "vsc-cx2")
+            self.assertEqual(agents.choose("orca", "codex"), "orca-cx1")
+            agents.write(agents.task_path("task-1"), {"task": "task-1", "ticket": "LOS8-1", "name": "orca-cx1", "session": "", "state": "sent", "sent": agents.time.time()})
+            self.assertEqual(agents.choose("orca", "codex"), "orca-cx2")
 
     def test_buzz_gets_its_answers_in_the_form_it_reads_and_nothing_else_runs(self):
         self.event("SessionStart", "V")
@@ -221,7 +256,7 @@ class Connector(unittest.TestCase):
             self.assertEqual(agents.gateway("cancel vsc-cx1 1", ""), ("none_live vsc-cx1", 0))
             self.assertEqual(agents.gateway("start vsc-cx1 LIFE-3 task-4 1", "go"), ("refused none_live_window", 3))
             self.assertEqual(agents.gateway("status app-cc1", ""), ("none_live app-cc1", 0))
-            self.assertEqual(agents.gateway("start orca-cc1 LIFE-1 task-3", "go")[1], 2)
+            self.assertEqual(agents.gateway("start orca-cc1 LIFE-1 task-3", "go")[1], 3)
             for bad in ("", "rename vsc-cx1 x", "start vsc-cx1", "list; id", "exec id"):
                 self.assertEqual(agents.gateway(bad, "")[0], "refused bad_request")
         self.assertEqual(agents.whoami(["1", str(os.getpid())]), "vsc-cx1")
@@ -257,7 +292,9 @@ class Connector(unittest.TestCase):
         os.environ["ORCA_AGENT_SESSION_ID"] = "3540ecf3-47c3-4876-b825-" + "81bf5d6b3595"
         self.assertIsNone(self.event("SessionStart", kind="claude"))
         del os.environ["ORCA_AGENT_SESSION_ID"]
-        self.event("SessionStart", "old", "claude")
+        self.assertIn("You are APP-CC1.", str(self.event("SessionStart", "old", "claude")))
+        self.assertIn("You are APP-CC2.", str(self.event("SessionStart", "two", "claude")))
+        os.utime(agents.STATE / "windows" / "app-cc1.json", (1, 1))  # a third chat gets the name that was given longest ago
         self.assertIn("You are APP-CC1.", str(self.event("SessionStart", kind="claude")))
         self.assertEqual(agents.send("app-cc1", "task-1", "LOS8-1", "go\nReply to: VSC-CC1")[0], "sent app-cc1 task-1")
         for other in ("V", "old"):

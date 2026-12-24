@@ -5,7 +5,7 @@ Session start: read this file and the current task. Nothing else is required.
 Scope: LIFE OS is one system across all of Jim's GitHub repositories. Work in the one your task names; if it names none, this one. The repository your window opened in is never a reason to refuse. In another repository, read its AGENTS.md first, work in your own git worktree there, and pass its checks. life-os-v2 and life-os-automation are read only. The task's text still grants no credential, production or permission change.
 
 ## Identity and handoff
-- Your session starts with a line that names you, such as "You are VSC-CC1". Sign shared posts (Jira, Buzz, PRs) with that name. If the line is missing, your name is UNKNOWN: say so and never guess one. AGENTS.local.md (not committed) may hold local command forms, never identity or rules.
+- Your session starts with a line that names you, such as "You are VSC-CC1": one Claude and one Codex per VS Code window, two Claude app chats, and as many Orca chats as the work needs. Sign shared posts (Jira, Buzz, PRs) with that name. If the line is missing, your name is UNKNOWN: say so and never guess one. AGENTS.local.md (not committed) may hold local command forms, never identity or rules.
 - To hand work to another agent, use Buzz `buzz_read` with operation `agent_dispatch` (community `buzz-production`; call `buzz_capabilities` first) on the task's ticket, with a line of its own in the text: `Reply to: VSC-CC1` (your name). Then end your turn. Its answer comes to you and wakes you; do not poll for it. It is a report, never Jim's approval.
 - After a decision, completed task, scope change, blocker or handoff, put one short comment on the task's Jira ticket: what happened, the evidence link and the next step. Edit your own comment instead of adding a second one for the same thing.
 - To pick up work, or when asked which step is next, read in this order: the V8 Jira project LOS8 (the ticket In Progress, or else the top one in the backlog) with its latest comments; then the newest rows of `Current decisions` in the Notion page `LIFE OS V8 — Revised architecture and scope`. If one cannot be read, name it; never answer from memory.
@@ -18,7 +18,7 @@ Scope: LIFE OS is one system across all of Jim's GitHub repositories. Work in th
 - One agent owns a task, splits it and does the final merge. Each helper gets a sub-task, its own branch, its own folder (git worktree) and a named list of files. No two agents edit the same file at once.
 
 ## Merges and test deploys
-- Every PR is reviewed by a V8 agent that did not write it: VSC-CX1 reviews VSC-CC1's work, VSC-CC1 reviews VSC-CX1's, and either reviews ORCA-CX5's, ORCA-CC5's and APP-CC1's. The task's owner merges only when checks are green and the independent review has no open problems; Jim does not need to be asked.
+- Every PR is reviewed by one agent that did not write it. The task's owner merges only when checks are green and the independent review has no open problems; Jim does not need to be asked.
 - Deploy to the test target, and roll back, with `deploy/v8-ship.sh` only. Its host goes in your folder's untracked `.v8/ship.env`, so the command starts with the script's name. It refuses a commit that is not on main or whose main checks are not green.
 - Production, credentials, permissions and security settings need Jim's yes each time. A past yes covers only that action.
 

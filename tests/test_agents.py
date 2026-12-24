@@ -24,7 +24,7 @@ class Connector(unittest.TestCase):
         self.addCleanup(env.stop)
         os.environ.pop("ORCA_AGENT_SESSION_ID", None)
         os.environ.pop("CLAUDE_CODE_ENTRYPOINT", None)
-        for target, name, value in ((agents, "STATE", Path(folder.name)), (agents, "ORCA_FOLDER", Path(folder.name) / "none"), (agents.subprocess, "run", self.queue),
+        for target, name, value in ((agents, "STATE", Path(folder.name)), (agents, "ORCA_FOLDERS", Path(folder.name) / "orca"), (agents.subprocess, "run", self.queue),
                                     (agents, "ps", lambda field, pid: self.table[field])):
             patch = mock.patch.object(target, name, value)
             patch.start()
@@ -137,7 +137,7 @@ class Connector(unittest.TestCase):
         self.assertEqual(agents.open_tasks(), [])
         self.assertEqual(len(agents.all_tasks()), 3)
 
-    def test_only_a_codex_chat_that_orca_itself_runs_is_orca_cx5_and_its_task_goes_to_that_chat(self):
+    def test_only_a_chat_that_orca_itself_runs_gets_an_orca_name_and_its_task_goes_to_that_chat(self):
         chat = "3540ecf3-47c3-4876-b825-" + "81bf5d6b3595"
         self.event("SessionStart", "V")  # a VS Code chat beside it
         self.table["command"] = "Orca Helper"
@@ -145,7 +145,7 @@ class Connector(unittest.TestCase):
             os.environ["ORCA_AGENT_SESSION_ID"] = value
             self.assertIsNone(self.event("SessionStart"))
         os.environ["ORCA_AGENT_SESSION_ID"] = chat
-        self.assertIsNone(self.event("SessionStart", kind="claude"))
+        self.assertIn("You are ORCA-CC5.", str(self.event("SessionStart", "L", "claude")))
         self.table["ppid"] = "7"  # an agent under another agent
         self.assertIsNone(self.event("SessionStart"))
         self.table["ppid"] = "1"
@@ -160,7 +160,7 @@ class Connector(unittest.TestCase):
 
     def test_a_task_starts_a_closed_orca_chat_once_and_only_that_new_chat_takes_it(self):
         self.assertEqual(self.send("task-1", name="orca-cx5"), "refused not_open orca-cx5")
-        agents.ORCA_FOLDER = agents.STATE  # its folder is there; Orca runs
+        (agents.ORCA_FOLDERS / "orca-cx5-v8").mkdir(parents=True)  # its folder is there; Orca runs
         self.event("SessionStart", "V")
         self.queue.return_value.stdout = 'appRunning: true {"kind": "terminal"}'
         self.assertEqual(self.send("task-1", name="orca-cx5"), "refused not_delivered orca-cx5")
@@ -183,6 +183,25 @@ class Connector(unittest.TestCase):
         self.queue.return_value.returncode = 1
         self.assertEqual(self.send("task-3", name="orca-cx5"), "refused not_delivered orca-cx5")
         self.assertEqual(self.state("task-3"), "refused")
+
+    def test_a_task_starts_a_closed_orca_claude_chat_and_an_open_one_never_runs_it_twice(self):
+        (agents.ORCA_FOLDERS / "orca-cc5-v8").mkdir(parents=True)
+        self.queue.return_value.stdout = 'appRunning: true {"kind": "structured"}'
+        self.assertEqual(self.send("task-1", name="orca-cc5"), "sent orca-cc5 task-1")
+        asked = self.queue.call_args[0][0]
+        self.assertEqual(asked[asked.index("--agent") + 1], "claude")
+        self.assertIn(f"path:{agents.ORCA_FOLDERS / 'orca-cc5-v8'}", asked)
+        self.table["command"] = "Orca Helper"
+        os.environ["ORCA_AGENT_SESSION_ID"] = "3540ecf3-47c3-4876-b825-" + "81bf5d6b3595"
+        self.event("SessionStart", "N", "claude")
+        self.assertIsNone(self.event("UserPromptSubmit", "N", "claude", prompt=asked[-1]))
+        self.assertEqual(self.state("task-1"), "taken")
+        self.event("Stop", "N", "claude", last_assistant_message="fine [done task-1]")
+        self.assertEqual(self.state("task-1"), "answered")
+        self.assertEqual(self.send("task-2", name="orca-cc5"), "sent orca-cc5 task-2")  # now open: its own wait hook takes it
+        woken = agents.wait({"session_id": "N"}, 0)
+        self.assertIsNone(self.event("UserPromptSubmit", "N", "claude", prompt=woken))
+        self.assertEqual(self.state("task-2"), "taken")
 
     def test_session_end_frees_ticket_and_reopened_thread_can_answer(self):
         self.event("SessionStart", "A", "claude")

@@ -164,8 +164,8 @@ def start(record):
         return subprocess.run([ORCA, *words], cwd=Path.home(), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, check=False)
     program, model = ORCA_STARTS[record["name"]]
     folder = ORCA_FOLDERS / f"{record['name']}-v8"
-    # The chat reads its rules from this folder, so bring it to the newest main first. Git itself refuses when that would lose a change.
-    for step in ("fetch -q origin main", "checkout -q --detach origin/main"):
+    # The chat reads its rules from this folder, so bring it to the newest main first. A fast-forward only: git refuses it when a change or a commit would be lost.
+    for step in ("fetch -q origin main", "merge -q --ff-only origin/main"):
         try:
             subprocess.run(["/usr/bin/git", "-C", str(folder), *step.split()], stdin=subprocess.DEVNULL, capture_output=True, timeout=6, check=False)
         except (OSError, subprocess.TimeoutExpired):

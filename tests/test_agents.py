@@ -24,7 +24,7 @@ class Connector(unittest.TestCase):
         self.addCleanup(env.stop)
         os.environ.pop("ORCA_AGENT_SESSION_ID", None)
         os.environ.pop("CLAUDE_CODE_ENTRYPOINT", None)
-        for target, name, value in ((agents, "STATE", Path(folder.name)), (agents, "ORCA_FOLDERS", Path(folder.name) / "orca"), (agents, "TWICE", 0), (agents.subprocess, "run", self.queue),
+        for target, name, value in ((agents, "STATE", Path(folder.name)), (agents, "ORCA_FOLDERS", Path(folder.name) / "orca"), (agents, "APP_FILES", Path(folder.name) / "app"), (agents, "TWICE", 0), (agents.subprocess, "run", self.queue),
                                     (agents, "ps", lambda field, pid: self.table[field])):
             patch = mock.patch.object(target, name, value)
             patch.start()
@@ -313,6 +313,14 @@ class Connector(unittest.TestCase):
         self.event("Stop", kind="claude")
         self.assertIn("You are APP-CC2.", str(self.event("UserPromptSubmit", "two", "claude", prompt="hi")))  # it lost its name
         self.event("Stop", "two", "claude")
+        os.utime(windows / "app-cc2.json", (2, 2))
+        self.assertIn("You are APP-CC2.", str(self.event("UserPromptSubmit", kind="claude", prompt="hi")))
+        self.event("Stop", kind="claude")
+        os.utime(log, (1, 1))  # the left chat has been idle for long, but Jim has it on screen: a new chat opens beside it
+        os.utime(windows / "app-cc1.json", (1, 1))
+        agents.write(agents.APP_FILES / "x" / "y" / "local_1.json", {"cliSessionId": "left", "lastFocusedAt": agents.time.time() * 1000})
+        self.assertIn("You are APP-CC2.", str(self.event("SessionStart", "new", "claude")))
+        self.assertEqual(agents.window("app-cc1")["session"], "left")
         os.utime(windows / "app-cc2.json", (2, 2))
         self.assertIn("You are APP-CC2.", str(self.event("UserPromptSubmit", kind="claude", prompt="hi")))
         with mock.patch.object(agents, "WAKE_BY", -1):  # APP-CC1 took a task and never woke

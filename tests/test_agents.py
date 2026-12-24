@@ -161,8 +161,10 @@ class Connector(unittest.TestCase):
     def test_a_task_starts_a_closed_orca_chat_once_and_only_that_new_chat_takes_it(self):
         self.assertEqual(self.send("task-1", name="orca-cx5"), "refused not_open orca-cx5")
         agents.ORCA_FOLDER = agents.STATE  # its folder is there; Orca runs
-        self.queue.return_value.stdout = "appRunning: true"
         self.event("SessionStart", "V")
+        self.queue.return_value.stdout = 'appRunning: true {"kind": "terminal"}'
+        self.assertEqual(self.send("task-1", name="orca-cx5"), "refused not_delivered orca-cx5")
+        self.queue.return_value.stdout = 'appRunning: true {"kind": "structured"}'
         self.assertEqual(self.send("task-1", name="orca-cx5"), "sent orca-cx5 task-1")
         asked = self.queue.call_args[0][0]
         self.assertEqual(asked[:3], [agents.ORCA, "agent", "launch"])

@@ -167,7 +167,9 @@ def start(record):
     except (OSError, subprocess.TimeoutExpired):
         return False  # no chat was asked for yet
     try:
-        return orca(*ORCA_START, "--worktree", f"path:{ORCA_FOLDER}", "--prompt", wording(record), timeout=40).returncode == 0
+        done = orca(*ORCA_START, "--worktree", f"path:{ORCA_FOLDER}", "--prompt", wording(record), timeout=40)
+        # Orca may open a terminal instead of a chat. That one gets no name, so its own hook refuses the task.
+        return done.returncode == 0 and bool(re.search(r'"kind":\s*"structured"', done.stdout))
     except subprocess.TimeoutExpired:
         return True  # it may have opened: the id stays used
     except OSError:

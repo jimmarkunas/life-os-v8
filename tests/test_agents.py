@@ -198,10 +198,13 @@ class Connector(unittest.TestCase):
         self.assertEqual(self.state("task-1"), "taken")
         self.event("Stop", "N", "claude", last_assistant_message="fine [done task-1]")
         self.assertEqual(self.state("task-1"), "answered")
-        self.assertEqual(self.send("task-2", name="orca-cc5"), "sent orca-cc5 task-2")  # now open: its own wait hook takes it
-        woken = agents.wait({"session_id": "N"}, 0)
-        self.assertIsNone(self.event("UserPromptSubmit", "N", "claude", prompt=woken))
+        self.assertEqual(self.send("task-2", name="orca-cc5"), "sent orca-cc5 task-2")  # now open: Orca hands it over
+        asked = self.queue.call_args[0][0]
+        self.assertEqual(asked[:3], [agents.ORCA, "agent", "send"])
+        self.assertIsNone(agents.wait({"session_id": "N"}, 0))
+        self.assertIsNone(self.event("UserPromptSubmit", "N", "claude", prompt=asked[4]))
         self.assertEqual(self.state("task-2"), "taken")
+        self.assertIn("block", str(self.event("UserPromptSubmit", "N", "claude", prompt=asked[4])))
 
     def test_session_end_frees_ticket_and_reopened_thread_can_answer(self):
         self.event("SessionStart", "A", "claude")

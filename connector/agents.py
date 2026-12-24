@@ -476,8 +476,8 @@ def cancel(name, wanted=""):
 def gateway(command, text):
     """What Buzz may ask for. Everything else is refused, and the task text is data.
 
-    A request may begin with the version it speaks ("v1 list"); one without speaks version 1. A version that is not ours is refused before
-    anything is read or started. Raise CONTRACT only when a request or an answer changes its form, and install this side first."""
+    A request may begin with the version it speaks ("v1 list"); one without speaks version 1. A version that is not ours is refused:
+    its text is dropped and nothing starts. Raise CONTRACT only when a request or an answer changes its form, and install this side first."""
     verb, *words = command.split() or [""]
     spoken = re.fullmatch(r"v([0-9]{1,3})", verb)
     if spoken:

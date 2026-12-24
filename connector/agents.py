@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """V8 connector: name an agent, send it a task, read its answer. Standard library only; runs on the Mac as ~/.lifeos/bin/v8_agents.py.
 
-  agents.py list                              the open chats, one line each, in the form Buzz reads
+  agents.py list                              the open chats, one line each, in the form Buzz reads; a closed one that a task starts is "finished"
   agents.py send NAME TASK TICKET < text      give one task; a task id is used once, and a ticket has one owner at a time
   agents.py reply TASK                        where the task stands, then its answer
   agents.py hook claude|codex                 called by the chat itself on its lifecycle events, never by hand
@@ -10,7 +10,8 @@
 A task goes sent -> taken -> answered, and only the chat moves it: it takes the task itself, and it answers by ending its message
 with [done TASK]. A turn that ends without that is "stopped": the chat and the ticket are free, and a later [done TASK] still counts.
 A text with the line "Reply to: VSC-CC1" gets its answer handed to that chat, which wakes up with it. Only documented features are used: hooks (both), asyncRewake (Claude), `codex queue` (Codex) and `orca agent send` (Orca).
-The newest chat opened in its place (VS Code, Orca, the Claude Mac app) has the name; an older one simply no longer has it, so no numbered names pile up."""
+The newest chat opened in its place (VS Code, Orca, the Claude Mac app) has the name; an older one simply no longer has it, so no numbered names pile up.
+A task for ORCA-CX5 while its chat is closed starts a new one in Orca, in the same folder, with that task as its first message."""
 
 import fcntl
 import json
@@ -25,6 +26,8 @@ STATE = Path.home() / ".lifeos" / "v8"
 NAMES = {("vscode", "claude"): "vsc-cc1", ("vscode", "codex"): "vsc-cx1", ("orca", "codex"): "orca-cx5",
          ("claude-app", "claude"): "app-cc1"}
 ORCA = "/usr/local/bin/orca"
+ORCA_FOLDER = Path.home() / "orca" / "workspaces" / "life-os-v8" / "orca-cx5-v8"  # the chat's own worktree
+ORCA_START = ["agent", "launch", "--agent", "codex", "--surface", "chat", "--model", "gpt-6-luna", "--effort", "medium", "--json"]
 ORCA_CHAT = re.compile(r"(?:orca_session_id:)?([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})")
 TASK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{5,99}")
 TICKET = re.compile(r"[A-Z][A-Z0-9]{1,9}-[0-9]{1,6}")
@@ -143,6 +146,36 @@ def deliver(chat, record, timeout=20):
         return False
 
 
+def startable(name):
+    """Can a task start this chat when it is closed? Only Orca offers a command for that."""
+    return name == "orca-cx5" and ORCA_FOLDER.is_dir()
+
+
+def start(record):
+    """Open a new Orca chat, without bringing Orca to the front, with the task as its first message. -> False when it surely did not open."""
+    def orca(*words, timeout=20):
+        return subprocess.run([ORCA, *words], cwd=Path.home(), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, check=False)
+    try:
+        for attempt in range(20):
+            if "appRunning: true" in orca("status").stdout:
+                break
+            if not attempt:
+                orca("open", "--json")  # does not take the keyboard
+            time.sleep(1)
+        else:
+            return False
+    except (OSError, subprocess.TimeoutExpired):
+        return False  # no chat was asked for yet
+    try:
+        done = orca(*ORCA_START, "--worktree", f"path:{ORCA_FOLDER}", "--prompt", wording(record), timeout=40)
+        # Orca may open a terminal instead of a chat. That one gets no name, so its own hook refuses the task.
+        return done.returncode == 0 and bool(re.search(r'"kind":\s*"structured"', done.stdout))
+    except subprocess.TimeoutExpired:
+        return True  # it may have opened: the id stays used
+    except OSError:
+        return False
+
+
 def send_back(task, said):
     """Give the agent that asked the answer, or the news that there is none."""
     chat = window(task["reply_to"])
@@ -162,7 +195,8 @@ def send(name, task, ticket, text):
         return "refused bad_request", 2
     with locked():  # two senders at once: one is served first, the other sees its task
         chat = window(name)
-        if not live(chat):
+        opened = live(chat)
+        if not opened and not startable(name):
             return f"refused not_open {name}", 3
         if task_path(task).exists():
             return f"refused duplicate {task}", 6
@@ -171,13 +205,13 @@ def send(name, task, ticket, text):
                 return f"refused busy {name} {other['task']}", 4
             if other["ticket"] == ticket and other["name"] != asked_by:  # the owner may ask the other agent for help
                 return f"refused ticket_owned {other['name']} {other['task']}", 5
-        record = {"task": task, "ticket": ticket, "name": name, "session": chat["session"], "text": text,
+        record = {"task": task, "ticket": ticket, "name": name, "session": chat["session"] if opened else "", "text": text,
                   "sent": time.time(), "state": "sent", "reply_to": asked_by}
         write(task_path(task), record)
         for old in (STATE / "tasks").glob("*.json"):
             if time.time() - old.stat().st_mtime > KEEP:
                 old.unlink()
-    if not deliver(chat, record):
+    if not (deliver(chat, record) if opened else start(record)):
         task_path(task).unlink()  # nothing arrived: the same id may be sent again
         return f"refused not_delivered {name}", 7
     return f"sent {name} {task}", 0
@@ -187,9 +221,11 @@ def take(task, session):
     """The chat takes its task, once and in time. -> the task, or {} when it may not run."""
     with locked():
         found = read(task_path(task))
-        if found.get("state") != "sent" or found["session"] != session or not is_open(found):
+        if found.get("state") != "sent" or not is_open(found):
             return {}
-        write(task_path(task), dict(found, state="given" if found.get("answer_to") else "taken", taken=time.time()))
+        if found["session"] != session and (found["session"] or named(session).get("name") != found["name"]):
+            return {}  # a task that started its chat has no session yet: it is for the new chat with that name
+        write(task_path(task), dict(found, session=session, state="given" if found.get("answer_to") else "taken", taken=time.time()))
         return found
 
 
@@ -295,6 +331,11 @@ def main(argv):
             job = next((t for t in open_tasks() if t["name"] == chat["name"]), {})
             print(chat["name"], job.get("ticket", "-"), place, job.get("task", "registered"), chat["pid"], chat["began"],
                   "UTC state=" + ("working" if job else "idle"), "project=life-os-v8")
+        for (place, _), name in NAMES.items():
+            if startable(name) and not live(window(name)):
+                job = next((t for t in open_tasks() if t["name"] == name), {})
+                print(name, job.get("ticket", "-"), place, job.get("task", "starts-with-a-task"), "0",
+                      "closed state=" + ("working" if job else "finished"), "project=life-os-v8")
         return 0
     if argv[:1] == ["send"] and len(argv) == 4:
         said, code = send(*argv[1:], sys.stdin.read(TEXT_MAX + 1))

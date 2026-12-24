@@ -24,7 +24,7 @@ class Connector(unittest.TestCase):
         self.addCleanup(env.stop)
         os.environ.pop("ORCA_AGENT_SESSION_ID", None)
         os.environ.pop("CLAUDE_CODE_ENTRYPOINT", None)
-        for target, name, value in ((agents, "STATE", Path(folder.name)), (agents.subprocess, "run", self.queue),
+        for target, name, value in ((agents, "STATE", Path(folder.name)), (agents, "ORCA_FOLDER", Path(folder.name) / "none"), (agents.subprocess, "run", self.queue),
                                     (agents, "ps", lambda field, pid: self.table[field])):
             patch = mock.patch.object(target, name, value)
             patch.start()
@@ -157,6 +157,32 @@ class Connector(unittest.TestCase):
         self.table["command"] = "Code Helper (Plugin)"
         self.assertIn("You are VSC-CX1.", str(self.event("SessionStart")))  # the same thread, opened in VS Code
         self.assertEqual(agents.window("orca-cx5"), {})
+
+    def test_a_task_starts_a_closed_orca_chat_once_and_only_that_new_chat_takes_it(self):
+        self.assertEqual(self.send("task-1", name="orca-cx5"), "refused not_open orca-cx5")
+        agents.ORCA_FOLDER = agents.STATE  # its folder is there; Orca runs
+        self.event("SessionStart", "V")
+        self.queue.return_value.stdout = 'appRunning: true {"kind": "terminal"}'
+        self.assertEqual(self.send("task-1", name="orca-cx5"), "refused not_delivered orca-cx5")
+        self.queue.return_value.stdout = 'appRunning: true {"kind": "structured"}'
+        self.assertEqual(self.send("task-1", name="orca-cx5"), "sent orca-cx5 task-1")
+        asked = self.queue.call_args[0][0]
+        self.assertEqual(asked[:3], [agents.ORCA, "agent", "launch"])
+        self.assertTrue(asked[-1].startswith("(task task-1, LOS8-1) go"))
+        self.assertNotIn("--focus", asked)
+        self.assertEqual(self.send("task-2", "LOS8-2", "orca-cx5"), "refused busy orca-cx5 task-1")  # no second chat
+        prompt = {"prompt": asked[-1]}
+        self.assertIn("block", str(self.event("UserPromptSubmit", "V", **prompt)))
+        self.table["command"] = "Orca Helper"
+        os.environ["ORCA_AGENT_SESSION_ID"] = "3540ecf3-47c3-4876-b825-" + "81bf5d6b3595"
+        self.event("SessionStart", "N")
+        self.assertIsNone(self.event("UserPromptSubmit", "N", **prompt))
+        self.event("Stop", "N", last_assistant_message="fine [done task-1]")
+        self.assertEqual(self.state("task-1"), "answered")
+        self.event("SessionEnd", "N")
+        self.queue.return_value.returncode = 1
+        self.assertEqual(self.send("task-3", name="orca-cx5"), "refused not_delivered orca-cx5")
+        self.assertEqual(self.state("task-3"), "refused")
 
     def test_only_a_chat_the_claude_app_itself_runs_is_app_cc1_and_only_it_gets_the_task(self):
         self.event("SessionStart", "V", "claude")  # a VS Code chat beside it

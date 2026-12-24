@@ -206,6 +206,28 @@ class Connector(unittest.TestCase):
         self.assertEqual(self.state("task-2"), "taken")
         self.assertIn("block", str(self.event("UserPromptSubmit", "N", "claude", prompt=asked[4])))
 
+    def test_buzz_gets_its_answers_in_the_form_it_reads_and_nothing_else_runs(self):
+        self.event("SessionStart", "V")
+        chat, home = f"{os.getpid()} then UTC", Path(self.id())
+        with mock.patch.object(agents.Path, "home", return_value=home), mock.patch.object(agents, "START_BY", 0):
+            self.assertIn(f"vsc-cx1 - vscode registered {chat} state=idle project=life-os-v8", agents.gateway("list", "")[0])
+            self.assertEqual(agents.gateway("start vsc-cx1 LIFE-1 task-1", "go"), (f"delivered vsc-cx1 vscode {os.getpid()} codex_ipc unconfirmed", 0))
+            self.assertEqual(agents.gateway("start vsc-cx1 LIFE-2 task-2", "go"), ("refused window_busy", 17))
+            agents.take("task-1", "V")
+            self.assertIn("\nreply_state=working", agents.gateway("reply vsc-cx1 task-1", "")[0])
+            self.event("Stop", "V", last_assistant_message="fine [done task-1]")
+            self.assertTrue(agents.gateway("reply vsc-cx1 task-1 7", "")[0].endswith("\nreply_state=replied\nat=-\nfine"))
+            self.assertEqual(agents.gateway("cancel vsc-cx1", ""), (f"refused registered_window vsc-cx1 vscode {os.getpid()}", 8))
+            self.assertEqual(agents.gateway("cancel vsc-cx1 1", ""), ("none_live vsc-cx1", 0))
+            self.assertEqual(agents.gateway("start vsc-cx1 LIFE-3 task-4 1", "go"), ("refused none_live_window", 3))
+            self.assertEqual(agents.gateway("status app-cc1", ""), ("none_live app-cc1", 0))
+            self.assertEqual(agents.gateway("start orca-cc1 LIFE-1 task-3", "go")[1], 2)
+            for bad in ("", "rename vsc-cx1 x", "start vsc-cx1", "list; id", "exec id"):
+                self.assertEqual(agents.gateway(bad, "")[0], "refused bad_request")
+        self.assertEqual(agents.whoami(["1", str(os.getpid())]), "vsc-cx1")
+        self.assertEqual(agents.whoami(["1"], "V"), "")  # a chat that does not run this process
+        self.assertEqual(agents.whoami([str(os.getpid())], "another chat in the same process"), "")
+
     def test_session_end_frees_ticket_and_reopened_thread_can_answer(self):
         self.event("SessionStart", "A", "claude")
         self.event("SessionStart", "C")

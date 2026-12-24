@@ -11,7 +11,7 @@ A task goes sent -> taken -> answered, and only the chat moves it: it takes the 
 with [done TASK]. A turn that ends without that is "stopped": the chat and the ticket are free, and a later [done TASK] still counts.
 A text with the line "Reply to: VSC-CC1" gets its answer handed to that chat, which wakes up with it. Only documented features are used: hooks (both), asyncRewake (Claude), `codex queue` (Codex) and `orca agent send` (Orca).
 The newest chat opened in its place (VS Code, Orca, the Claude Mac app) has the name; an older one simply no longer has it, so no numbered names pile up.
-A task for ORCA-CX5 or ORCA-CC1 while its chat is closed starts a new one in Orca, in that name's folder, with the task as its first message."""
+A task for ORCA-CX5 or ORCA-CC5 while its chat is closed starts a new one in Orca, in that name's folder, with the task as its first message."""
 
 import fcntl
 import json
@@ -23,11 +23,11 @@ import time
 from pathlib import Path
 
 STATE = Path.home() / ".lifeos" / "v8"
-NAMES = {("vscode", "claude"): "vsc-cc1", ("vscode", "codex"): "vsc-cx1", ("orca", "codex"): "orca-cx5", ("orca", "claude"): "orca-cc1",
+NAMES = {("vscode", "claude"): "vsc-cc1", ("vscode", "codex"): "vsc-cx1", ("orca", "codex"): "orca-cx5", ("orca", "claude"): "orca-cc5",
          ("claude-app", "claude"): "app-cc1"}
 ORCA = "/usr/local/bin/orca"
 ORCA_FOLDERS = Path.home() / "orca" / "workspaces" / "life-os-v8"  # each chat's own worktree is <name>-v8
-ORCA_STARTS = {"orca-cx5": ("codex", "gpt-6-luna"), "orca-cc1": ("claude", "claude-sonnet-5-5")}
+ORCA_STARTS = {"orca-cx5": ("codex", "gpt-6-luna"), "orca-cc5": ("claude", "claude-sonnet-5-5")}
 ORCA_CHAT = re.compile(r"(?:orca_session_id:)?([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})")
 TASK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{5,99}")
 TICKET = re.compile(r"[A-Z][A-Z0-9]{1,9}-[0-9]{1,6}")
@@ -258,7 +258,7 @@ def hook(kind, event, me):
         host = next((pid for pid, program in programs if program == kind), None)
         orca = ORCA_CHAT.fullmatch(os.environ.get("ORCA_AGENT_SESSION_ID", ""))
         place = "vscode" if any("Code Helper (Plugin)" in command for _, command in chain) else "orca" if orca else ""
-        if place != "vscode" and os.environ.get("CLAUDE_CODE_ENTRYPOINT") == "claude-desktop":  # the Claude app sets this for its own chats
+        if place != "vscode" and kind == "claude" and os.environ.get("CLAUDE_CODE_ENTRYPOINT") == "claude-desktop":  # the Claude app sets this for its own chats
             place = "" if orca else "claude-app"  # both marks: it cannot tell which one it is
         if place != "vscode" and sum(program in ("claude", "codex") for _, program in programs) != 1:
             place = ""  # an agent run by an Orca or Claude app chat inherits that chat's variable, but it is not that chat

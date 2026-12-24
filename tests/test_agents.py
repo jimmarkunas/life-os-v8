@@ -302,10 +302,17 @@ class Connector(unittest.TestCase):
         os.utime(windows / "app-cc2.json", (2, 2))
         self.assertIn("You are APP-CC1.", str(self.event("SessionStart", "left", "claude", transcript_path=str(log))))
         self.assertIn("You are APP-CC2.", str(self.event("SessionStart", kind="claude")))
+        self.event("UserPromptSubmit", "left", "claude", prompt="work")
+        self.event("UserPromptSubmit", kind="claude", prompt="work")
+        self.assertIsNone(self.event("UserPromptSubmit", "two", "claude", prompt="hi"))  # both are working: neither loses its name
+        self.event("Stop", "left", "claude")
+        self.event("Stop", kind="claude")
         agents.send("app-cc1", "task-0", "LOS8-7", "go")
         agents.take("task-0", "left")
         self.assertIsNone(self.event("UserPromptSubmit", kind="claude", prompt="hi"))  # it has a name
+        self.event("Stop", kind="claude")
         self.assertIn("You are APP-CC2.", str(self.event("UserPromptSubmit", "two", "claude", prompt="hi")))  # it lost its name
+        self.event("Stop", "two", "claude")
         os.utime(windows / "app-cc2.json", (2, 2))
         self.assertIn("You are APP-CC2.", str(self.event("UserPromptSubmit", kind="claude", prompt="hi")))
         with mock.patch.object(agents, "WAKE_BY", -1):  # APP-CC1 took a task and never woke

@@ -143,8 +143,10 @@ def pick(place, kind, session, host, folder):
     free = next(n for n in range(1, 101) if n not in used)
     if place == "claude-app" and free > APP_CHATS:
         # The app keeps old chats running unseen, so the two names go to the chats in use. APP-CC1 first: it is always on the left.
-        idle = sorted((name for name in same if name not in busy), key=lambda name: used_at(others[name]))
-        return min((name for name in idle if time.time() - used_at(others[name]) > UNUSED), key=number, default=idle[0] if idle else "")
+        waits = {task.get("reply_session") for task in open_tasks()}  # its answer is still to come
+        idle = [name for name in same if name not in busy and others[name]["session"] not in waits and not turning(others[name])]
+        unused = [name for name in idle if time.time() - used_at(others[name]) > UNUSED]
+        return min(unused or idle, key=number, default="")
     return f"{stem}{free}" if free < 100 else ""
 
 
@@ -168,7 +170,7 @@ def is_open(task):
             and not live(task) and not live(named(task.get("session", "")))):
         return False
     chat = named(task.get("session", "")) if task.get("state") == "taken" else {}
-    if chat.get("transcript") and time.time() - task.get("taken", 0) > WAKE_BY and used_at(chat) < task.get("taken", 0):
+    if chat.get("transcript") and not turning(chat) and time.time() - task.get("taken", 0) > WAKE_BY and used_at(chat) < task.get("taken", 0):
         return False  # the chat never woke for it
     age = time.time() - task.get("sent", 0)
     return age < {"sent": task.get("take_by", TAKE_BY), "taken": DONE_BY}.get(task.get("state"), 0)
@@ -191,6 +193,11 @@ def used_at(chat):
         except OSError:
             pass
     return max(times)
+
+
+def turning(chat):
+    """Is a turn of this app chat running? A turn that Jim stops by hand has no Stop event, so an hour of silence ends it too."""
+    return bool(chat.get("turn")) and time.time() - used_at(chat) < 3600
 
 
 def live(chat):
@@ -352,14 +359,19 @@ def hook(kind, event, me):
     session, what = str(event.get("session_id") or ""), event.get("hook_event_name")
     if not session or event.get("agent_id"):  # a subagent is not a chat of its own
         return None
-    app = kind == "claude" and os.environ.get("CLAUDE_CODE_ENTRYPOINT") == "claude-desktop"
+    desktop = kind == "claude" and os.environ.get("CLAUDE_CODE_ENTRYPOINT") == "claude-desktop"
+    app = desktop and not os.environ.get("ORCA_AGENT_SESSION_ID")
+    if app and what in ("UserPromptSubmit", "Stop"):
+        with locked():
+            if chat := named(session):
+                write(STATE / "windows" / f"{chat['name']}.json", dict(chat, turn=what == "UserPromptSubmit"))
     if what == "SessionStart" or what == "UserPromptSubmit" and app and not named(session):  # it lost its name, or none was free
         chain = parents(me)
         programs = [(pid, os.path.basename(ps("comm", pid))) for pid, _ in chain]
         host = next((pid for pid, program in programs if program == kind), None)
         orca = ORCA_CHAT.fullmatch(os.environ.get("ORCA_AGENT_SESSION_ID", ""))
         place = "vscode" if any("Code Helper (Plugin)" in command for _, command in chain) else "orca" if orca else ""
-        if place != "vscode" and app:  # the Claude app sets this for its own chats
+        if place != "vscode" and desktop:  # the Claude app sets this for its own chats
             place = "" if orca else "claude-app"  # both marks: it cannot tell which one it is
         if (place != "vscode" or kind == "claude") and sum(program in ("claude", "codex") for _, program in programs) != 1:
             place = ""  # an agent that a chat runs is inside that chat's window, or has its variable, but it is not that chat
@@ -372,7 +384,8 @@ def hook(kind, event, me):
                 write(STATE / "windows" / f"{name}.json", {"name": name, "kind": kind, "session": session, "pid": host,
                                                            "began": ps("lstart", host), "program": ps("comm", host),
                                                            "orca": orca.group(1) if place == "orca" else "",
-                                                           "transcript": str(event.get("transcript_path") or "") if app else ""})
+                                                           "transcript": str(event.get("transcript_path") or "") if app else "",
+                                                           "turn": what == "UserPromptSubmit"})
             return {"hookSpecificOutput": {"hookEventName": what, "additionalContext": f"You are {name.upper()}."}}
     elif what == "UserPromptSubmit":
         given = GIVEN.match(str(event.get("prompt") or ""))

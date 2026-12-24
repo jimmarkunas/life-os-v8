@@ -11,8 +11,14 @@
       "gh pr diff *",
       "gh pr checks *",
       "gh pr merge *",
-      "gh pr list *"
-    ]
+      "gh pr list *",
+      "deploy/v8-ship.sh *"
+    ],
+    "filesystem": {
+      "allowWrite": [
+        "~/Developer/LIFEOS/life-os-v7"
+      ]
+    }
   },
   "permissions": {
     "allow": [
@@ -21,7 +27,11 @@
       "Bash(gh pr diff *)",
       "Bash(gh pr checks *)",
       "Bash(gh pr merge *)",
-      "Bash(gh pr list *)"
+      "Bash(gh pr list *)",
+      "Bash(deploy/v8-ship.sh *)"
+    ],
+    "additionalDirectories": [
+      "~/Developer/LIFEOS/life-os-v7"
     ]
   },
   "hooks": {

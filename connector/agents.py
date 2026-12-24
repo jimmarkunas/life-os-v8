@@ -12,8 +12,10 @@
 A task goes sent -> taken -> answered, and only the chat moves it: it takes the task itself, and it answers by ending its message
 with [done TASK]. A turn that ends without that is "stopped": the chat and the ticket are free, and a later [done TASK] still counts.
 A text with the line "Reply to: VSC-CC1" gets its answer handed to that chat, which wakes up with it. Only documented features are used: hooks (both), asyncRewake (Claude), `codex queue` (Codex) and `orca agent send` (Orca).
-The newest chat opened in its place (VS Code, Orca, the Claude Mac app) has the name; an older one simply no longer has it, so no numbered names pile up.
-A task for ORCA-CX5 or ORCA-CC5 while its chat is closed starts a new one in Orca, in that name's folder, with the task as its first message."""
+Names (Jim, Dec 24 2026). A VS Code window has one Claude and one Codex, and both have that window's number: VSC-CC2 and VSC-CX2 are the second window.
+Orca has as many as the work needs: ORCA-CC1, ORCA-CC2, ORCA-CX1 ... The Claude Mac app has two: APP-CC1 and APP-CC2. A closed chat's number is used again,
+so names never pile up. Where a place is full, the newest chat has the name.
+A task for a closed Orca name opens that chat, in that name's own folder, with the task as its first message. "codex" or "claude" is any idle chat, or a new one."""
 
 import fcntl
 import json
@@ -26,17 +28,20 @@ import time
 from pathlib import Path
 
 STATE = Path.home() / ".lifeos" / "v8"
-NAMES = {("vscode", "claude"): "vsc-cc1", ("vscode", "codex"): "vsc-cx1", ("orca", "codex"): "orca-cx5", ("orca", "claude"): "orca-cc5",
-         ("claude-app", "claude"): "app-cc1"}
+STEMS = {("vscode", "claude"): "vsc-cc", ("vscode", "codex"): "vsc-cx", ("orca", "claude"): "orca-cc", ("orca", "codex"): "orca-cx",
+         ("claude-app", "claude"): "app-cc"}
+NAME = re.compile("(?:" + "|".join(STEMS.values()) + ")[1-9][0-9]?")
+APP_CHATS = 2
 ORCA = "/usr/local/bin/orca"
 ORCA_FOLDERS = Path.home() / "orca" / "workspaces" / "life-os-v8"  # each chat's own worktree is <name>-v8
-ORCA_STARTS = {"orca-cx5": ("codex", "gpt-6-luna"), "orca-cc5": ("claude", "claude-sonnet-5-5")}
+ORCA_REPO = Path.home() / "Developer" / "LIFEOS" / "life-os-v8"
+ORCA_MODELS = {"codex": "gpt-6-luna", "claude": "claude-sonnet-5-5"}
 ORCA_CHAT = re.compile(r"(?:orca_session_id:)?([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})")
 TASK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{5,99}")
 TICKET = re.compile(r"[A-Z][A-Z0-9]{1,9}-[0-9]{1,6}")
 GIVEN = re.compile(r"\(task (" + TASK.pattern + r"), ")
 START_BY = 20  # seconds the gateway has for its answer, less a margin
-REPLY_TO = re.compile(r"^Reply to: (" + "|".join(NAMES.values()) + r")[ .]*$", re.IGNORECASE | re.MULTILINE)
+REPLY_TO = re.compile(r"^Reply to: (" + NAME.pattern + r")[ .]*$", re.IGNORECASE | re.MULTILINE)
 MARK = re.compile(r"(.*)\[done\b ?([^\]\n]*)\][\s`*.]*", re.DOTALL)  # counts only as the very last words
 TAKE_BY = 600  # seconds a chat has to take a task; later it is refused, so a chat opened again tomorrow never runs an old one
 DONE_BY = 7200  # seconds a taken task holds its chat and ticket
@@ -92,9 +97,55 @@ def window(name):
     return read(STATE / "windows" / f"{name}.json")
 
 
+def chats():
+    """Every chat that got a name, open or not."""
+    return [chat for chat in map(read, sorted((STATE / "windows").glob("*.json"))) if chat.get("name")]
+
+
+def spot(name):
+    """-> (place, program) of a name."""
+    return next((where for where, stem in STEMS.items() if name.rstrip("0123456789") == stem), ("", ""))
+
+
+def number(name):
+    return int(name[len(name.rstrip("0123456789")):])
+
+
+def vs_window(pid):
+    """VS Code runs one extension host per window, so that process is the window."""
+    return next((host for host, command in parents(pid) if "Code Helper (Plugin)" in command), 0)
+
+
+def pick(place, kind, session, host, folder):
+    """The name for a chat that opens now, or "". Call it with the lock held."""
+    stem, others = STEMS[place, kind], {chat["name"]: chat for chat in chats() if chat["session"] != session and live(chat)}
+    busy = {task["name"] for task in open_tasks() if task["session"] != session}
+    same = [name for name in others if spot(name)[0] == place]
+    if place == "vscode":
+        here = vs_window(host)
+        beside = next((name for name in same if vs_window(others[name]["pid"]) == here), "")
+        if beside:
+            return f"{stem}{number(beside)}"  # the window's number; an older chat of this program there loses the name
+    else:
+        same = [name for name in same if spot(name) == (place, kind)]
+    if place == "orca":
+        own = folder.name.removesuffix("-v8")
+        if folder.parent == ORCA_FOLDERS and spot(own) == (place, kind) and own not in others:
+            return own  # the folder that a task opened for this name
+        same += [name for name in busy if spot(name) == (place, kind)]
+    used, mine = {number(name) for name in same}, named(session).get("name", "")
+    if spot(mine) == (place, kind) and number(mine) not in used:
+        return mine
+    free = next(n for n in range(1, 101) if n not in used)
+    if place == "claude-app" and free > APP_CHATS:
+        idle = [name for name in same if name not in busy]
+        return min(idle, key=lambda name: (STATE / "windows" / f"{name}.json").stat().st_mtime, default="")  # the one named longest ago
+    return f"{stem}{free}" if free < 100 else ""
+
+
 def named(session):
     """The window record of the chat that holds a name now, or {}."""
-    return next((chat for chat in map(window, NAMES.values()) if session and chat.get("session") == session), {})
+    return next((chat for chat in chats() if session and chat["session"] == session), {})
 
 
 def unname(session, keep=""):
@@ -155,19 +206,29 @@ def deliver(chat, record, timeout=20):
 
 def startable(name):
     """Can a task start this chat when it is closed? Only Orca offers a command for that."""
-    return name in ORCA_STARTS and (ORCA_FOLDERS / f"{name}-v8").is_dir()
+    return spot(name)[0] == "orca" and ORCA_FOLDERS.is_dir()
+
+
+def choose(place, kind):
+    """The name for a task that asks only for a program there: an idle open chat, else the next one Orca can open."""
+    stem, busy = STEMS.get((place, kind)), {task["name"] for task in open_tasks()}
+    if not stem:
+        return kind
+    opened = [chat["name"] for chat in chats() if spot(chat["name"]) == (place, kind) and live(chat)]
+    idle = [name for name in sorted(opened, key=number) if name not in busy]
+    return idle[0] if idle else next(f"{stem}{n}" for n in range(1, 101) if place != "orca" or f"{stem}{n}" not in {*opened, *busy})
 
 
 def start(record):
     """Open a new Orca chat, without bringing Orca to the front, with the task as its first message. -> False when it surely did not open."""
     def orca(*words, timeout=20):
         return subprocess.run([ORCA, *words], cwd=Path.home(), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, check=False)
-    program, model = ORCA_STARTS[record["name"]]
-    folder = ORCA_FOLDERS / f"{record['name']}-v8"
+    program, folder = spot(record["name"])[1], ORCA_FOLDERS / f"{record['name']}-v8"
     # The chat reads its rules from this folder, so bring it to the newest main first. A fast-forward only: git refuses it when a change or a commit would be lost.
-    for step in ("fetch -q origin main", "merge -q --ff-only origin/main"):
+    for step in ("fetch -q origin main", "merge -q --ff-only origin/main") if folder.is_dir() else ("fetch -q origin main",):
         try:
-            subprocess.run(["/usr/bin/git", "-C", str(folder), *step.split()], stdin=subprocess.DEVNULL, capture_output=True, timeout=6, check=False)
+            subprocess.run(["/usr/bin/git", "-C", str(folder if folder.is_dir() else ORCA_REPO), *step.split()],
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=6, check=False)
         except (OSError, subprocess.TimeoutExpired):
             break  # older rules are better than no chat
     try:
@@ -179,10 +240,15 @@ def start(record):
             time.sleep(1)
         else:
             return False
+        if not folder.is_dir():
+            orca("worktree", "create", "--repo", f"path:{ORCA_REPO}", "--name", folder.name, "--base-branch", "origin/main",
+                 "--setup", "skip", "--no-parent", "--json")
+        if not folder.is_dir():
+            return False
     except (OSError, subprocess.TimeoutExpired):
         return False  # no chat was asked for yet
     try:
-        done = orca("agent", "launch", "--agent", program, "--surface", "chat", "--model", model, "--effort", "medium", "--json",
+        done = orca("agent", "launch", "--agent", program, "--surface", "chat", "--model", ORCA_MODELS[program], "--effort", "medium", "--json",
                     "--worktree", f"path:{folder}", "--prompt", wording(record), timeout=40)
         # Orca may open a terminal instead of a chat. That one gets no name, so its own hook refuses the task.
         return done.returncode == 0 and bool(re.search(r'"kind":\s*"structured"', done.stdout))
@@ -207,7 +273,7 @@ def send_back(task, said):
 def send(name, task, ticket, text):
     asked_by = REPLY_TO.search(text)
     asked_by = asked_by and asked_by.group(1).lower()
-    if not (name != asked_by and name in NAMES.values() and TASK.fullmatch(task) and TICKET.fullmatch(ticket) and text.strip() and len(text) <= TEXT_MAX):
+    if not (name != asked_by and NAME.fullmatch(name) and TASK.fullmatch(task) and TICKET.fullmatch(ticket) and text.strip() and len(text) <= TEXT_MAX):
         return "refused bad_request", 2
     with locked():  # two senders at once: one is served first, the other sees its task
         chat = window(name)
@@ -273,12 +339,15 @@ def hook(kind, event, me):
             place = "" if orca else "claude-app"  # both marks: it cannot tell which one it is
         if place != "vscode" and sum(program in ("claude", "codex") for _, program in programs) != 1:
             place = ""  # an agent run by an Orca or Claude app chat inherits that chat's variable, but it is not that chat
-        name = NAMES.get((place, kind))
-        if host and name:
-            unname(session, keep=name)  # Orca and VS Code can open the same Codex thread: it has only its newest name
-            write(STATE / "windows" / f"{name}.json", {"name": name, "kind": kind, "session": session, "pid": host,
-                                                       "began": ps("lstart", host), "program": ps("comm", host),
-                                                       "orca": orca.group(1) if place == "orca" else ""})
+        if host and (place, kind) in STEMS:
+            with locked():  # two chats that open at once get two names
+                name = pick(place, kind, session, host, Path(str(event.get("cwd") or "/")))
+                if not name:
+                    return None
+                unname(session, keep=name)  # Orca and VS Code can open the same Codex thread: it has only its newest name
+                write(STATE / "windows" / f"{name}.json", {"name": name, "kind": kind, "session": session, "pid": host,
+                                                           "began": ps("lstart", host), "program": ps("comm", host),
+                                                           "orca": orca.group(1) if place == "orca" else ""})
             return {"hookSpecificOutput": {"hookEventName": what, "additionalContext": f"You are {name.upper()}."}}
     elif what == "UserPromptSubmit":
         given = GIVEN.match(str(event.get("prompt") or ""))
@@ -319,26 +388,25 @@ def hook(kind, event, me):
 
 def rows():
     """One line per agent, in the form Buzz reads: the open chats, then the closed ones that a task starts."""
-    found = {}
-    for (place, _), name in NAMES.items():
-        chat = window(name)
+    found, folders = {}, [folder.name.removesuffix("-v8") for folder in ORCA_FOLDERS.glob("orca-c*-v8")]
+    for name in sorted({chat["name"] for chat in chats()} | {name for name in folders if NAME.fullmatch(name)}):
+        place, chat = spot(name)[0], window(name)
         job = next((t for t in open_tasks() if t["name"] == name), {})
         if live(chat):
             found[name] = f"{name} {job.get('ticket', '-')} {place} {job.get('task', 'registered')} {chat['pid']} {chat['began']} UTC state={'working' if job else 'idle'} project=life-os-v8"
-        elif startable(name):
+        elif name in folders and startable(name):
             found[name] = f"{name} {job.get('ticket', '-')} {place} {job.get('task', 'starts-with-a-task')} 0 closed state={'working' if job else 'finished'} project=life-os-v8"
     return found
 
 
 def whoami(pids, session=""):
     """The name of the chat that runs one of these processes, or "". One Codex process can hold several chats, so a chat that is given must be the named one."""
-    return next((chat["name"] for chat in map(window, NAMES.values())
+    return next((chat["name"] for chat in chats()
                  if live(chat) and str(chat["pid"]) in map(str, pids) and session in ("", chat["session"])), "")
 
 
 def cancel(name, wanted=""):
-    chat = window(name)
-    place = next(place for (place, _), known in NAMES.items() if known == name)
+    chat, place = window(name), spot(name)[0]
     if not live(chat) or wanted not in ("", str(chat["pid"])):
         return f"none_live {name}", 0
     if not chat.get("orca"):  # Jim opened it himself, so he closes it
@@ -366,7 +434,7 @@ def gateway(command, text):
         return (whoami([pid for pid, _ in chain], *words[3:]) if ours and "_".join(began.split()) == words[2] else ""), 0
     if verb == "start" and 3 <= len(words) <= 5:
         place = words[3] if len(words) > 3 and not words[3].isdigit() else "orca"
-        name = NAMES.get((place, name), name)  # "claude" or "codex" is the chat of that program there
+        name = choose(place, name) if name in ORCA_MODELS else name
         ticket, task = words[1:3]
         if words[-1].isdigit() and len(words) > 3 and words[-1] != str(window(name).get("pid")):  # that one window only
             return "refused none_live_window", 3
@@ -383,7 +451,7 @@ def gateway(command, text):
             time.sleep(0.5)
         seen = started or read(task_path(task)).get("state") != "sent"  # a chat that a task starts opened with it as its first message
         return f"delivered {name} vscode {window(name).get('pid', 0)} {'codex_ipc' if '-cx' in name else 'socket'} {'confirmed' if seen else 'unconfirmed'}", 0
-    if name not in NAMES.values():
+    if not NAME.fullmatch(name):
         return ("none_live " + name, 0) if verb in ("status", "reply", "cancel") and re.fullmatch(r"[a-z0-9_.-]{1,40}", name) else ("refused bad_request", 2)
     if verb == "cancel" and len(words) in (1, 2):
         return cancel(*words)

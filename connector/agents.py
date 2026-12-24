@@ -434,6 +434,7 @@ def gateway(command, text):
         began = subprocess.run(["/bin/ps", "-o", "lstart=", "-p", words[1]], capture_output=True, text=True, check=False).stdout  # local time, as the bridge wrote it
         return (whoami([pid for pid, _ in chain], *words[3:]) if ours and "_".join(began.split()) == words[2] else ""), 0
     if verb == "start" and 3 <= len(words) <= 5:
+        until = time.time() + START_BY
         place = words[3] if len(words) > 3 and not words[3].isdigit() else "orca"
         asker = REPLY_TO.search(text)
         name = choose(place, name, asker.group(1).lower() if asker else "") if name in ORCA_MODELS else name
@@ -448,7 +449,7 @@ def gateway(command, text):
             reason = said.split()[1]
             return {"busy": ("refused window_busy", 17), "ticket_owned": ("refused window_busy", 17),
                     "not_open": ("refused none_live_window", 3)}.get(reason, (f"refused connector_{reason}", 2))
-        started, until = not read(task_path(task)).get("session"), time.time() + START_BY / 2
+        started = not read(task_path(task)).get("session")
         while not started and read(task_path(task)).get("state") == "sent" and time.time() < until:
             time.sleep(0.5)
         seen = started or read(task_path(task)).get("state") != "sent"  # a chat that a task starts opened with it as its first message

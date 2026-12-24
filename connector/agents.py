@@ -140,8 +140,8 @@ def pick(place, kind, session, host, folder):
         return mine
     free = next(n for n in range(1, 101) if n not in used)
     if place == "claude-app" and free > APP_CHATS:
-        idle = [name for name in same if name not in busy]
-        return min(idle, key=lambda name: (STATE / "windows" / f"{name}.json").stat().st_mtime, default="")  # the one named longest ago
+        last = f"{stem}{APP_CHATS}"  # an open chat keeps APP-CC1, which is always on the left
+        return "" if last in busy else last
     return f"{stem}{free}" if free < 100 else ""
 
 

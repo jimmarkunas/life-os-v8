@@ -296,14 +296,14 @@ class Connector(unittest.TestCase):
         del os.environ["ORCA_AGENT_SESSION_ID"]
         self.assertIn("You are APP-CC1.", str(self.event("SessionStart", "old", "claude")))
         self.assertIn("You are APP-CC2.", str(self.event("SessionStart", "two", "claude")))
-        os.utime(agents.STATE / "windows" / "app-cc1.json", (1, 1))  # a third chat gets the name that was given longest ago
-        self.assertIn("You are APP-CC1.", str(self.event("SessionStart", kind="claude")))
-        self.assertEqual(agents.send("app-cc1", "task-1", "LOS8-1", "go\nReply to: VSC-CC1")[0], "sent app-cc1 task-1")
-        for other in ("V", "old"):
+        os.utime(agents.STATE / "windows" / "app-cc1.json", (1, 1))  # a third chat gets APP-CC2: an open chat keeps APP-CC1
+        self.assertIn("You are APP-CC2.", str(self.event("SessionStart", kind="claude")))
+        self.assertEqual(agents.send("app-cc2", "task-1", "LOS8-1", "go\nReply to: VSC-CC1")[0], "sent app-cc2 task-1")
+        for other in ("V", "old", "two"):
             self.assertEqual(agents.take("task-1", other), {})
         self.assertIn("go", agents.wait({"session_id": "A"}, 0))
-        self.assertEqual(agents.send("vsc-cc1", "task-2", "LOS8-1", "help\nReply to: APP-CC1")[0], "sent vsc-cc1 task-2")
-        self.assertEqual(agents.read(agents.task_path("task-2"))["reply_to"], "app-cc1")
+        self.assertEqual(agents.send("vsc-cc1", "task-2", "LOS8-1", "help\nReply to: APP-CC2")[0], "sent vsc-cc1 task-2")
+        self.assertEqual(agents.read(agents.task_path("task-2"))["reply_to"], "app-cc2")
 
 
 if __name__ == "__main__":

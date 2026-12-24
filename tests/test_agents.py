@@ -184,33 +184,20 @@ class Connector(unittest.TestCase):
         self.assertEqual(self.send("task-3", name="orca-cx5"), "refused not_delivered orca-cx5")
         self.assertEqual(self.state("task-3"), "refused")
 
-    def test_a_gone_taken_chat_releases_once_and_its_reopened_thread_can_answer(self):
-        self.event("SessionStart", "C", "claude")
-        self.table["command"] = "Orca Helper"
-        os.environ["ORCA_AGENT_SESSION_ID"] = "3540ecf3-47c3-4876-b825-" + "81bf5d6b3595"
-        agents.ORCA_FOLDER.mkdir()
-        self.event("SessionStart", "A")
-        self.assertEqual(agents.send("orca-cx5", "task-crash", "LOS8-1", "go\nReply to: VSC-CC1")[0], "sent orca-cx5 task-crash")
-        agents.take("task-crash", "A")
-        self.assertEqual(agents.send("orca-cx5", "task-busy", "LOS8-2", "go")[0], "refused busy orca-cx5 task-crash")
-        self.table["lstart"] = "gone"
-        self.queue.return_value.stdout = 'appRunning: true {"kind": "structured"}'
-        real_live = agents.live
-        with mock.patch.object(agents, "live", side_effect=lambda chat: chat.get("name") == "vsc-cc1" or real_live(chat)):
-            agents.reap_gone()
-            agents.reap_gone()
-            self.assertEqual(self.state("task-crash"), "stopped")
-            self.assertTrue(agents.task_path("task-crash-stopped").exists())
-            self.assertEqual(agents.send("orca-cx5", "task-restart", "LOS8-2", "go")[0], "sent orca-cx5 task-restart")
-            self.event("SessionStart", "B")
-            self.event("UserPromptSubmit", "B", prompt="(task task-restart, LOS8-2) go")
-            self.event("SessionEnd", "B")
-            self.assertEqual(self.state("task-restart"), "stopped")
-        self.table["lstart"] = "reopened"
-        self.event("SessionStart", "A")
-        self.event("Stop", "A", last_assistant_message="done [done task-crash]")
-        self.assertEqual(agents.reply("task-crash")[0], "answered orca-cx5 task-crash\ndone")
-        self.assertFalse(agents.task_path("task-crash-answered").exists())
+    def test_session_end_frees_ticket_and_reopened_thread_can_answer(self):
+        self.event("SessionStart", "A", "claude")
+        self.event("SessionStart", "C")
+        self.assertEqual(agents.send("vsc-cc1", "task-1", "LOS8-1", "go\nReply to: VSC-CX1")[0], "sent vsc-cc1 task-1")
+        agents.take("task-1", "A")
+        self.event("SessionEnd", "A", "claude")
+        self.assertEqual(agents.read(agents.task_path("task-1"))["turns"], 1)
+        self.assertTrue(agents.task_path("task-1-stopped").exists())
+        self.event("Stop", "A", "claude", last_assistant_message="unrelated")
+        self.assertEqual(self.state("task-1"), "stopped")
+        self.assertEqual(self.send("task-2", "LOS8-1"), "sent vsc-cx1 task-2")
+        self.event("Stop", "A", "claude", last_assistant_message="done [done task-1]")
+        self.assertEqual(agents.reply("task-1")[0], "answered vsc-cc1 task-1\ndone")
+        self.assertTrue(agents.task_path("task-1-answered").exists())
 
     def test_only_a_chat_the_claude_app_itself_runs_is_app_cc1_and_only_it_gets_the_task(self):
         self.event("SessionStart", "V", "claude")  # a VS Code chat beside it

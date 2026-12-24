@@ -32,7 +32,8 @@ STEMS = {("vscode", "claude"): "vsc-cc", ("vscode", "codex"): "vsc-cx", ("orca",
          ("claude-app", "claude"): "app-cc"}
 NAME = re.compile("(?:" + "|".join(STEMS.values()) + ")[1-9][0-9]?")
 APP_CHATS = 2
-UNUSED = 600  # seconds after which a Claude app chat that nobody uses may lose its name to a new one
+UNUSED = 600  # seconds after which a Claude app chat that is neither used nor on screen may lose its name to a new one
+APP_FILES = Path.home() / "Library" / "Application Support" / "Claude" / "claude-code-sessions"  # the app's own record of each chat
 WAKE_BY = 120  # seconds a Claude chat has to begin a task it took
 ORCA = "/usr/local/bin/orca"
 ORCA_FOLDERS = Path.home() / "orca" / "workspaces" / "life-os-v8"  # each chat's own worktree is <name>-v8
@@ -145,8 +146,10 @@ def pick(place, kind, session, host, folder):
         # The app keeps old chats running unseen, so the two names go to the chats in use. APP-CC1 first: it is always on the left.
         waits = {task.get("reply_session") for task in open_tasks()}  # its answer is still to come
         idle = [name for name in same if name not in busy and others[name]["session"] not in waits and not turning(others[name])]
-        unused = [name for name in idle if time.time() - used_at(others[name]) > UNUSED]
-        return min(unused or idle, key=number, default="")
+        seen = on_screen({others[name]["session"] for name in idle})
+        unused = [name for name in idle if time.time() - max(used_at(others[name]), seen.get(others[name]["session"], 0)) > UNUSED]
+        # Two old chats in the background: APP-CC1 first. Else APP-CC1 is the left chat on screen, and the new one opens beside it.
+        return min(unused, key=number) if unused else max(idle, key=number, default="")
     return f"{stem}{free}" if free < 100 else ""
 
 
@@ -193,6 +196,16 @@ def used_at(chat):
         except OSError:
             pass
     return max(times)
+
+
+def on_screen(sessions):
+    """{session: when the Claude app last had it on screen}. The app may change this file one day; then only the use of a chat counts."""
+    seen = {}
+    for path in APP_FILES.glob("*/*/local_*.json"):
+        about = read(path)
+        if about.get("cliSessionId") in sessions and isinstance(about.get("lastFocusedAt"), (int, float)):
+            seen[about["cliSessionId"]] = about["lastFocusedAt"] / 1000
+    return seen
 
 
 def turning(chat):

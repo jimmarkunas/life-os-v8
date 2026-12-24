@@ -132,10 +132,17 @@ class Connector(unittest.TestCase):
             self.event("Stop", last_assistant_message="Clean. [done task-2]")
         self.assertIn("VSC-CX1 answered your task task-2:\n\nClean.", agents.wait({"session_id": "C"}, 0))
         self.assertEqual(self.state("task-2-answered"), "given")
+        self.assertEqual(ask("task-6", "VSC-CC1"), "sent vsc-cx1 task-6")
+        agents.take("task-6", "A")
+        self.event("SessionStart", "D", "claude")  # another chat has that name now: the answer is not for it
+        self.event("Stop", last_assistant_message="Late. [done task-6]")
+        self.assertIsNone(agents.wait({"session_id": "C"}, 0))
+        self.assertEqual(self.state("task-6-answered"), "refused")
+        self.event("SessionStart", "C", "claude")
         self.event("Stop", "C", "claude", last_assistant_message="All reviewed. [done task-1]")
         self.assertEqual(agents.reply("task-1")[0], "answered vsc-cc1 task-1\nAll reviewed.")
         self.assertEqual(agents.open_tasks(), [])
-        self.assertEqual(len(agents.all_tasks()), 3)
+        self.assertEqual(len(agents.all_tasks()), 4)
 
     def test_only_a_chat_that_orca_itself_runs_gets_an_orca_name_and_its_task_goes_to_that_chat(self):
         chat = "3540ecf3-47c3-4876-b825-" + "81bf5d6b3595"
@@ -229,6 +236,7 @@ class Connector(unittest.TestCase):
             self.assertEqual(opens("3a", "codex"), "You are VSC-CX1.")
             agents.ORCA_FOLDERS.mkdir()
             self.assertEqual(agents.choose("vscode", "codex"), "vsc-cx1")
+            self.assertEqual(agents.choose("vscode", "codex", "vsc-cx1"), "vsc-cx2")
             self.assertEqual(agents.choose("orca", "codex"), "orca-cx1")
             agents.write(agents.task_path("task-1"), {"task": "task-1", "ticket": "LOS8-1", "name": "orca-cx1", "session": "", "state": "sent", "sent": agents.time.time()})
             self.assertEqual(agents.choose("orca", "codex"), "orca-cx2")

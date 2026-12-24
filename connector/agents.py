@@ -122,6 +122,7 @@ def pick(place, kind, session, host, folder):
     busy = {task["name"] for task in open_tasks() if task["session"] != session}
     same = [name for name in others if spot(name)[0] == place]
     if place == "vscode":
+        same = [name for name in same if vs_window(others[name]["pid"])]  # a program can outlive its window for a moment
         here = vs_window(host)
         beside = next((name for name in same if vs_window(others[name]["pid"]) == here), "")
         if beside:
@@ -209,13 +210,13 @@ def startable(name):
     return spot(name)[0] == "orca" and ORCA_FOLDERS.is_dir()
 
 
-def choose(place, kind):
-    """The name for a task that asks only for a program there: an idle open chat, else the next one Orca can open."""
+def choose(place, kind, asker=""):
+    """The name for a task that asks only for a program there: an idle open chat other than the one that asks, else the next one Orca can open."""
     stem, busy = STEMS.get((place, kind)), {task["name"] for task in open_tasks()}
     if not stem:
         return kind
     opened = [chat["name"] for chat in chats() if spot(chat["name"]) == (place, kind) and live(chat)]
-    idle = [name for name in sorted(opened, key=number) if name not in busy]
+    idle = [name for name in sorted(opened, key=number) if name not in busy and name != asker]
     return idle[0] if idle else next(f"{stem}{n}" for n in range(1, 101) if place != "orca" or f"{stem}{n}" not in {*opened, *busy})
 
 
@@ -260,10 +261,10 @@ def start(record):
 
 def send_back(task, said):
     """Give the agent that asked the answer, or the news that there is none."""
-    chat = window(task["reply_to"])
+    chat = named(task.get("reply_session", ""))  # that very chat, whatever its name is now: a name can pass to another chat
     if not live(chat):
         return  # the answer stays readable with `reply`
-    record = {"task": f"{task['task'][:90]}-{task['state']}", "ticket": task["ticket"], "name": task["reply_to"], "session": chat["session"],
+    record = {"task": f"{task['task'][:90]}-{task['state']}", "ticket": task["ticket"], "name": chat["name"], "session": chat["session"],
               "text": said[:TEXT_MAX], "sent": time.time(), "state": "sent", "take_by": DONE_BY, "answer_to": task["task"]}
     if not task_path(record["task"]).exists():
         write(task_path(record["task"]), record)
@@ -288,7 +289,7 @@ def send(name, task, ticket, text):
             if other["ticket"] == ticket and other["name"] != asked_by:  # the owner may ask the other agent for help
                 return f"refused ticket_owned {other['name']} {other['task']}", 5
         record = {"task": task, "ticket": ticket, "name": name, "session": chat["session"] if opened else "", "text": text,
-                  "sent": time.time(), "state": "sent", "reply_to": asked_by}
+                  "sent": time.time(), "state": "sent", "reply_to": asked_by, "reply_session": window(asked_by).get("session", "") if asked_by else ""}
         write(task_path(task), record)
         for old in (STATE / "tasks").glob("*.json"):
             if time.time() - old.stat().st_mtime > KEEP:
@@ -434,7 +435,8 @@ def gateway(command, text):
         return (whoami([pid for pid, _ in chain], *words[3:]) if ours and "_".join(began.split()) == words[2] else ""), 0
     if verb == "start" and 3 <= len(words) <= 5:
         place = words[3] if len(words) > 3 and not words[3].isdigit() else "orca"
-        name = choose(place, name) if name in ORCA_MODELS else name
+        asker = REPLY_TO.search(text)
+        name = choose(place, name, asker.group(1).lower() if asker else "") if name in ORCA_MODELS else name
         ticket, task = words[1:3]
         if words[-1].isdigit() and len(words) > 3 and words[-1] != str(window(name).get("pid")):  # that one window only
             return "refused none_live_window", 3

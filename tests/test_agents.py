@@ -1,6 +1,7 @@
 """The connector's promises: one owner, no duplicates, no false done, nothing old runs. A fake process table; no real chat."""
 
 import importlib.util
+import json
 import os
 import tempfile
 import threading
@@ -215,6 +216,55 @@ class Connector(unittest.TestCase):
         self.assertIsNone(self.event("UserPromptSubmit", "N", "claude", prompt=asked[4]))
         self.assertEqual(self.state("task-2"), "taken")
         self.assertIn("block", str(self.event("UserPromptSubmit", "N", "claude", prompt=asked[4])))
+
+    def orca(self, listed, send=0, said=""):
+        """A stand-in for the orca command: the given `agent list`, and what `agent send` answers."""
+        def run(command, **_):
+            verb = command[1:3]
+            if verb == ["agent", "list"]:
+                if isinstance(listed, Exception):
+                    raise listed
+                return mock.Mock(returncode=0, stdout=json.dumps({"result": {"agents": listed}}), stderr="")
+            if verb == ["agent", "send"]:
+                return mock.Mock(returncode=send, stdout=said, stderr="")
+            return mock.Mock(returncode=0, stdout='appRunning: true {"kind": "structured"}', stderr="")
+        self.queue.side_effect = run
+
+    def asked(self, verb):
+        return [call[0][0] for call in self.queue.call_args_list if call[0][0][1:3] == ["agent", verb]]
+
+    def test_a_task_goes_to_the_names_finished_chat_and_that_chat_takes_it_under_its_name(self):
+        folder = agents.ORCA_FOLDERS / "orca-cx2-v8"
+        folder.mkdir(parents=True)
+        old, new = "1540ecf3-47c3-4876-b825-" + "81bf5d6b3595", "3540ecf3-47c3-4876-b825-" + "81bf5d6b3595"
+        chat = {"agent": "codex", "state": "done", "worktreeId": f"repo::{folder}", "updatedAt": 1}
+        others = [{"agent": "codex", "state": "working", "updatedAt": 9}, {"agent": "claude", "updatedAt": 9},
+                  {"agent": "codex", "worktreeId": "repo::/elsewhere", "updatedAt": 9}]
+        self.orca([{**chat, "orcaSessionId": old}, {**chat, "orcaSessionId": new, "updatedAt": 2},
+                   *[{**chat, **other, "orcaSessionId": old.replace("1", "7", 1)} for other in others]])
+        self.assertEqual(self.send("task-1", name="orca-cx2"), "sent orca-cx2 task-1")
+        self.assertEqual(self.asked("send")[0][3], "orca_session_id:" + new)
+        self.assertEqual(self.asked("launch"), [])
+        self.table["command"] = "Orca Helper"  # the chat's program starts again; no SessionStart is needed for it to get its name
+        os.environ["ORCA_AGENT_SESSION_ID"] = new
+        out = self.event("UserPromptSubmit", "R", prompt=self.asked("send")[0][4], cwd=str(folder))
+        self.assertIn("You are ORCA-CX2.", str(out))
+        self.assertEqual((self.state("task-1"), agents.window("orca-cx2")["session"]), ("taken", "R"))
+        self.assertIsNone(self.event("Stop", "R", last_assistant_message="fine [done task-1]"))
+
+    def test_a_new_chat_opens_only_when_the_old_one_surely_did_not_get_the_task(self):
+        folder = agents.ORCA_FOLDERS / "orca-cx2-v8"
+        folder.mkdir(parents=True)
+        chat = [{"agent": "codex", "state": "done", "workspace": folder.name, "orcaSessionId": "3540ecf3-47c3-4876-b825-" + "81bf5d6b3595"}]
+        slow = agents.subprocess.TimeoutExpired("orca", 6)
+        for number, (listed, send, said, launched) in enumerate((
+                (slow, 0, "", 1), ([], 0, "", 1), (chat, 1, "refused", 1),
+                (chat, 1, "rerun with --retry-request r1", 0), (chat, 0, "", 0))):
+            self.queue.reset_mock()
+            self.orca(listed, send, said)
+            self.assertEqual(self.send(f"task-{number}a", f"LOS8-{number + 1}", "orca-cx2"), f"sent orca-cx2 task-{number}a")
+            self.assertEqual(len(self.asked("launch")), launched, number)
+            agents.task_path(f"task-{number}a").unlink()
 
     def test_each_vs_code_window_has_one_claude_and_one_codex_with_its_number_and_orca_has_no_limit(self):
         hosts = {"1a": 11, "1b": 11, "2a": 22, "2b": 22, "2c": 22, "3a": 33}  # chat -> the extension host of its window

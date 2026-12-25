@@ -1,4 +1,4 @@
-Session start: read this file and the current task. Nothing else is required.
+Session start: read this file, the current task and the canon pages the task links. Nothing else is required: no startup receipt and no full-document gate.
 
 # LIFE OS agent rules
 

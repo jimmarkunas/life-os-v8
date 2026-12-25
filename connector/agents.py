@@ -263,7 +263,7 @@ def choose(place, kind, asker=""):
 
 
 def idle_chat(listed, program, folder, name):
-    """-> from `orca agent list --json`, the id of the newest finished chat of this program in the name's folder, or ""."""
+    """-> from `orca agent list --json`, the id of the newest finished chat that a task opened in exactly this folder with this program, or ""."""
     def entries(node):
         if isinstance(node, dict) and "orcaSessionId" in node:
             yield node
@@ -275,8 +275,9 @@ def idle_chat(listed, program, folder, name):
     found = []
     for entry in entries(json.loads(listed)):
         chat = ORCA_CHAT.fullmatch(str(entry["orcaSessionId"]))
-        here = entry.get("workspace") in (folder.name, str(folder)) or str(entry.get("worktreeId", "")).split("::")[-1] == str(folder)
-        if chat and here and entry.get("agent") == program and entry.get("state") == "done" and entry.get("kind") != "terminal" and chat.group(1) not in held:
+        here = str(entry.get("worktreeId", "")).split("::", 1)[-1] == str(folder)  # "<id>::<path>": another repository may have a folder of this name
+        ours = str(entry.get("title", "")).startswith("(task ")  # a chat that Jim opened is his
+        if chat and here and ours and entry.get("agent") == program and entry.get("state") == "done" and entry.get("kind") == "chat" and chat.group(1) not in held:
             found.append((entry.get("updatedAt") or 0, chat.group(1)))
     return max(found)[1] if found else ""
 
@@ -315,7 +316,7 @@ def start(record):
         chat = ""
     if chat:
         try:
-            done = orca("agent", "send", "orca_session_id:" + chat, wording(record), "--json")
+            done = orca("agent", "send", "orca_session_id:" + chat, wording(record), "--json", timeout=8)
             # Orca names --retry-request when only its reply was lost: the task may be there, so no second chat.
             if done.returncode == 0 or "retry-request" in f"{done.stdout}{done.stderr}":
                 return True

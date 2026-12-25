@@ -237,9 +237,9 @@ class Connector(unittest.TestCase):
         folder = agents.ORCA_FOLDERS / "orca-cx2-v8"
         folder.mkdir(parents=True)
         old, new = "1540ecf3-47c3-4876-b825-" + "81bf5d6b3595", "3540ecf3-47c3-4876-b825-" + "81bf5d6b3595"
-        chat = {"agent": "codex", "state": "done", "worktreeId": f"repo::{folder}", "updatedAt": 1}
+        chat = {"kind": "chat", "title": "(task a, LOS8-1) New", "agent": "codex", "state": "done", "worktreeId": f"repo::{folder}", "updatedAt": 1}
         others = [{"agent": "codex", "state": "working", "updatedAt": 9}, {"agent": "claude", "updatedAt": 9},
-                  {"agent": "codex", "worktreeId": "repo::/elsewhere", "updatedAt": 9}]
+                  {"worktreeId": f"repo::/elsewhere/{folder.name}", "workspace": folder.name, "updatedAt": 9}, {"title": "Jim's own chat", "updatedAt": 9}]
         self.orca([{**chat, "orcaSessionId": old}, {**chat, "orcaSessionId": new, "updatedAt": 2},
                    *[{**chat, **other, "orcaSessionId": old.replace("1", "7", 1)} for other in others]])
         self.assertEqual(self.send("task-1", name="orca-cx2"), "sent orca-cx2 task-1")
@@ -255,7 +255,7 @@ class Connector(unittest.TestCase):
     def test_a_new_chat_opens_only_when_the_old_one_surely_did_not_get_the_task(self):
         folder = agents.ORCA_FOLDERS / "orca-cx2-v8"
         folder.mkdir(parents=True)
-        chat = [{"agent": "codex", "state": "done", "workspace": folder.name, "orcaSessionId": "3540ecf3-47c3-4876-b825-" + "81bf5d6b3595"}]
+        chat = [{"kind": "chat", "title": "(task a, LOS8-1) New", "agent": "codex", "state": "done", "worktreeId": f"repo::{folder}", "orcaSessionId": "3540ecf3-47c3-4876-b825-" + "81bf5d6b3595"}]
         slow = agents.subprocess.TimeoutExpired("orca", 6)
         for number, (listed, send, said, launched) in enumerate((
                 (slow, 0, "", 1), ([], 0, "", 1), (chat, 1, "refused", 1),

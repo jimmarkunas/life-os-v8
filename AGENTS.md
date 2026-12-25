@@ -13,6 +13,7 @@ Scope: LIFE OS is one system across all of Jim's GitHub repositories. Work in th
 - When a step changes state, its owner updates its Jira ticket in the same run: status, result with evidence, what is left. A ticket is Done only when all its steps are.
 
 ## Jira
+- New ticket: reuse first, then ask the ticket check and copy its answer (`skills/new-ticket`).
 - At most three epics open. Task: one result Jim can see working; it may take several PRs and holds its steps as a checklist. Every task sits under an epic with one component and one fix version.
 - Component: a lasting part of the platform, in one of four layers: Foundation, Agents, Intelligence, Life apps. Pick the one the ticket changes most; the list with descriptions is in Jira. Add one only for a new lasting feature, never for a phase, test or single tool. Epic is the result being worked on; fix version is when it ships.
 - Sub-task: only when a second agent works on the same task at the same time. Bug: something finished that broke; a problem in unfinished work stays on its task.

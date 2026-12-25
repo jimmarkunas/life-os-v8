@@ -5,7 +5,7 @@ description: Puts a new version of the Buzz gateway live on Oracle, or puts the 
 
 # Release Buzz
 
-A routine release needs no yes from Jim when it meets "Gateway release" in section 5 of life-os-v7 `docs/life-os-development-policy.md`. A release that changes a grant, credential, permission or stored data needs his yes for this exact version, quoted on the ticket; without it, stop. Needs a coding agent with Oracle login; any other assistant hands the task to one through Buzz.
+A routine release needs no yes from Jim when it meets "Gateway release" in section 5 of life-os-v7 `docs/life-os-development-policy.md`. Any other release needs his yes for this exact version, quoted on the ticket; without it, stop. Needs a coding agent with Oracle login; any other assistant hands the task to one through Buzz.
 
 1. Release the commit the ticket names, never simply the newest `main` of life-os-v7. If the ticket names none, stop.
 2. Note the version that is live now. It is the way back. If it holds work that your commit lacks, stop and ask that ticket's owner.

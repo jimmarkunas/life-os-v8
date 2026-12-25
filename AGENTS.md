@@ -21,7 +21,7 @@ Scope: LIFE OS is one system across all of Jim's GitHub repositories. Work in th
 ## Merges and test deploys
 - Every PR is reviewed by one agent that did not write it. The task's owner merges only when checks are green and the independent review has no open problems; Jim does not need to be asked.
 - Deploy to the test target, and roll back, with `deploy/v8-ship.sh` only. Its host goes in your folder's untracked `.v8/ship.env`, so the command starts with the script's name. It refuses a commit that is not on main or whose main checks are not green.
-- Production, credentials, permissions and security settings need Jim's yes each time. A past yes covers only that action.
+- Production, credentials, permissions and security settings need Jim's yes each time. A past yes covers only that action. One exception: a routine Buzz release, under "Gateway release" in section 5 of life-os-v7 `docs/life-os-development-policy.md`.
 
 ## Stay lean
 - Checks stop at 2 minutes. If they get slow, delete or speed up tests; never raise the limit.

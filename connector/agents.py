@@ -310,6 +310,7 @@ def start(record):
             return False
     except (OSError, subprocess.TimeoutExpired):
         return False  # no chat was asked for yet
+    began = time.monotonic()
     try:
         chat = idle_chat(orca("agent", "list", "--json", timeout=6).stdout, program, folder, record["name"])
     except Exception:  # noqa: BLE001  a list that cannot be read means a new chat, never a blocked start
@@ -326,7 +327,7 @@ def start(record):
             pass
     try:
         done = orca("agent", "launch", "--agent", program, "--surface", "chat", "--model", ORCA_MODELS[program], "--effort", "medium", "--json",
-                    "--worktree", f"path:{folder}", "--prompt", wording(record), timeout=40)
+                    "--worktree", f"path:{folder}", "--prompt", wording(record), timeout=40 - (time.monotonic() - began))  # looking for a chat adds no waiting
         # Orca may open a terminal instead of a chat. That one gets no name, so its own hook refuses the task.
         return done.returncode == 0 and bool(re.search(r'"kind":\s*"structured"', done.stdout))
     except subprocess.TimeoutExpired:

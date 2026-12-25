@@ -15,7 +15,8 @@ A text with the line "Reply to: VSC-CC1" gets its answer handed to that chat, wh
 Names (Jim, Dec 24 2026). A VS Code window has one Claude and one Codex, and both have that window's number: VSC-CC2 and VSC-CX2 are the second window.
 Orca has as many as the work needs: ORCA-CC1, ORCA-CC2, ORCA-CX1 ... The Claude Mac app has two: APP-CC1 and APP-CC2. A closed chat's number is used again,
 so names never pile up. Where a place is full, the newest chat has the name.
-A task for a closed Orca name opens that chat, in that name's own folder, with the task as its first message. "codex" or "claude" is any idle chat, or a new one."""
+A task for a closed Orca name goes to the newest finished chat in that name's own folder; only when there is none, or Orca refuses, a new chat opens there
+with the task as its first message. "codex" or "claude" is any idle chat, or a new one."""
 
 import fcntl
 import json
@@ -261,8 +262,28 @@ def choose(place, kind, asker=""):
     return idle[0] if idle else next(f"{stem}{n}" for n in range(1, 101) if place != "orca" or f"{stem}{n}" not in {*opened, *busy})
 
 
+def idle_chat(listed, program, folder, name):
+    """-> from `orca agent list --json`, the id of the newest finished chat that a task opened in exactly this folder with this program, or ""."""
+    def entries(node):
+        if isinstance(node, dict) and "orcaSessionId" in node:
+            yield node
+        elif isinstance(node, (dict, list)):
+            for part in node.values() if isinstance(node, dict) else node:
+                yield from entries(part)
+
+    held = {chat.get("orca") for chat in chats() if chat["name"] != name and live(chat)}  # another name's chat would refuse the task
+    found = []
+    for entry in entries(json.loads(listed)):
+        chat = ORCA_CHAT.fullmatch(str(entry["orcaSessionId"]))
+        here = str(entry.get("worktreeId", "")).split("::", 1)[-1] == str(folder)  # "<id>::<path>": another repository may have a folder of this name
+        ours = str(entry.get("title", "")).startswith("(task ")  # a chat that Jim opened is his
+        if chat and here and ours and entry.get("agent") == program and entry.get("state") == "done" and entry.get("kind") == "chat" and chat.group(1) not in held:
+            found.append((entry.get("updatedAt") or 0, chat.group(1)))
+    return max(found)[1] if found else ""
+
+
 def start(record):
-    """Open a new Orca chat, without bringing Orca to the front, with the task as its first message. -> False when it surely did not open."""
+    """Give the task to the name's finished Orca chat, else open a new one without bringing Orca to the front. -> False when it surely did not arrive."""
     def orca(*words, timeout=20):
         return subprocess.run([ORCA, *words], cwd=Path.home(), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, check=False)
     program, folder = spot(record["name"])[1], ORCA_FOLDERS / f"{record['name']}-v8"
@@ -289,9 +310,24 @@ def start(record):
             return False
     except (OSError, subprocess.TimeoutExpired):
         return False  # no chat was asked for yet
+    began = time.monotonic()
+    try:
+        chat = idle_chat(orca("agent", "list", "--json", timeout=6).stdout, program, folder, record["name"])
+    except Exception:  # noqa: BLE001  a list that cannot be read means a new chat, never a blocked start
+        chat = ""
+    if chat:
+        try:
+            done = orca("agent", "send", "orca_session_id:" + chat, wording(record), "--json", timeout=8)
+            # Orca names --retry-request when only its reply was lost: the task may be there, so no second chat.
+            if done.returncode == 0 or "retry-request" in f"{done.stdout}{done.stderr}":
+                return True
+        except subprocess.TimeoutExpired:
+            return True  # it may have arrived
+        except OSError:
+            pass
     try:
         done = orca("agent", "launch", "--agent", program, "--surface", "chat", "--model", ORCA_MODELS[program], "--effort", "medium", "--json",
-                    "--worktree", f"path:{folder}", "--prompt", wording(record), timeout=40)
+                    "--worktree", f"path:{folder}", "--prompt", wording(record), timeout=40 - (time.monotonic() - began))  # looking for a chat adds no waiting
         # Orca may open a terminal instead of a chat. That one gets no name, so its own hook refuses the task.
         return done.returncode == 0 and bool(re.search(r'"kind":\s*"structured"', done.stdout))
     except subprocess.TimeoutExpired:
@@ -381,7 +417,11 @@ def hook(kind, event, me):
         with locked():
             if chat := named(session):
                 write(STATE / "windows" / f"{chat['name']}.json", dict(chat, turn=what == "UserPromptSubmit"))
-    if what == "SessionStart" or what == "UserPromptSubmit" and app and not named(session):  # it lost its name, or none was free
+    given = what == "UserPromptSubmit" and GIVEN.match(str(event.get("prompt") or ""))
+    # An app chat lost its name or none was free; an Orca chat was handed a task after its program ended or was started again.
+    nameless = app and not named(session) or given and os.environ.get("ORCA_AGENT_SESSION_ID") and not live(named(session))
+    told = None
+    if what == "SessionStart" or what == "UserPromptSubmit" and nameless:
         chain = parents(me)
         programs = [(pid, os.path.basename(ps("comm", pid))) for pid, _ in chain]
         host = next((pid for pid, program in programs if program == kind), None)
@@ -402,9 +442,8 @@ def hook(kind, event, me):
                                                            "orca": orca.group(1) if place == "orca" else "",
                                                            "transcript": str(event.get("transcript_path") or "") if app else "",
                                                            "turn": what == "UserPromptSubmit"})
-            return {"hookSpecificOutput": {"hookEventName": what, "additionalContext": f"You are {name.upper()}."}}
-    elif what == "UserPromptSubmit":
-        given = GIVEN.match(str(event.get("prompt") or ""))
+            told = {"hookSpecificOutput": {"hookEventName": what, "additionalContext": f"You are {name.upper()}."}}
+    if what == "UserPromptSubmit":
         # Other Claude chats take their tasks in `wait`; the prompt that wakes them names a task they already have.
         if given and (kind == "codex" or os.environ.get("ORCA_AGENT_SESSION_ID")) and not take(given.group(1), session):
             return {"decision": "block", "reason": f"Task {given.group(1)} is unknown, too old, or was already taken."}
@@ -437,7 +476,7 @@ def hook(kind, event, me):
                 if task.get("reply_to"):
                     send_back(task, f"{task['name'].upper()} ended its turn on your task {task['task']} without finishing it. If it finishes later, you get the answer.")
         unname(session)
-    return None
+    return told
 
 
 def rows():

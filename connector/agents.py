@@ -14,7 +14,8 @@ with [done TASK]. A turn that ends without that is "stopped": the chat and the t
 A text with the line "Reply to: VSC-CC1" gets its answer handed to that chat, which wakes up with it. Only documented features are used: hooks (both), asyncRewake (Claude), `codex queue` (Codex) and `orca agent send` (Orca).
 Names (Jim, Dec 24 2026). A VS Code window has one Claude and one Codex, and both have that window's number: VSC-CC2 and VSC-CX2 are the second window.
 Orca has as many as the work needs: ORCA-CC1, ORCA-CC2, ORCA-CX1 ... The Claude Mac app has two: APP-CC1 and APP-CC2. A closed chat's number is used again,
-so names never pile up. Where a place is full, the newest chat has the name.
+so names never pile up. In a full VS Code window the newest chat has the name. In the app a chat keeps its name until it closes, or until Jim uses another
+chat while this one was neither used nor on screen for 10 minutes. A chat that another chat started is a helper and never has a name (Jim, Dec 26 2026).
 A task for a closed Orca name goes to the newest finished chat in that name's own folder; only when there is none, or Orca refuses, a new chat opens there
 with the task as its first message. "codex" or "claude" is any idle chat, or a new one."""
 
@@ -122,8 +123,8 @@ def vs_window(pid):
     return next((host for host, command in parents(pid) if "Code Helper (Plugin)" in command), 0)
 
 
-def pick(place, kind, session, host, folder):
-    """The name for a chat that opens now, or "". Call it with the lock held."""
+def pick(place, kind, session, host, folder, replace=True):
+    """The name for a chat that opens now, or "". Call it with the lock held. Without `replace` an app chat gets only a free name."""
     stem, others = STEMS[place, kind], {chat["name"]: chat for chat in chats() if chat["session"] != session and live(chat)}
     busy = {task["name"] for task in open_tasks() if task["session"] != session}
     same = [name for name in others if spot(name)[0] == place]
@@ -144,6 +145,8 @@ def pick(place, kind, session, host, folder):
     if spot(mine) == (place, kind) and number(mine) not in used:
         return mine
     free = next(n for n in range(1, 101) if n not in used)
+    if place == "claude-app" and free > APP_CHATS and not replace:
+        return ""
     if place == "claude-app" and free > APP_CHATS:
         # The app keeps old chats running unseen, so the two names go to the chats in use. APP-CC1 first: it is always on the left.
         waits = {task.get("reply_session") for task in open_tasks()}  # its answer is still to come
@@ -153,7 +156,7 @@ def pick(place, kind, session, host, folder):
         # Normally APP-CC1 is the left chat on screen, and the new one opens beside it. Start again at APP-CC1 only when Jim has left the old ones.
         if len(idle) == len(same) and min(unused.values()) > UNUSED or unused.get(first, 0) > 6 * UNUSED:
             return first
-        return last if last in idle else ""  # its next message asks again
+        return last if unused.get(last, 0) > UNUSED else ""  # its next message asks again
     return f"{stem}{free}" if free < 100 else ""
 
 
@@ -202,14 +205,46 @@ def used_at(chat):
     return max(times)
 
 
+def app_records():
+    """The Claude app's own record of each of its chats. The app may change these files one day; then every chat counts as opened by Jim."""
+    return [about for about in map(read, APP_FILES.glob("*/*/local_*.json")) if about.get("cliSessionId")]
+
+
 def on_screen(sessions):
-    """{session: when the Claude app last had it on screen}. The app may change this file one day; then only the use of a chat counts."""
-    seen = {}
-    for path in APP_FILES.glob("*/*/local_*.json"):
-        about = read(path)
-        if about.get("cliSessionId") in sessions and isinstance(about.get("lastFocusedAt"), (int, float)):
-            seen[about["cliSessionId"]] = about["lastFocusedAt"] / 1000
-    return seen
+    """{session: when the Claude app last had it on screen}."""
+    return {about["cliSessionId"]: about["lastFocusedAt"] / 1000 for about in app_records()
+            if about["cliSessionId"] in sessions and isinstance(about.get("lastFocusedAt"), (int, float))}
+
+
+def starter(session):
+    """Who started this app chat: "" for Jim, the name of the chat that did (or "another chat"), None when the app has no record of it yet."""
+    records = {about.get("sessionId"): about for about in app_records()}
+    about, by = next((about for about in records.values() if about["cliSessionId"] == session), None), ""
+    for _ in range(10 if about else 0):
+        parent = about.get("spawnedFrom")
+        if not isinstance(parent, dict) or parent.get("userFork"):  # a fork is Jim's own
+            break
+        about = records.get(parent.get("sessionId"), {})
+        chat, by = named(about.get("cliSessionId")), "another chat"
+        if live(chat):
+            return chat["name"].upper()
+    return by if about is not None else None
+
+
+def no_name(session, by, what):
+    """What a nameless app chat is told at its next message, once; a chat that opens, or gets a name (`what` is ""), starts afresh."""
+    path = STATE / "nameless.json"
+    told = {one: at for one, at in read(path).items() if time.time() - at < KEEP}
+    known = told.pop(session, None)
+    if what == "UserPromptSubmit":
+        told[session] = known or time.time()
+    write(path, told)
+    if known or what != "UserPromptSubmit":
+        return None
+    said = "You have no agent name now. Do not use one you had before: another chat may have it."
+    if by:
+        said = f"You are a helper chat of {by} and have no agent name. Sign with {'' if by == 'another chat' else by + ' '}helper."
+    return {"hookSpecificOutput": {"hookEventName": what, "additionalContext": said}}
 
 
 def turning(chat):
@@ -418,8 +453,9 @@ def hook(kind, event, me):
             if chat := named(session):
                 write(STATE / "windows" / f"{chat['name']}.json", dict(chat, turn=what == "UserPromptSubmit"))
     given = what == "UserPromptSubmit" and GIVEN.match(str(event.get("prompt") or ""))
-    # An app chat lost its name or none was free; an Orca chat was handed a task after its program ended or was started again.
-    nameless = app and not named(session) or given and os.environ.get("ORCA_AGENT_SESSION_ID") and not live(named(session))
+    by = starter(session) if app and what in ("SessionStart", "UserPromptSubmit") else ""
+    # An app chat is a helper, lost its name or none was free; an Orca chat was handed a task after its program ended or was started again.
+    nameless = app and (by or not named(session)) or given and os.environ.get("ORCA_AGENT_SESSION_ID") and not live(named(session))
     told = None
     if what == "SessionStart" or what == "UserPromptSubmit" and nameless:
         chain = parents(me)
@@ -433,9 +469,14 @@ def hook(kind, event, me):
             place = ""  # an agent that a chat runs is inside that chat's window, or has its variable, but it is not that chat
         if host and (place, kind) in STEMS:
             with locked():  # two chats that open at once get two names
-                name = pick(place, kind, session, host, Path(str(event.get("cwd") or "/")))
+                # When a chat opens, the app may not have written yet who started it: then it takes no other chat's name, and its first message asks again.
+                name = "" if by else pick(place, kind, session, host, Path(str(event.get("cwd") or "/")), by is not None or what != "SessionStart")
+                if app:
+                    told = no_name(session, by, "" if name else what)
                 if not name:
-                    return None
+                    if app:
+                        unname(session)
+                    return told
                 unname(session, keep=name)  # Orca and VS Code can open the same Codex thread: it has only its newest name
                 write(STATE / "windows" / f"{name}.json", {"name": name, "kind": kind, "session": session, "pid": host,
                                                            "began": ps("lstart", host), "program": ps("comm", host),

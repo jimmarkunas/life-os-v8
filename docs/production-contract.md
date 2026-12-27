@@ -55,27 +55,7 @@ Timezone: America/Chicago (CT). Owner: Jim, the single scheduling authority thro
 
 ## 4. Schedules and approvals
 
-Schedules stay exactly as they are. The full machine list, with late and missing limits, is [`scheduled_jobs.json`](https://github.com/jimmarkunas/life-os-v7/blob/main/lifeos/platform/scheduled_jobs.json).
-
-| Where | What runs | When (CT unless said) |
-| --- | --- | --- |
-| GitHub | Hourly pipeline | Oracle tick at :17; GitHub backups at :07, :27, :47 |
-| GitHub | Domain jobs; then V3 pages | after each tick; V3 also :40 |
-| GitHub | Watchdog | :17, :47 |
-| GitHub | Secret parity check | daily 13:23 UTC |
-| GitHub | Run cleanup | daily 07:17 UTC |
-| GitHub | Weekly safety check, then branch hygiene | Sunday 13:17 UTC |
-| GitHub | Weekly Review | first run at or after Friday 10 PM |
-| Oracle | Ticker watch; close release | every 15 minutes |
-| Oracle | Gateway watch; relay health | every 5 minutes |
-| Oracle | People jobs | hourly :05 |
-| Oracle | Graph refresh | every 4 hours at :42 (1, 5, 9) |
-| Oracle | Off-site backup; Honcho backup; Honcho token renewal | 2:30, 3:30, 3:45 AM |
-| Oracle | Notion grooming scan | daily 9:23 PM |
-| Oracle | Grooming report | Sunday 10 PM |
-| Mac | Backup | Sunday 11 PM |
-| Mac | Contacts push; worktree cleanup | 6:20 AM; 3:17 AM |
-| Mac | iMessage helpers | on demand, no clock |
+Schedules stay exactly as they are. The list, with hosts, times and late limits, is [`scheduled_jobs.json`](https://github.com/jimmarkunas/life-os-v7/blob/main/lifeos/platform/scheduled_jobs.json). Also approved and not in that file: branch hygiene after the weekly safety check, the Weekly Review (first run at or after Friday 10 PM), and on the Mac the contacts push (6:20 AM) and worktree cleanup (3:17 AM).
 
 **Rules**
 - A new or changed schedule needs Jim's approval here, one at a time. Schedules already configured stay authorized. Cadences floated as ideas are not approved. Each workload runs on its own trigger and need not wait for unrelated ones. While the stability freeze (LIFE-686) is active, a new or changed schedule also needs its named exception.

@@ -446,6 +446,21 @@ class Connector(unittest.TestCase):
             said, code = agents.gateway("v1 start app-cc1 LOS8-1 task-8 claude-app", "go")
         self.assertEqual((said.split()[:3], code), (["delivered", "app-cc1", "claude-app"], 0))  # the real surface, never vscode
 
+    def test_an_app_chat_stops_only_when_jim_asked_and_never_while_it_works(self):
+        self.app_chats()
+        pid = agents.window("app-cc1")["pid"]
+        self.assertEqual(agents.gateway("v1 cancel app-cc1", ""), (f"refused registered_window app-cc1 claude-app {pid}", 8))
+        self.event("UserPromptSubmit", "one", "claude", prompt="work")  # a turn runs
+        self.assertEqual(agents.gateway("v1 cancel app-cc1 jim_asked", ""), (f"refused window_busy app-cc1 claude-app {pid}", 17))
+        self.event("Stop", "one", "claude")
+        agents.send("app-cc1", "task-3", "LOS8-3", "go")
+        self.assertEqual(agents.gateway("v1 cancel app-cc1 jim_asked", "")[1], 17)  # an open task holds it too
+        agents.task_path("task-3").unlink()
+        with mock.patch.object(agents.os, "kill") as kill, mock.patch.object(agents, "live", side_effect=[True, False]):
+            self.assertEqual(agents.gateway(f"v1 cancel app-cc1 {pid} jim_asked", ""), (f"cancelled app-cc1 claude-app {pid} gone", 0))
+        kill.assert_called_once()
+        self.assertEqual(agents.gateway("v1 cancel app-cc1 now", ""), ("refused bad_request", 2))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -575,12 +575,16 @@ def whoami(pids, session=""):
                  if live(chat) and str(chat["pid"]) in map(str, pids) and session in ("", chat["session"])), "")
 
 
-def cancel(name, wanted=""):
+def cancel(name, *rest):
+    """Stop a chat. An app chat only with `jim_asked`, which Buzz adds only for CHAT-CL1 quoting Jim's own request, and never while it works."""
     chat, place = window(name), spot(name)[0]
+    wanted, restart = next((one for one in rest if one.isdigit()), ""), "jim_asked" in rest
     if not live(chat) or wanted not in ("", str(chat["pid"])):
         return f"none_live {name}", 0
-    if not chat.get("orca"):  # Jim opened it himself, so he closes it
+    if not chat.get("orca") and not (restart and place == "claude-app"):  # Jim opened it himself, so he closes it
         return f"refused registered_window {name} {place} {chat['pid']}", 8
+    if restart and (turning(chat) or any(task["name"] == name for task in open_tasks())):
+        return f"refused window_busy {name} {place} {chat['pid']}", 17
     os.kill(int(chat["pid"]), signal.SIGTERM)  # Orca has no command that closes a chat
     for _ in range(20):
         if not live(chat):
@@ -635,7 +639,7 @@ def gateway(command, text):
         return f"delivered {name} {spot(name)[0] or 'other'} {window(name).get('pid', 0)} {'codex_ipc' if '-cx' in name else 'socket'} {'confirmed' if seen else 'unconfirmed'}", 0
     if not NAME.fullmatch(name):
         return ("none_live " + name, 0) if verb in ("status", "reply", "cancel") and re.fullmatch(r"[a-z0-9_.-]{1,40}", name) else ("refused bad_request", 2)
-    if verb == "cancel" and len(words) in (1, 2):
+    if verb == "cancel" and 1 <= len(words) <= 3 and all(one.isdigit() or one == "jim_asked" for one in words[1:]):
         return cancel(*words)
     row = rows().get(name, f"{name} - vscode registered 0 ended state=finished project=life-os-v8")
     if verb == "status" and len(words) in (1, 2):

@@ -55,7 +55,7 @@ Timezone: America/Chicago (CT). Owner: Jim, the single scheduling authority thro
 
 ## 4. Schedules and approvals
 
-Schedules stay exactly as they are. The list, with hosts, times and late limits, is [`scheduled_jobs.json`](https://github.com/jimmarkunas/life-os-v7/blob/main/lifeos/platform/scheduled_jobs.json). Also approved and not in that file: branch hygiene after the weekly safety check, the Weekly Review (first run at or after Friday 10 PM), and on the Mac the contacts push (6:20 AM) and worktree cleanup (3:17 AM).
+Schedules stay exactly as they are. The list, with hosts, times and late limits, is [`scheduled_jobs.json`](https://github.com/jimmarkunas/life-os-v7/blob/main/lifeos/platform/scheduled_jobs.json). Also approved and not in that file: branch hygiene after the weekly safety check, the Weekly Review (first run at or after Friday 10 PM), the Buzz gateway watch (Oracle, every 5 minutes), and on the Mac the contacts push (6:20 AM) and worktree cleanup (3:17 AM).
 
 **Rules**
 - A new or changed schedule needs Jim's approval here, one at a time. Schedules already configured stay authorized. Cadences floated as ideas are not approved. Each workload runs on its own trigger and need not wait for unrelated ones. While the stability freeze (LIFE-686) is active, a new or changed schedule also needs its named exception.

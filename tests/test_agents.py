@@ -122,9 +122,6 @@ class Connector(unittest.TestCase):
         self.assertIn("\nreply_state=working", agents.gateway("reply vsc-cx1 task-1", "")[0])
         self.assertIn("Turn ended without the closing mark at=", partial)
         self.assertIn("last words:\npartial result", partial)
-        with mock.patch.object(agents.time, "time", return_value=agents.time.time() + agents.DONE_BY + 1), \
-             mock.patch.object(agents, "background_running", return_value=False):
-            self.assertEqual(agents.reply("task-1")[0].split()[0], "working")
         self.assertIsNone(self.event("Stop", last_assistant_message="more partial result"))
         self.assertEqual(agents.reply("task-1")[0].split("\n", 1)[1].splitlines()[-1], "more partial result")
         self.event("UserPromptSubmit", prompt="continue")
@@ -133,6 +130,37 @@ class Connector(unittest.TestCase):
         self.event("UserPromptSubmit", prompt="finish")
         self.assertIsNone(self.event("Stop", last_assistant_message="complete\n[done task-1]"))
         self.assertEqual(agents.reply("task-1")[0], "answered vsc-cx1 task-1\ncomplete")
+
+    def long_task(self):
+        """A Codex chat at work on a task, with its transcript. -> a function: the state `at` seconds later, last written `quiet` before that."""
+        log = agents.STATE / "transcript.jsonl"
+        log.parent.mkdir(exist_ok=True)
+        log.write_text("work")
+        self.event("SessionStart", transcript_path=str(log))
+        self.send("task-1")
+        self.event("UserPromptSubmit", prompt="(task task-1, LOS8-1) go", transcript_path=str(log))
+        start = agents.time.time()
+
+        def later(at, quiet=0):
+            os.utime(log, (start + at - quiet, start + at - quiet))
+            with mock.patch.object(agents.time, "time", return_value=start + at), \
+                 mock.patch.object(agents, "background_running", return_value=False):
+                return agents.reply("task-1")[0]
+        return later
+
+    def test_a_turn_stopped_by_hand_lets_go_after_a_quiet_hour_and_an_active_one_does_not(self):
+        later = self.long_task()
+        self.assertEqual(later(agents.DONE_BY + 1).split()[0], "taken")  # hours long and still writing
+        self.assertEqual(later(agents.DONE_BY + agents.ACTIVE + 1, quiet=agents.ACTIVE + 1).split()[0], "stopped")  # no Stop event came
+        self.assertEqual(self.send("task-2"), "sent vsc-cx1 task-2")
+
+    def test_a_taken_task_ends_after_a_day_even_while_the_chat_is_active(self):
+        later = self.long_task()
+        self.assertEqual(later(agents.TAKEN_MAX - 60).split()[0], "taken")
+        said = later(agents.TAKEN_MAX + 1)
+        self.assertEqual(said.split()[0], "stopped")
+        self.assertIn("stopped after 24 hours", said)
+        self.assertEqual(self.send("task-2"), "sent vsc-cx1 task-2")
 
     def test_a_prompt_from_the_user_does_not_get_a_continue_question(self):
         self.event("SessionStart")

@@ -11,7 +11,8 @@
   agents.py wait                              a Claude chat's own background hook (not in Orca): sleeps until a task comes, then wakes it
 
 A task goes sent -> taken -> answered, and only the chat moves it: it takes the task itself, and it answers by ending its message
-with [done TASK]. An unmarked turn keeps its last words and can be continued; an idle task is stopped after five minutes.
+with [done TASK]. An unmarked turn keeps its last words and can be continued; an idle task is stopped after five minutes, and any
+taken task after 24 hours.
 A text with the line "Reply to: VSC-CC1" gets its answer handed to that chat, which wakes up with it. Only documented features are used: hooks (both), asyncRewake (Claude), `codex queue` (Codex) and `orca agent send` (Orca).
 Names (Jim, Dec 24 2026). A VS Code window has one Claude and one Codex, and both have that window's number: VSC-CC2 and VSC-CX2 are the second window.
 Orca has as many as the work needs: ORCA-CC1, ORCA-CC2, ORCA-CX1 ... The Claude Mac app has two: APP-CC1 and APP-CC2. A closed chat's number is used again,
@@ -60,6 +61,8 @@ KEEP = 7 * 86400  # seconds a finished task stays readable
 AWAKE_MAX = 4 * 60 * 60
 AWAKE_STOP = 5
 IDLE = 5 * 60
+ACTIVE = 60 * 60  # a turn flag counts this long after the chat's last activity: a turn stopped by hand sends no Stop event
+TAKEN_MAX = 24 * 60 * 60  # no taken task holds its chat and ticket longer than this
 APP_NAME_HOLD = 60 * 60
 _awake_allowed = True
 
@@ -271,6 +274,8 @@ def task_path(task):
 
 
 def is_open(task):
+    if task.get("state") == "taken" and time.time() - task.get("taken", 0) >= TAKEN_MAX:
+        return False
     if (task.get("state") == "taken" and not task.get("answer_to") and task.get("pid")
             and not live(task) and not live(named(task.get("session", "")))):
         return False
@@ -278,7 +283,7 @@ def is_open(task):
     if chat.get("transcript") and not turning(chat) and time.time() - task.get("taken", 0) > WAKE_BY and used_at(chat) < task.get("taken", 0):
         return False  # the chat never woke for it
     if task.get("state") == "taken" and (turning(chat) or background_running(chat)):
-        return True  # active work is never expired by a wall-clock limit
+        return True  # active work is not expired before TAKEN_MAX
     age = time.time() - task.get("sent", 0)
     return age < {"sent": task.get("take_by", TAKE_BY), "taken": DONE_BY}.get(task.get("state"), 0)
 
@@ -333,8 +338,8 @@ def all_tasks(lock=True):
             task = read(path)
             chat = named(task.get("session", ""))
             idle_at = task.get("last_turn_at", task.get("taken", now))
-            if (task.get("state") == "taken" and not turning(chat) and now - idle_at >= IDLE
-                    and not background_running(chat)):
+            if task.get("state") == "taken" and (now - task.get("taken", now) >= TAKEN_MAX or
+                    not turning(chat) and now - idle_at >= IDLE and not background_running(chat)):
                 current = read(path)  # re-read under the lock before expiring it
                 if current.get("state") == "taken":
                     task = dict(current, state="stopped", stopped_at=now)
@@ -361,7 +366,7 @@ def open_tasks(lock=True):
 def used_at(chat):
     """When this chat was last used: the later of its naming and the newest line of its transcript."""
     times = [0]
-    for path in (STATE / "windows" / f"{chat.get('name')}.json", Path(chat.get("transcript") or "/")):
+    for path in (STATE / "windows" / f"{chat.get('name')}.json", Path(chat.get("transcript") or "/"), Path(chat.get("log") or "/")):
         try:
             times.append(path.stat().st_mtime if path.is_file() else 0)
         except OSError:
@@ -483,8 +488,8 @@ def no_name(session, by, what):
 
 
 def turning(chat):
-    """A registered turn stays live until its Stop hook ends it."""
-    return bool(chat.get("turn"))
+    """A turn stays live until its Stop hook ends it, or until the chat shows no activity for ACTIVE seconds."""
+    return bool(chat.get("turn")) and time.time() - used_at(chat) < ACTIVE
 
 
 def live(chat):
@@ -680,7 +685,8 @@ def reply(task):
         return f"answered {found['name']} {task}\n{found['answer']}", 0
     if found["state"] == "stopped":
         stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(found.get("stopped_at") or found.get("last_turn_at") or found.get("taken") or found.get("sent") or time.time()))
-        return f"stopped {found['name']} {task} at={stamp}\nTask stopped after five idle minutes. Last words:\n{found.get('last_words') or '(none)'}", 0
+        why = "24 hours" if found.get("stopped_at", 0) - found.get("taken", 0) >= TAKEN_MAX else "five idle minutes"
+        return f"stopped {found['name']} {task} at={stamp}\nTask stopped after {why}. Last words:\n{found.get('last_words') or '(none)'}", 0
     if found["state"] == "taken" and found.get("last_words") is not None and is_open(found):
         state = "working" if turning(named(found.get("session", ""))) else "ended"
         stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(found.get("last_turn_at") or time.time()))
@@ -719,7 +725,8 @@ def hook(kind, event, me):
     if what in ("UserPromptSubmit", "Stop"):
         with locked():
             if chat := named(session):
-                write(STATE / "windows" / f"{chat['name']}.json", dict(chat, turn=what == "UserPromptSubmit", last_turn_at=time.time()))
+                write(STATE / "windows" / f"{chat['name']}.json", dict(chat, turn=what == "UserPromptSubmit", last_turn_at=time.time(),
+                                                                       log=str(event.get("transcript_path") or chat.get("log", ""))))
         if what == "UserPromptSubmit":
             with locked():
                 for path in (STATE / "tasks").glob("*.json"):
@@ -754,6 +761,7 @@ def hook(kind, event, me):
                                                            "began": ps("lstart", host), "program": ps("comm", host),
                                                            "orca": orca.group(1) if place == "orca" else "",
                                                            "transcript": str(event.get("transcript_path") or "") if app else "",
+                                                           "log": str(event.get("transcript_path") or ""),
                                                            "turn": what == "UserPromptSubmit"})
                 if name == "app-cc1":  # the chat that `reset` opens again when the app closed it
                     write(STATE / "app-cc1-last.json", {"session": session, "cwd": str(event.get("cwd") or "")})

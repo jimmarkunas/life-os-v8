@@ -10,6 +10,7 @@ from pathlib import Path
 
 STATE = Path.home() / ".lifeos" / "v8"
 MAX_SECONDS = 4 * 60 * 60
+STOP_TIMEOUT = 5
 
 
 def command(pid):
@@ -41,11 +42,16 @@ def _stop(pid):
         return True
     try:
         os.kill(pid, signal.SIGTERM)
-        return True
     except ProcessLookupError:
         return True
     except OSError:
         return False
+    deadline = time.monotonic() + STOP_TIMEOUT
+    while time.monotonic() < deadline:
+        if command(pid) != "/usr/bin/caffeinate":
+            return True
+        time.sleep(0.05)
+    return command(pid) != "/usr/bin/caffeinate"
 
 
 def sync(tasks, now=None):

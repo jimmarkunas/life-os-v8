@@ -19,13 +19,15 @@ Part of the [Production Contract](../production-contract.md). **DRAFT. Not in fo
 
 **Qualification** (every lane)
 - Fit 72 or more admits, if every other check passes. 60 to 71 is Review. Below 60 is excluded. Below 68 with a second open question is excluded.
-- **Exceptions, never excluded for low Fit:** a keep-list role below 72 is Review. A job read only from its title or listing page is Review at best, also below 60. A short posting on an employer's Greenhouse, Lever or Ashby board, or a Scale-Up sponsor's own board, is admitted at Fit 60 or more if every other check passes, and is Review below 60.
+- **Exceptions to the Fit scores only; every other check still applies:** a keep-list role below 72 is Review. A job read only from its title or listing page is Review at best, also below 60. A short posting on an employer's Greenhouse, Lever or Ashby board, or a Scale-Up sponsor's own board, is admitted at Fit 60 or more if every other check passes, and is Review below 60.
 - Provider scores count for nothing. Re-qualify when Fit changes. A target company never changes the floor.
 - Explicit posted pay below the floor is excluded: US Remote $75,000; Scale-Up £40,000; Skilled Worker £65,000. Missing pay is allowed.
 - A known market that is not the lane's is excluded. A closed vacancy is excluded.
 - **US Remote:** remote is assumed (shown as `remote assumed`) unless the employer requires hybrid or office attendance. A job from an employer's own board also needs a US place or statement, else Review.
 - **Both UK lanes:** London or UK-wide remote counts; no stated place is Review. Scale-Up excludes any other stated place. For Skilled Worker another place is Review unless V7's code names it as outside.
-- **Admission age:** US Remote 14 days, Scale-Up 30, Skilled Worker 14. A job with no posting date is judged by the date V7 first saw it (`LANES.md` still says Review for US Remote and Skilled Worker; the code does not do that). An employer-board job dated older than the limit is excluded from US Remote and Scale-Up. An email's arrival date never stands in for the posting date.
+- **Admission age:** US Remote 14 days, Scale-Up 30, Skilled Worker 14; older is excluded. With no posting date, the date V7 first saw the job counts. (`LANES.md` differs on undated jobs; the code is followed.)
+  - **Employer's own board:** the same limits in US Remote and Scale-Up; no age limit in Skilled Worker.
+  - **Newsletter jobs:** the age stated on the job card plus the days since the email arrived.
 - Scale-Up needs positive route evidence; membership of its curated sponsor list counts. Skilled Worker needs the actual employer on the sponsor register; vacancy silence does not override the list; a recruiter's own licence never qualifies an unknown client; an unresolved employer or unloaded register is Review.
 - A vacancy valid for both UK routes is one job shown under Scale-Up, with both routes kept. Each new vacancy has exactly one visible lane, never duplicated across pages.
 - Review and excluded jobs keep the exact reason. Safe identity lets a job be stored before final enrichment. A source or accounting failure is DEGRADED, never zero.

@@ -2,6 +2,12 @@
 
 **DRAFT. Not in force.** Until Jim approves this text, the contract in force is [life-os-v7 `docs/life-os-production-contract.md`](https://github.com/jimmarkunas/life-os-v7/blob/main/docs/life-os-production-contract.md) with its seven parts. Once approved, this file is the only copy.
 
+| Version | Status | Approval | Replaces |
+| --- | --- | --- | --- |
+| V8 1.0 | Draft | none yet; Jim's yes and the exact commit go on LOS8-33 | V7 v2.15.30 |
+
+**Approving this text turns nothing on.** It decides which rules count. Moving a job, a release, a login, a schedule and archiving V7 each still need their own yes.
+
 Timezone: America/Chicago (CT). Owner: Jim, the single scheduling authority through this contract. Agent rules (identity, Jira, merges, deploys, approvals, privacy) are in [AGENTS.md](../AGENTS.md) and are not repeated here.
 
 ## 1. V8 and V7
@@ -9,7 +15,7 @@ Timezone: America/Chicago (CT). Owner: Jim, the single scheduling authority thro
 - **V8 (this repository) is the source of truth.** A rule changes here, and only on Jim's explicit current instruction.
 - **V7 ([life-os-v7](https://github.com/jimmarkunas/life-os-v7)) still runs everything below that has not moved:** the scheduled GitHub jobs, the Oracle gateway and timers, the Mac helpers and every life app. Its code and [decision log](https://github.com/jimmarkunas/life-os-v7/blob/main/docs/DECISIONS.md) govern how a feature behaves until that feature moves.
 - A feature moves one at a time. The old job goes off before the new one goes on, so only one ever writes. Moving a feature changes no schedule, writer or grant by itself.
-- V7 becomes read only at the end, after every job has a V8 owner and one verified run. **It is never deleted.** life-os-v2 and life-os-automation are read only history; nothing in them runs.
+- Files linked here in V7 (schedules, lane rules, release rule) move with their feature, and the link changes then. V7 becomes read only at the end, when every job has a V8 owner and one verified run and **V8 runs with nothing from V7**. **It is never deleted.** life-os-v2 and life-os-automation are read only history; nothing in them runs.
 - No V7 feature is dropped, and automatic job finding is kept. The one exception is seven Jira pieces, archived (see Jira).
 - V7's supporting specifications may be read for their feature. **If one conflicts with this contract, this contract wins.** One that cannot be read degrades only its feature. Older contract versions are never needed to run anything.
 
@@ -55,9 +61,10 @@ Timezone: America/Chicago (CT). Owner: Jim, the single scheduling authority thro
 
 ## 4. Schedules and approvals
 
-Schedules stay exactly as they are. The list, with hosts, times and late limits, is [`scheduled_jobs.json`](https://github.com/jimmarkunas/life-os-v7/blob/main/lifeos/platform/scheduled_jobs.json). Also approved and not in that file: branch hygiene after the weekly safety check, the Weekly Review (first run at or after Friday 10 PM), the Buzz gateway watch (Oracle, every 5 minutes), and on the Mac the contacts push (6:20 AM) and worktree cleanup (3:17 AM).
+Schedules stay exactly as they are. The list, with hosts, times and late limits, is [`scheduled_jobs.json`](https://github.com/jimmarkunas/life-os-v7/blob/main/lifeos/platform/scheduled_jobs.json). Also approved and not in that file: the Buzz gateway watch (Oracle, every 5 minutes).
 
 **Rules**
+- **Approved work needs no second yes.** Agents continue it and hand it to each other on their own, and approved fixed jobs keep running. A new recurring AI session, new schedule, spending or wider access needs Jim's yes.
 - A new or changed schedule needs Jim's approval here, one at a time. Schedules already configured stay authorized. Cadences floated as ideas are not approved. Each workload runs on its own trigger and need not wait for unrelated ones. While the stability freeze (LIFE-686) is active, a new or changed schedule also needs its named exception.
 - The approval records: owner; workflow and trigger; CT and daylight-saving meaning; producers, consumers and freshness targets; resource and provider budgets, shared quotas and contention; exactly one writer (a read-only job needs no write permission); retry bounds; checkpoints covering missed, duplicate and late starts; receipts for complete, degraded and incomplete runs with run ID, commit and read-back; natural-run evidence; rollback; owner test; and a measured safe pilot.
 - No second scheduler service, helper schedule, shadow monitor, extra watchdog, retry task, dispatcher, duplicate workflow family or new datastore.

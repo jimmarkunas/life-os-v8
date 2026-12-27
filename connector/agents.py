@@ -11,7 +11,8 @@
   agents.py wait                              a Claude chat's own background hook (not in Orca): sleeps until a task comes, then wakes it
 
 A task goes sent -> taken -> answered, and only the chat moves it: it takes the task itself, and it answers by ending its message
-with [done TASK]. A turn that ends without that is "stopped": the chat and the ticket are free, and a later [done TASK] still counts.
+with [done TASK]. An unmarked turn keeps its last words and can be continued; an idle task is stopped after five minutes, and any
+taken task after 24 hours.
 A text with the line "Reply to: VSC-CC1" gets its answer handed to that chat, which wakes up with it. Only documented features are used: hooks (both), asyncRewake (Claude), `codex queue` (Codex) and `orca agent send` (Orca).
 Names (Jim, Dec 24 2026). A VS Code window has one Claude and one Codex, and both have that window's number: VSC-CC2 and VSC-CX2 are the second window.
 Orca has as many as the work needs: ORCA-CC1, ORCA-CC2, ORCA-CX1 ... The Claude Mac app has two: APP-CC1 and APP-CC2. A closed chat's number is used again,
@@ -21,9 +22,11 @@ A task for a closed Orca name goes to the newest finished chat in that name's ow
 with the task as its first message. "codex" or "claude" is any idle chat, or a new one."""
 
 import fcntl
+from contextlib import nullcontext
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -49,7 +52,7 @@ TICKET = re.compile(r"[A-Z][A-Z0-9]{1,9}-[0-9]{1,6}")
 GIVEN = re.compile(r"\(task (" + TASK.pattern + r"), ")
 START_BY = 20  # seconds the gateway has for its answer, less a margin
 REPLY_TO = re.compile(r"^Reply to: (" + NAME.pattern + r")[ .]*$", re.IGNORECASE | re.MULTILINE)
-MARK = re.compile(r"(.*)\[done\b ?([^\]\n]*)\][\s`*.]*", re.DOTALL)  # counts only as the very last words
+MARK = re.compile(r"\*{0,2}\[done\b ?([^\]\n]*)\]\*{0,2}")
 TAKE_BY = 600  # seconds a chat has to take a task; later it is refused, so a chat opened again tomorrow never runs an old one
 TWICE = 3  # seconds in which a second hook for the same prompt is the same delivery
 DONE_BY = 7200  # seconds a taken task holds its chat and ticket
@@ -57,6 +60,10 @@ TEXT_MAX = 9000  # Buzz sends at most 8,000, and `gateway` puts a line in front
 KEEP = 7 * 86400  # seconds a finished task stays readable
 AWAKE_MAX = 4 * 60 * 60
 AWAKE_STOP = 5
+IDLE = 5 * 60
+ACTIVE = 60 * 60  # a turn flag counts this long after the chat's last activity: a turn stopped by hand sends no Stop event
+TAKEN_MAX = 24 * 60 * 60  # no taken task holds its chat and ticket longer than this
+APP_NAME_HOLD = 60 * 60
 _awake_allowed = True
 
 
@@ -214,7 +221,7 @@ def vs_window(pid):
 def pick(place, kind, session, host, folder, replace=True):
     """The name for a chat that opens now, or "". Call it with the lock held. Without `replace` an app chat gets only a free name."""
     stem, others = STEMS[place, kind], {chat["name"]: chat for chat in chats() if chat["session"] != session and live(chat)}
-    busy = {task["name"] for task in open_tasks() if task["session"] != session}
+    busy = {task["name"] for task in open_tasks(lock=False) if task["session"] != session}
     same = [name for name in others if spot(name)[0] == place]
     if place == "vscode":
         same = [name for name in same if vs_window(others[name]["pid"])]  # a program can outlive its window for a moment
@@ -232,12 +239,15 @@ def pick(place, kind, session, host, folder, replace=True):
     used, mine = {number(name) for name in same}, named(session).get("name", "")
     if spot(mine) == (place, kind) and number(mine) not in used:
         return mine
+    if place == "claude-app" and any(not live(chat) and time.time() - (chat.get("ended_at") or 0) < APP_NAME_HOLD
+                                     for chat in chats() if spot(chat["name"]) == (place, kind)):
+        return ""
     free = next(n for n in range(1, 101) if n not in used)
     if place == "claude-app" and free > APP_CHATS and not replace:
         return ""
     if place == "claude-app" and free > APP_CHATS:
         # The app keeps old chats running unseen, so the two names go to the chats in use. APP-CC1 first: it is always on the left.
-        waits = {task.get("reply_session") for task in open_tasks()}  # its answer is still to come
+        waits = {task.get("reply_session") for task in open_tasks(lock=False)}  # its answer is still to come
         idle = [name for name in same if name not in busy and others[name]["session"] not in waits and not turning(others[name])]
         seen, first, last = on_screen({others[name]["session"] for name in idle}), f"{stem}1", f"{stem}{APP_CHATS}"
         unused = {name: time.time() - max(used_at(others[name]), seen.get(others[name]["session"], 0)) for name in idle}
@@ -264,28 +274,99 @@ def task_path(task):
 
 
 def is_open(task):
+    if task.get("state") == "taken" and time.time() - task.get("taken", 0) >= TAKEN_MAX:
+        return False
     if (task.get("state") == "taken" and not task.get("answer_to") and task.get("pid")
             and not live(task) and not live(named(task.get("session", "")))):
         return False
     chat = named(task.get("session", "")) if task.get("state") == "taken" else {}
     if chat.get("transcript") and not turning(chat) and time.time() - task.get("taken", 0) > WAKE_BY and used_at(chat) < task.get("taken", 0):
         return False  # the chat never woke for it
+    if task.get("state") == "taken" and (turning(chat) or background_running(chat)):
+        return True  # active work is not expired before TAKEN_MAX
     age = time.time() - task.get("sent", 0)
     return age < {"sent": task.get("take_by", TAKE_BY), "taken": DONE_BY}.get(task.get("state"), 0)
 
 
-def all_tasks():
-    return list(map(read, sorted((STATE / "tasks").glob("*.json"))))
+def background_running(chat, me=0):
+    """Only command processes count; persistent model, host and MCP helpers do not."""
+    if not chat.get("pid"):
+        return False
+    try:
+        done = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True, timeout=2, check=False)
+        output = done.stdout if isinstance(done.stdout, str) else ""
+        rows = {}
+        for line in output.splitlines():
+            bits = line.strip().split(None, 2)
+            if len(bits) < 3 or not bits[0].isdigit() or not bits[1].isdigit():
+                continue
+            rows[int(bits[0])] = (int(bits[1]), bits[2])
+        ignore = {pid for pid, _ in parents(me)} if me else set()
+        active = [int(chat["pid"])]
+        while active:
+            pid = active.pop()
+            for child, (ppid, command_line) in rows.items():
+                if ppid != pid:
+                    continue
+                active.append(child)
+                lower = command_line.lower()
+                if child in ignore or not command_line or re.search(r"(?:v8_agents\.py|agents\.py) (?:hook|wait)|/bin/ps", lower):
+                    continue
+                if re.search(r"(?:mcp|modelcontextprotocol|node_repl|codex-code-mode-host|orca-provider-exec|code helper)", lower):
+                    continue
+                try:
+                    argv = shlex.split(command_line)
+                except ValueError:
+                    return True
+                if not argv:
+                    continue
+                command = Path(argv[0]).name.lower()
+                if command in ("zsh", "bash", "sh", "fish"):
+                    if "-c" in argv or any(arg not in ("-l", "-i", "-s", "-f") and not arg.startswith("-") for arg in argv[1:]):
+                        return True
+                    continue
+                return True  # unknown child: keep the task open
+        return False
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return True
 
 
-def open_tasks():
-    return [t for t in all_tasks() if is_open(t) and not t.get("answer_to")]  # an answer on its way back is nobody's job
+def all_tasks(lock=True):
+    tasks, now, stopped = [], time.time(), []
+    with locked() if lock else nullcontext():
+        for path in sorted((STATE / "tasks").glob("*.json")):
+            task = read(path)
+            chat = named(task.get("session", ""))
+            idle_at = task.get("last_turn_at", task.get("taken", now))
+            if task.get("state") == "taken" and (now - task.get("taken", now) >= TAKEN_MAX or
+                    not turning(chat) and now - idle_at >= IDLE and not background_running(chat)):
+                current = read(path)  # re-read under the lock before expiring it
+                if current.get("state") == "taken":
+                    task = dict(current, state="stopped", stopped_at=now)
+                    write(path, task)
+                    if task.get("reply_to"):
+                        stopped.append(task)
+                else:
+                    task = current
+            if task.get("state") == "stopped" and task.get("reply_to") and task not in stopped:
+                stopped.append(task)
+            tasks.append(task)
+    if lock:
+        for task in stopped:
+            send_back(task, f"{task['name'].upper()} stopped task {task['task']} at "
+                      f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(task['stopped_at']))}. Last words:\n\n"
+                      f"{task.get('last_words') or '(none)'}")
+    return tasks
+
+
+def open_tasks(lock=True):
+    return [t for t in all_tasks(lock) if is_open(t) and not t.get("answer_to")]  # an answer on its way back is nobody's job
 
 
 def used_at(chat):
     """When this chat was last used: the later of its naming and the newest line of its transcript."""
     times = [0]
-    for path in (STATE / "windows" / f"{chat.get('name')}.json", Path(chat.get("transcript") or "/")):
+    for path in (STATE / "windows" / f"{chat.get('name')}.json", Path(chat.get("transcript") or "/"), Path(chat.get("log") or "/")):
         try:
             times.append(path.stat().st_mtime if path.is_file() else 0)
         except OSError:
@@ -407,8 +488,8 @@ def no_name(session, by, what):
 
 
 def turning(chat):
-    """Is a turn of this app chat running? A turn that Jim stops by hand has no Stop event, so an hour of silence ends it too."""
-    return bool(chat.get("turn")) and time.time() - used_at(chat) < 3600
+    """A turn stays live until its Stop hook ends it, or until the chat shows no activity for ACTIVE seconds."""
+    return bool(chat.get("turn")) and time.time() - used_at(chat) < ACTIVE
 
 
 def live(chat):
@@ -535,7 +616,8 @@ def send_back(task, said):
     chat = named(task.get("reply_session", ""))  # that very chat, whatever its name is now: a name can pass to another chat
     if not live(chat):
         return  # the answer stays readable with `reply`
-    record = {"task": f"{task['task'][:90]}-{task['state']}", "ticket": task["ticket"], "name": chat["name"], "session": chat["session"],
+    suffix = f"{task['state']}-{task.get('turns', 0)}" if task["state"] == "taken" else task["state"]
+    record = {"task": f"{task['task'][:80]}-{suffix}", "ticket": task["ticket"], "name": chat["name"], "session": chat["session"],
               "text": said[:TEXT_MAX], "sent": time.time(), "state": "sent", "take_by": DONE_BY, "answer_to": task["task"]}
     with locked():  # the same event may run two hooks at once
         if task_path(record["task"]).exists():
@@ -556,7 +638,7 @@ def send(name, task, ticket, text):
             return f"refused not_open {name}", 3
         if task_path(task).exists():
             return f"refused duplicate {task}", 6
-        for other in open_tasks():
+        for other in open_tasks(lock=False):
             if other["name"] == name:
                 return f"refused busy {name} {other['task']}", 4
             if other["ticket"] == ticket and other["name"] != asked_by:  # the owner may ask the other agent for help
@@ -568,7 +650,9 @@ def send(name, task, ticket, text):
             if time.time() - old.stat().st_mtime > KEEP:
                 old.unlink()
     if not (deliver(chat, record) if opened else start(record)):
-        task_path(task).unlink()  # nothing arrived: the same id may be sent again
+        with locked():
+            if read(task_path(task)).get("state") == "sent":
+                task_path(task).unlink()  # nothing arrived: the same id may be sent again
         return f"refused not_delivered {name}", 7
     return f"sent {name} {task}", 0
 
@@ -578,26 +662,56 @@ def take(task, session):
     with locked():
         found = read(task_path(task))
         if session and found.get("session") == session and time.time() - found.get("taken", 0) < TWICE:
+            write(task_path(task), dict(found, prompted_by_task=True))
             return found  # Codex runs the user's hook and a repository's own copy of it for one prompt
         if found.get("state") != "sent" or not is_open(found):
             return {}
         if found["session"] != session and (found["session"] or named(session).get("name") != found["name"]):
             return {}  # a task that started its chat has no session yet: it is for the new chat with that name
         chat = named(session)
+        now = time.time()
         write(task_path(task), dict(found, session=session, pid=chat.get("pid", found.get("pid", "")),
                                     began=chat.get("began", found.get("began", "")),
-                                    state="given" if found.get("answer_to") else "taken", taken=time.time()))
+                                    state="given" if found.get("answer_to") else "taken", taken=now, last_turn_at=now,
+                                    prompted_by_task=True))
         return found
 
 
 def reply(task):
-    found = read(task_path(task)) if TASK.fullmatch(task) else {}
+    found = next((one for one in all_tasks() if one.get("task") == task), {}) if TASK.fullmatch(task) else {}
     if not found:
         return "refused no_such_task", 8
     if found["state"] == "answered":
         return f"answered {found['name']} {task}\n{found['answer']}", 0
+    if found["state"] == "stopped":
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(found.get("stopped_at") or found.get("last_turn_at") or found.get("taken") or found.get("sent") or time.time()))
+        why = "24 hours" if found.get("stopped_at", 0) - found.get("taken", 0) >= TAKEN_MAX else "five idle minutes"
+        return f"stopped {found['name']} {task} at={stamp}\nTask stopped after {why}. Last words:\n{found.get('last_words') or '(none)'}", 0
+    if found["state"] == "taken" and found.get("last_words") is not None and is_open(found):
+        state = "working" if turning(named(found.get("session", ""))) else "ended"
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(found.get("last_turn_at") or time.time()))
+        return f"{state} {found['name']} {task}\nTurn ended without the closing mark at={stamp}; last words:\n{found['last_words']}", 0
     late = {"sent": "never_taken", "taken": "no_answer", "stopped": "stopped", "given": "given"}[found["state"]]
-    return f"{found['state'] if is_open(found) else late} {found['name']} {task}", 0
+    state = found["state"] if is_open(found) else late
+    return (f"{state} {found['name']} {task}\nTask was never taken before its deadline." if state == "never_taken"
+            else f"{state} {found['name']} {task}"), 0
+
+
+def closing_marks(said):
+    """Standalone closing marks outside quotes and code in the final assistant message."""
+    marks, lines, fenced, previous = [], said.splitlines(), False, -1
+    for i, line in enumerate(lines):
+        if re.match(r"^\s*(`{3,}|~{3,})", line):
+            fenced = not fenced
+            continue
+        if fenced or re.match(r"^\s*>", line) or "`" in line:
+            continue
+        found = MARK.fullmatch(line.strip())
+        if found:
+            answer = "\n".join(lines[previous + 1:i]).rstrip("`* \t\r\n")
+            marks.append((i, found.group(1).strip(), answer))
+            previous = i
+    return marks
 
 
 def hook(kind, event, me):
@@ -607,11 +721,19 @@ def hook(kind, event, me):
         return None
     desktop = kind == "claude" and os.environ.get("CLAUDE_CODE_ENTRYPOINT") == "claude-desktop"
     app = desktop and not os.environ.get("ORCA_AGENT_SESSION_ID")
-    if app and what in ("UserPromptSubmit", "Stop"):
+    given = what == "UserPromptSubmit" and GIVEN.match(str(event.get("prompt") or ""))
+    if what in ("UserPromptSubmit", "Stop"):
         with locked():
             if chat := named(session):
-                write(STATE / "windows" / f"{chat['name']}.json", dict(chat, turn=what == "UserPromptSubmit"))
-    given = what == "UserPromptSubmit" and GIVEN.match(str(event.get("prompt") or ""))
+                write(STATE / "windows" / f"{chat['name']}.json", dict(chat, turn=what == "UserPromptSubmit", last_turn_at=time.time(),
+                                                                       log=str(event.get("transcript_path") or chat.get("log", ""))))
+        if what == "UserPromptSubmit":
+            with locked():
+                for path in (STATE / "tasks").glob("*.json"):
+                    task = read(path)
+                    if task.get("session") == session and task.get("state") == "taken":
+                        write(path, dict(task, asked_continue=False, last_turn_at=time.time(),
+                                         prompted_by_task=False))
     by = starter(session) if app and what in ("SessionStart", "UserPromptSubmit") else ""
     # An app chat is a helper, lost its name or none was free; an Orca chat was handed a task after its program ended or was started again.
     nameless = app and (by or not named(session)) or given and os.environ.get("ORCA_AGENT_SESSION_ID") and not live(named(session))
@@ -633,14 +755,13 @@ def hook(kind, event, me):
                 if app:
                     told = no_name(session, by, "" if name else what)
                 if not name:
-                    if app:
-                        unname(session)
                     return told
                 unname(session, keep=name)  # Orca and VS Code can open the same Codex thread: it has only its newest name
                 write(STATE / "windows" / f"{name}.json", {"name": name, "kind": kind, "session": session, "pid": host,
                                                            "began": ps("lstart", host), "program": ps("comm", host),
                                                            "orca": orca.group(1) if place == "orca" else "",
                                                            "transcript": str(event.get("transcript_path") or "") if app else "",
+                                                           "log": str(event.get("transcript_path") or ""),
                                                            "turn": what == "UserPromptSubmit"})
                 if name == "app-cc1":  # the chat that `reset` opens again when the app closed it
                     write(STATE / "app-cc1-last.json", {"session": session, "cwd": str(event.get("cwd") or "")})
@@ -651,33 +772,58 @@ def hook(kind, event, me):
             return {"decision": "block", "reason": f"Task {given.group(1)} is unknown, too old, or was already taken."}
     elif what == "Stop":
         said = str(event.get("last_assistant_message") or "")
-        marked = MARK.fullmatch(said)
-        marked_id = marked.group(2).strip() if marked else ""
-        for task in all_tasks():
-            if task.get("session") != session or task["state"] not in ("taken", "stopped"):
-                continue
-            # A mistyped id still closes the chat's one open task; the id of another task never does.
-            typo = marked and task["state"] == "taken" and is_open(task) and not (TASK.fullmatch(marked_id) and task_path(marked_id).exists())
-            ended = marked if marked and marked_id == task["task"] or typo else None
-            # A Claude chat may be handed the task during another turn, so the first turn to end may not be the one that got it.
-            turns = task.get("turns", 0) + 1
-            new = {"state": "stopped" if kind == "codex" or turns > 1 else "taken", "turns": turns}
-            if ended:
-                new = {"state": "answered", "answer": ended.group(1).rstrip("`* \t\r\n")[:TEXT_MAX]}
-            changed, task = new["state"] != task["state"], dict(task, **new)
-            write(task_path(task["task"]), task)
-            if changed and task.get("reply_to"):
-                send_back(task, f"{task['name'].upper()} answered your task {task['task']}:\n\n{task['answer']}" if ended else
-                          f"{task['name'].upper()} ended its turn on your task {task['task']} without finishing it. If it finishes later, you get the answer. "
-                          f"Its last words:\n\n{said or '(none)'}")
-    elif what == "SessionEnd" and named(session).get("pid") in [pid for pid, _ in parents(me)]:  # the same thread may be open elsewhere by now
-        for task in all_tasks():
-            if task.get("session") == session and task.get("state") == "taken" and is_open(task):
-                task = dict(task, state="stopped", turns=1)
-                write(task_path(task["task"]), task)
+        marks = closing_marks(said)
+        block, notices = [], []
+        with locked():
+            records = [(path, read(path)) for path in sorted((STATE / "tasks").glob("*.json"))]
+            for path, task in records:
+                if task.get("session") != session or task.get("state") not in ("taken", "stopped"):
+                    continue
+                mark = next((one for one in marks if one[1] == task["task"]), None)
+                if not mark and (task["state"] == "stopped" or not is_open(task)):
+                    continue
+                ended = mark
+                turn_words = said if not marks or ended else "Turn ended without a closing mark for this task."
+                new = dict(task, turns=task.get("turns", 0) + 1, last_words=turn_words,
+                           last_turn_at=time.time(), prompted_by_task=False)
+                if ended:
+                    new.update(state="answered", answer=ended[2][:TEXT_MAX], last_words=None)
+                elif (not task.get("asked_continue") and task.get("prompted_by_task")
+                      and not background_running(named(session), me) and not (app and starter(session) in (None, ""))):
+                    new["asked_continue"] = True
+                    block.append(task["task"])
+                write(path, new)
                 if task.get("reply_to"):
-                    send_back(task, f"{task['name'].upper()} ended its turn on your task {task['task']} without finishing it. If it finishes later, you get the answer.")
-        unname(session)
+                    notice = (f"{task['name'].upper()} answered your task {task['task']}:\n\n{new['answer']}" if ended else
+                              f"{task['name'].upper()} ended its turn on your task {task['task']} without finishing it. "
+                              f"If it finishes later, you get the answer. Its last words:\n\n{turn_words or '(none)'}")
+                    notices.append((new, notice))
+            if block and (chat := named(session)):
+                write(STATE / "windows" / f"{chat['name']}.json", dict(chat, turn=True, last_turn_at=time.time()))
+        for task, notice in notices:
+            send_back(task, notice)
+        if block:
+            return {"decision": "block", "reason": "Continue the open task, or close it with its [done TASK] mark: " + ", ".join(block)}
+    elif what == "SessionEnd" and named(session).get("pid") in [pid for pid, _ in parents(me)]:  # the same thread may be open elsewhere by now
+        stopped = []
+        with locked():
+            for path in sorted((STATE / "tasks").glob("*.json")):
+                task = read(path)
+                if task.get("session") == session and task.get("state") == "taken" and is_open(task):
+                    task = dict(task, state="stopped", turns=task.get("turns", 0) + 1, stopped_at=time.time())
+                    write(path, task)
+                    if task.get("reply_to"):
+                        stopped.append(task)
+        for task in stopped:
+            send_back(task, f"{task['name'].upper()} stopped task {task['task']} at "
+                      f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(task['stopped_at']))}. Last words:\n\n"
+                      f"{task.get('last_words') or '(none)'}")
+        if spot(named(session).get("name", ""))[0] == "claude-app":
+            with locked():
+                if chat := named(session):
+                    write(STATE / "windows" / f"{chat['name']}.json", dict(chat, turn=False, ended_at=time.time()))
+        else:
+            unname(session)
     return told
 
 
@@ -779,8 +925,13 @@ def gateway(command, text):
         return row if name in rows() else f"none_live {name}", 0
     if verb == "reply" and len(words) in (2, 3):
         said = reply(words[1])[0]
-        state = {"answered": "replied", "sent": "working", "taken": "working", "refused": "dispatch_not_found"}.get(said.split()[0], "no_reply_yet")
-        return f"{row}\nreply_state={state}" + ("\nat=-\n" + said.split("\n", 1)[1] if state == "replied" else ""), 0
+        state = {"answered": "replied", "stopped": "replied", "never_taken": "replied",
+                 "sent": "working", "taken": "working", "working": "working", "ended": "working",
+                 "refused": "dispatch_not_found"}.get(said.split()[0], "no_reply_yet")
+        body = said if said.startswith("never_taken ") else said.split("\n", 1)[1] if "\n" in said else ""
+        parts = said.split()
+        at = parts[3][3:] if state == "replied" and parts[0] == "stopped" and len(parts) > 3 and parts[3].startswith("at=") else "-"
+        return f"{row}\nreply_state={state}" + (f"\nat={at}\n{body}" if state == "replied" else ""), 0
     return "refused bad_request", 2
 
 

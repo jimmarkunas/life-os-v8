@@ -184,6 +184,9 @@ class Connector(unittest.TestCase):
         connector_helper = "100 1 /Applications/CodeHelper\n101 100 /usr/bin/python3 /pkg/lifeos_concord_stdio.py\n"
         with mock.patch.object(agents.subprocess, "run", return_value=mock.Mock(stdout=connector_helper)):
             self.assertFalse(agents.background_running({"pid": 100}))
+        lookalike = "100 1 /Applications/CodeHelper\n101 100 /usr/bin/python3 /pkg/lifeos_concord_stdio.py.backup\n"
+        with mock.patch.object(agents.subprocess, "run", return_value=mock.Mock(stdout=lookalike)):
+            self.assertTrue(agents.background_running({"pid": 100}))
         active = "100 1 /Applications/CodeHelper\n101 100 /bin/zsh -c pytest\n102 101 /usr/bin/pytest\n"
         with mock.patch.object(agents.subprocess, "run", return_value=mock.Mock(stdout=active)):
             self.assertTrue(agents.background_running({"pid": 100}))

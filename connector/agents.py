@@ -312,13 +312,15 @@ def background_running(chat, me=0):
                 lower = command_line.lower()
                 if child in ignore or not command_line or re.search(r"(?:v8_agents\.py|agents\.py) (?:hook|wait)|/bin/ps", lower):
                     continue
-                if re.search(r"(?:mcp|modelcontextprotocol|node_repl|codex-code-mode-host|orca-provider-exec|code helper|lifeos_concord_stdio\.py)", lower):
+                if re.search(r"(?:mcp|modelcontextprotocol|node_repl|codex-code-mode-host|orca-provider-exec|code helper)", lower):
                     continue
                 try:
                     argv = shlex.split(command_line)
                 except ValueError:
                     return True
                 if not argv:
+                    continue
+                if any(Path(arg).name == "lifeos_concord_stdio.py" for arg in argv[1:]):
                     continue
                 command = Path(argv[0]).name.lower()
                 if command in ("zsh", "bash", "sh", "fish"):

@@ -60,6 +60,7 @@ KEEP = 7 * 86400  # seconds a finished task stays readable
 AWAKE_MAX = 4 * 60 * 60
 AWAKE_STOP = 5
 IDLE = 5 * 60
+APP_NAME_HOLD = 60 * 60
 _awake_allowed = True
 
 
@@ -235,6 +236,9 @@ def pick(place, kind, session, host, folder, replace=True):
     used, mine = {number(name) for name in same}, named(session).get("name", "")
     if spot(mine) == (place, kind) and number(mine) not in used:
         return mine
+    if place == "claude-app" and any(not live(chat) and time.time() - (chat.get("ended_at") or 0) < APP_NAME_HOLD
+                                     for chat in chats() if spot(chat["name"]) == (place, kind)):
+        return ""
     free = next(n for n in range(1, 101) if n not in used)
     if place == "claude-app" and free > APP_CHATS and not replace:
         return ""
@@ -744,8 +748,6 @@ def hook(kind, event, me):
                 if app:
                     told = no_name(session, by, "" if name else what)
                 if not name:
-                    if app:
-                        unname(session)
                     return told
                 unname(session, keep=name)  # Orca and VS Code can open the same Codex thread: it has only its newest name
                 write(STATE / "windows" / f"{name}.json", {"name": name, "kind": kind, "session": session, "pid": host,
@@ -766,17 +768,13 @@ def hook(kind, event, me):
         block, notices = [], []
         with locked():
             records = [(path, read(path)) for path in sorted((STATE / "tasks").glob("*.json"))]
-            open_ids = [task["task"] for _, task in records if task.get("session") == session
-                        and task.get("state") == "taken" and is_open(task)]
             for path, task in records:
                 if task.get("session") != session or task.get("state") not in ("taken", "stopped"):
                     continue
                 mark = next((one for one in marks if one[1] == task["task"]), None)
                 if not mark and (task["state"] == "stopped" or not is_open(task)):
                     continue
-                typo = len(marks) == len(open_ids) == 1 and not mark and task["task"] == open_ids[0]
-                typo = typo and not (TASK.fullmatch(marks[0][1]) and task_path(marks[0][1]).exists())
-                ended = marks[0] if typo else mark
+                ended = mark
                 turn_words = said if not marks or ended else "Turn ended without a closing mark for this task."
                 new = dict(task, turns=task.get("turns", 0) + 1, last_words=turn_words,
                            last_turn_at=time.time(), prompted_by_task=False)
@@ -812,7 +810,12 @@ def hook(kind, event, me):
             send_back(task, f"{task['name'].upper()} stopped task {task['task']} at "
                       f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(task['stopped_at']))}. Last words:\n\n"
                       f"{task.get('last_words') or '(none)'}")
-        unname(session)
+        if spot(named(session).get("name", ""))[0] == "claude-app":
+            with locked():
+                if chat := named(session):
+                    write(STATE / "windows" / f"{chat['name']}.json", dict(chat, turn=False, ended_at=time.time()))
+        else:
+            unname(session)
     return told
 
 

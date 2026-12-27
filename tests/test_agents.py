@@ -470,15 +470,25 @@ class Connector(unittest.TestCase):
 
     def test_a_chat_that_another_chat_started_never_has_an_app_name(self):
         self.app_chats()
-        self.event("SessionEnd", "two", "claude")
-        self.assertIn("You are APP-CC2.", str(self.event("SessionStart", "help", "claude")))  # the app has not written who started it
-        self.app_record("help", spawnedFrom={"sessionId": "local_one"})
-        self.assertIn("You are a helper chat of APP-CC1 and have no agent name. Sign with APP-CC1 helper.",
-                      str(self.event("UserPromptSubmit", "help", "claude", prompt="hi")))
-        self.assertIsNone(self.event("UserPromptSubmit", "help", "claude", prompt="hi"))
-        self.assertEqual(agents.window("app-cc2"), {})  # free again, and a chat that Jim forks may have it
-        self.app_record("three", spawnedFrom={"sessionId": "local_one", "userFork": True})
-        self.assertIn("You are APP-CC2.", str(self.event("SessionStart", "three", "claude")))
+        real_live = agents.live
+        with mock.patch.object(agents, "live", side_effect=lambda chat: real_live(chat) and not chat.get("ended_at")):
+            self.event("SessionEnd", "two", "claude")
+            self.assertEqual(agents.window("app-cc2")["session"], "two")
+            self.assertIn("ended_at", agents.window("app-cc2"))
+            self.assertIn("You are APP-CC2.", str(self.event("SessionStart", "two", "claude")))  # returning chat reclaims its name
+            self.event("SessionEnd", "two", "claude")
+            self.assertIsNone(self.event("SessionStart", "help", "claude"))  # new chat waits while a closed app chat holds its name
+            self.assertEqual(agents.named("help"), {})
+            self.app_record("help", spawnedFrom={"sessionId": "local_one"})
+            self.assertIn("You are a helper chat of APP-CC1 and have no agent name. Sign with APP-CC1 helper.",
+                          str(self.event("UserPromptSubmit", "help", "claude", prompt="hi")))
+            self.assertIsNone(self.event("UserPromptSubmit", "help", "claude", prompt="hi"))
+            self.assertEqual(agents.window("app-cc2")["session"], "two")
+            self.app_record("three", spawnedFrom={"sessionId": "local_one", "userFork": True})
+            self.assertIsNone(self.event("SessionStart", "three", "claude"))
+            now = agents.time.time()
+            with mock.patch.object(agents.time, "time", return_value=now + agents.APP_NAME_HOLD + 1):
+                self.assertIn("You are APP-CC2.", str(self.event("SessionStart", "three", "claude")))
 
     def test_an_app_chat_that_was_just_used_keeps_its_name_and_the_nameless_one_is_told_once(self):
         self.app_chats()

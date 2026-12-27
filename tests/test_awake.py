@@ -1,60 +1,118 @@
-import signal
+import importlib.util
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from connector import awake
+
+SOURCE = Path(__file__).resolve().parents[1] / "connector" / "agents.py"
 
 
-class AwakeHold(unittest.TestCase):
-    def test_holder_handoff_waits_for_old_caffeinate_to_exit(self):
-        events = []
-        alive = {9001: True}
+def installed_copy(folder):
+    folder = Path(folder)
+    folder.mkdir(parents=True)
+    target = folder / "v8_agents.py"
+    shutil.copyfile(SOURCE, target)
+    spec = importlib.util.spec_from_file_location("installed_v8_agents", target)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module, target
 
-        def process_command(pid):
-            events.append(("check", pid, alive.get(pid, False)))
-            return "/usr/bin/caffeinate" if alive.get(pid, False) else ""
 
-        def stop(pid, sig):
-            events.append(("stop", pid, sig))
-            alive[pid] = False
+class InstalledAwakeHold(unittest.TestCase):
+    def test_single_installed_file_runs_from_empty_folder(self):
+        with tempfile.TemporaryDirectory() as temp:
+            module, target = installed_copy(Path(temp) / "empty-bin")
+            del module
+            environment = os.environ.copy()
+            environment["HOME"] = temp
+            result = subprocess.run([sys.executable, str(target), "list"], capture_output=True,
+                                    text=True, env=environment, timeout=10, check=False)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "\n")
+            self.assertEqual(result.stderr, "")
 
-        def spawn(args, **kwargs):
-            events.append(("spawn", args[-1]))
-            pid = 9001 if len([event for event in events if event[0] == "spawn"]) == 1 else 9002
-            alive[pid] = True
-            return mock.Mock(pid=pid)
+    def test_old_holder_exit_is_observed_before_stop_returns(self):
+        with tempfile.TemporaryDirectory() as temp:
+            module, _ = installed_copy(Path(temp) / "empty-bin")
+            events = []
+            with mock.patch.object(module, "_awake_command", side_effect=["/usr/bin/caffeinate", "", ""]) as command, \
+                    mock.patch.object(module.os, "kill", side_effect=lambda pid, sig: events.append(("term", pid, sig))):
+                self.assertTrue(module._awake_stop(9001))
+            self.assertEqual(events[0][:2], ("term", 9001))
+            self.assertEqual(command.call_count, 2)
 
-        with tempfile.TemporaryDirectory() as folder, \
-                mock.patch.object(awake, "STATE", Path(folder)), \
-                mock.patch.object(awake, "command", side_effect=process_command), \
-                mock.patch.object(awake.subprocess, "Popen", side_effect=spawn), \
-                mock.patch.object(awake.os, "kill", side_effect=stop):
-            self.assertEqual(awake.sync([{"state": "taken", "pid": 4101}], now=20), 9001)
-            self.assertEqual(awake.sync([{"state": "taken", "pid": 4102}], now=21), 9002)
+    def test_single_installed_file_handles_task_handoff_and_per_task_deadlines(self):
+        with tempfile.TemporaryDirectory() as temp:
+            module, target = installed_copy(Path(temp) / "empty-bin")
+            self.assertFalse(target.with_name("awake.py").exists())
+            module.STATE = Path(temp) / "state"
+            first, replacement = mock.Mock(pid=9001), mock.Mock(pid=9002)
+            with mock.patch.object(module.subprocess, "Popen", side_effect=[first, replacement]) as spawn, \
+                    mock.patch.object(module, "_awake_command", return_value="/usr/bin/caffeinate"), \
+                    mock.patch.object(module, "_awake_stop", return_value=True) as stop:
+                one = [{"task": "task-one", "state": "taken", "taken": 1000}]
+                self.assertEqual(module._awake_sync(one, now=1000), 9001)
+                self.assertEqual(spawn.call_args.args[0], ["/usr/bin/caffeinate", "-i", "-s", "-t", "14400"])
 
-        stop_index = next(i for i, event in enumerate(events) if event[0] == "stop")
-        replacement_index = next(i for i, event in enumerate(events) if event == ("spawn", "4102"))
-        self.assertLess(stop_index, replacement_index)
-        self.assertTrue(any(event[0] == "check" and event[1] == 9001 and not event[2]
-                            for event in events[stop_index + 1:replacement_index]))
+                two = one + [{"task": "task-two", "state": "taken", "taken": 11000}]
+                self.assertEqual(module._awake_sync(two, now=12000), 9002)
+                self.assertEqual(spawn.call_args.args[0], ["/usr/bin/caffeinate", "-i", "-s", "-t", "13400"])
+                stop.assert_called_once_with(9001)
 
-    def test_one_task_linked_hold_is_reused_and_released_after_the_last_task(self):
-        with tempfile.TemporaryDirectory() as folder, \
-                mock.patch.object(awake, "STATE", Path(folder)), \
-                mock.patch.object(awake, "command", side_effect=["/usr/bin/caffeinate", "/usr/bin/caffeinate", ""]), \
-                mock.patch.object(awake.subprocess, "Popen", return_value=mock.Mock(pid=9001)) as spawn, \
-                mock.patch.object(awake.os, "kill") as stop:
-            tasks = [{"state": "taken", "pid": 4101, "taken": 10}]
-            self.assertEqual(awake.sync(tasks, now=20), 9001)
-            self.assertEqual(awake.sync(tasks + [{"state": "taken", "pid": 4102, "taken": 21}], now=21), 9001)
-            self.assertEqual(spawn.call_count, 1)
-            self.assertEqual(spawn.call_args.args[0], ["/usr/bin/caffeinate", "-i", "-s", "-t", "14400", "-w", "4101"])
+                self.assertEqual(module._awake_sync(two, now=20000), 9002)
+                self.assertEqual(spawn.call_count, 2)
+                self.assertIsNone(module._awake_sync([], now=20001))
+                self.assertEqual(stop.call_args_list, [mock.call(9001), mock.call(9002)])
 
-            self.assertIsNone(awake.sync([], now=22))
-            stop.assert_called_once_with(9001, signal.SIGTERM)
-            self.assertFalse((Path(folder) / "awake.json").exists())
+    def test_sandbox_refusal_and_exit_code_survive_awake_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            module, _ = installed_copy(Path(temp) / "empty-bin")
+            module.STATE = Path(temp) / "state"
+            module.STATE.mkdir()
+            record = {"pid": 9001, "expires": 20000}
+            (module.STATE / "awake.json").write_text(json.dumps(record), encoding="utf-8")
+            active = [{"task": "task-one", "state": "taken", "taken": 1000, "sent": 1000}]
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with mock.patch.object(module.subprocess, "run", side_effect=PermissionError("sandbox")), \
+                    mock.patch.object(module, "open_tasks", return_value=active), \
+                    mock.patch.object(module.subprocess, "Popen") as spawn, \
+                    redirect_stdout(stdout), redirect_stderr(stderr):
+                code = module.main(["list"])
+            self.assertEqual(code, 9)
+            self.assertEqual(stdout.getvalue(), "refused sandboxed: send through Buzz\n")
+            self.assertEqual(stderr.getvalue(), "")
+            self.assertFalse(spawn.called)
+            self.assertEqual(json.loads((module.STATE / "awake.json").read_text(encoding="utf-8")), record)
+
+    def test_hold_exception_never_replaces_a_command_exit_code(self):
+        with tempfile.TemporaryDirectory() as temp:
+            module, _ = installed_copy(Path(temp) / "empty-bin")
+            with mock.patch.object(module, "_main", return_value=2), \
+                    mock.patch.object(module, "open_tasks", return_value=[{"state": "taken"}]), \
+                    mock.patch.object(module, "_awake_sync", side_effect=PermissionError("sandbox")):
+                self.assertEqual(module.main(["wait"]), 2)
+
+    def test_unknown_old_holder_is_preserved_without_starting_another(self):
+        with tempfile.TemporaryDirectory() as temp:
+            module, _ = installed_copy(Path(temp) / "empty-bin")
+            module.STATE = Path(temp) / "state"
+            module.STATE.mkdir()
+            record = {"pid": 9001, "expires": 20000}
+            (module.STATE / "awake.json").write_text(json.dumps(record), encoding="utf-8")
+            active = [{"task": "task-two", "state": "taken", "taken": 11000}]
+            with mock.patch.object(module, "_awake_command", return_value=None), \
+                    mock.patch.object(module.subprocess, "Popen") as spawn:
+                self.assertEqual(module._awake_sync(active, now=12000), 9001)
+            self.assertFalse(spawn.called)
+            self.assertEqual(json.loads((module.STATE / "awake.json").read_text(encoding="utf-8")), record)
 
 
 if __name__ == "__main__":

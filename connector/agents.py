@@ -6,6 +6,7 @@
   agents.py reply TASK                        where the task stands, then its answer
   agents.py hook claude|codex                 called by the chat itself on its lifecycle events, never by hand
   agents.py gateway                           answers the one command Buzz's key may run here (SSH_ORIGINAL_COMMAND); see `gateway`
+  agents.py layout < json                     APP-CC1 hands over the app's window layout it just read: {"on_screen": [local_... ids]}
   agents.py whoami PID,PID... [CHAT]          the name of the chat that runs one of these processes
   agents.py wait                              a Claude chat's own background hook (not in Orca): sleeps until a task comes, then wakes it
 
@@ -208,6 +209,36 @@ def used_at(chat):
 def app_records():
     """The Claude app's own record of each of its chats. The app may change these files one day; then every chat counts as opened by Jim."""
     return [about for about in map(read, APP_FILES.glob("*/*/local_*.json")) if about.get("cliSessionId")]
+
+
+LAYOUT_FRESH = 600  # seconds a layout reading of the Claude app counts; older, an app chat's place is unknown
+
+
+def record_layout(text):
+    """APP-CC1 reads the app's window layout with its own window tools and hands it here: JSON {"on_screen": [local_... or session ids]}."""
+    try:
+        seen = json.loads(text)
+    except ValueError:
+        return "refused bad_layout", 2
+    shown = seen.get("on_screen") if isinstance(seen, dict) else None
+    if not isinstance(shown, list) or not all(isinstance(one, str) and TASK.fullmatch(one) for one in shown) or len(shown) > 20:
+        return "refused bad_layout", 2
+    ids = {about["sessionId"]: about["cliSessionId"] for about in app_records() if about.get("sessionId")}
+    write(STATE / "layout.json", {"read_at": time.time(), "on_screen": sorted({ids.get(one, one) for one in shown})})
+    return f"layout {len(shown)}", 0
+
+
+def app_place(chat):
+    """-> (gone | on_screen | hidden | unknown, when the layout was read or ""). A running process alone never means Jim can see the chat."""
+    about = next((about for about in app_records() if about["cliSessionId"] == chat.get("session")), {})
+    if not live(chat) or about.get("isArchived") is True:
+        return "gone", ""
+    layout = read(STATE / "layout.json")
+    at = layout.get("read_at")
+    if not isinstance(at, (int, float)) or time.time() - at > LAYOUT_FRESH:
+        return "unknown", ""
+    when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
+    return ("on_screen" if chat.get("session") in layout.get("on_screen", []) else "hidden"), when
 
 
 def on_screen(sessions):
@@ -526,8 +557,13 @@ def rows():
     for name in sorted({chat["name"] for chat in chats()} | {name for name in folders if NAME.fullmatch(name)}):
         place, chat = spot(name)[0], window(name)
         job = next((t for t in open_tasks() if t["name"] == name), {})
+        where, when = app_place(chat) if place == "claude-app" else ("", "")
+        if where == "gone":
+            continue  # the app archived it or its process ended: no live row
         if live(chat):
-            found[name] = f"{name} {job.get('ticket', '-')} {place} {job.get('task', 'registered')} {chat['pid']} {chat['began']} UTC state={'working' if job else 'idle'} project=life-os-v8"
+            state = "working" if job else where or "idle"  # an app chat is idle only for a layout reading that shows it
+            found[name] = (f"{name} {job.get('ticket', '-')} {place} {job.get('task', 'registered')} {chat['pid']} {chat['began']} UTC state={state} project=life-os-v8"
+                           + (f" seen={when}" if when else ""))
         elif name in folders and startable(name):
             found[name] = f"{name} {job.get('ticket', '-')} {place} {job.get('task', 'starts-with-a-task')} 0 closed state={'working' if job else 'finished'} project=life-os-v8"
     return found
@@ -578,6 +614,8 @@ def gateway(command, text):
         until = time.time() + START_BY
         place = words[3] if len(words) > 3 and not words[3].isdigit() else "orca"
         asker = REPLY_TO.search(text)
+        if name in ORCA_MODELS and place == "claude-app":
+            return "refused no_new_app_chat", 2  # no command opens an app chat that runs by itself, and an old one is not a new one
         name = choose(place, name, asker.group(1).lower() if asker else "") if name in ORCA_MODELS else name
         ticket, task = words[1:3]
         if words[-1].isdigit() and len(words) > 3 and words[-1] != str(window(name).get("pid")):  # that one window only
@@ -594,14 +632,14 @@ def gateway(command, text):
         while not started and read(task_path(task)).get("state") == "sent" and time.time() < until:
             time.sleep(0.5)
         seen = started or read(task_path(task)).get("state") != "sent"  # a chat that a task starts opened with it as its first message
-        return f"delivered {name} vscode {window(name).get('pid', 0)} {'codex_ipc' if '-cx' in name else 'socket'} {'confirmed' if seen else 'unconfirmed'}", 0
+        return f"delivered {name} {spot(name)[0] or 'other'} {window(name).get('pid', 0)} {'codex_ipc' if '-cx' in name else 'socket'} {'confirmed' if seen else 'unconfirmed'}", 0
     if not NAME.fullmatch(name):
         return ("none_live " + name, 0) if verb in ("status", "reply", "cancel") and re.fullmatch(r"[a-z0-9_.-]{1,40}", name) else ("refused bad_request", 2)
     if verb == "cancel" and len(words) in (1, 2):
         return cancel(*words)
     row = rows().get(name, f"{name} - vscode registered 0 ended state=finished project=life-os-v8")
     if verb == "status" and len(words) in (1, 2):
-        return row if live(window(name)) else f"none_live {name}", 0
+        return row if name in rows() else f"none_live {name}", 0
     if verb == "reply" and len(words) in (2, 3):
         said = reply(words[1])[0]
         state = {"answered": "replied", "sent": "working", "taken": "working", "refused": "dispatch_not_found"}.get(said.split()[0], "no_reply_yet")
@@ -655,6 +693,8 @@ def main(argv):
         said, code = whoami(argv[1].split(","), *argv[2:]), 0
     elif argv[:1] == ["send"] and len(argv) == 4:
         said, code = send(*argv[1:], sys.stdin.read(TEXT_MAX + 1))
+    elif argv == ["layout"]:  # run by APP-CC1 after it reads the layout with its own window tools; Buzz's key cannot reach it
+        said, code = record_layout(sys.stdin.read(4000))
     elif argv[:1] == ["reply"] and len(argv) == 2:
         said, code = reply(argv[1])
     else:

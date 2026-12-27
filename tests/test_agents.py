@@ -427,6 +427,25 @@ class Connector(unittest.TestCase):
         self.assertEqual(agents.send("vsc-cc1", "task-2", "LOS8-1", "help\nReply to: APP-CC2")[0], "sent vsc-cc1 task-2")
         self.assertEqual(agents.read(agents.task_path("task-2"))["reply_to"], "app-cc2")
 
+    def test_an_app_chat_is_on_screen_only_by_a_layout_reading_and_a_new_app_chat_never_lands_in_an_old_one(self):
+        self.app_chats()
+        state = lambda name: agents.rows()[name].split("state=")[1].split()[0]  # noqa: E731
+        self.assertEqual((state("app-cc1"), state("app-cc2")), ("unknown", "unknown"))  # a running process is not a chat Jim sees
+        self.assertEqual(agents.record_layout('{"on_screen": ["local_one"]}'), ("layout 1", 0))
+        self.assertEqual((state("app-cc1"), state("app-cc2")), ("on_screen", "hidden"))
+        self.assertIn(" seen=", agents.rows()["app-cc1"])
+        self.assertEqual(agents.record_layout('{"on_screen": "all"}'), ("refused bad_layout", 2))
+        with mock.patch.object(agents, "LAYOUT_FRESH", -1):  # an old reading says nothing
+            self.assertEqual(state("app-cc1"), "unknown")
+        self.app_record("two", isArchived=True)
+        self.assertNotIn("app-cc2", agents.rows())
+        self.assertEqual(agents.gateway("v1 status app-cc2", ""), ("none_live app-cc2", 0))
+        self.assertEqual(agents.gateway("v1 start claude LOS8-1 task-9 claude-app", "go"), ("refused no_new_app_chat", 2))
+        self.assertFalse(agents.task_path("task-9").exists())
+        with mock.patch.object(agents, "START_BY", 0):
+            said, code = agents.gateway("v1 start app-cc1 LOS8-1 task-8 claude-app", "go")
+        self.assertEqual((said.split()[:3], code), (["delivered", "app-cc1", "claude-app"], 0))  # the real surface, never vscode
+
 
 if __name__ == "__main__":
     unittest.main()

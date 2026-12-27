@@ -312,7 +312,7 @@ def background_running(chat, me=0):
                 lower = command_line.lower()
                 if child in ignore or not command_line or re.search(r"(?:v8_agents\.py|agents\.py) (?:hook|wait)|/bin/ps", lower):
                     continue
-                if re.search(r"(?:mcp|modelcontextprotocol|node_repl|codex-code-mode-host|orca-provider-exec|code helper)", lower):
+                if re.search(r"(?:mcp|modelcontextprotocol|node_repl|codex-code-mode-host|orca-provider-exec|code helper|lifeos_concord_stdio\.py)", lower):
                     continue
                 try:
                     argv = shlex.split(command_line)

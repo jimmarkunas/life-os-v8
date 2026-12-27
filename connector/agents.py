@@ -20,6 +20,7 @@ A task for a closed Orca name goes to the newest finished chat in that name's ow
 with the task as its first message. "codex" or "claude" is any idle chat, or a new one."""
 
 import fcntl
+import importlib.util
 import json
 import os
 import re
@@ -28,6 +29,10 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+
+_awake_spec = importlib.util.spec_from_file_location("v8_awake", Path(__file__).with_name("awake.py"))
+awake = importlib.util.module_from_spec(_awake_spec)
+_awake_spec.loader.exec_module(awake)
 
 STATE = Path.home() / ".lifeos" / "v8"
 CONTRACT = "1"  # the version of what Buzz and this file say to each other; Buzz's half is CONTRACT in life-os-v7 lifeos/platform/agent_start.py
@@ -627,7 +632,7 @@ def wait(event, pause=1):
     return None
 
 
-def main(argv):
+def _main(argv):
     if argv in (["hook", "claude"], ["hook", "codex"], ["wait"]):
         try:
             event = json.load(sys.stdin)
@@ -661,6 +666,13 @@ def main(argv):
         said, code = __doc__, 2
     print(said)
     return code
+
+
+def main(argv):
+    try:
+        return _main(argv)
+    finally:
+        awake.sync(open_tasks())
 
 
 if __name__ == "__main__":

@@ -241,6 +241,47 @@ def app_place(chat):
     return ("on_screen" if chat.get("session") in layout.get("on_screen", []) else "hidden"), when
 
 
+RESET = ("App windows reset that Jim asked for. Use only your own window tools (mcp__ccd_window__*), never a mouse or keys. "
+         "1. Read the layout with get_window_layout. 2. Wanted: two chats in split view, you (APP-CC1) on the left and APP-CC2 on the right, "
+         "each once. If it is already so, change nothing. 3. Otherwise open APP-CC2 ({right}) on the right with open_session_in "
+         "(if it has no chat, start one with start_session: it becomes APP-CC2), and take any other chat out of the split. "
+         "4. Read the layout again and run: python3 -I ~/.lifeos/bin/v8_agents.py layout, with {{\"on_screen\": [the local_ ids on screen]}} on stdin. "
+         "5. End with the layout you read: the left id, the right id and the time of the reading.")
+
+
+def resume(session, cwd):
+    """Open APP-CC1's own chat again in the Claude app: `claude --desktop --resume` refuses to run without a terminal, so it gets a pseudo-terminal."""
+    import pty
+    lead, follow = pty.openpty()
+    try:
+        done = subprocess.run(["claude", "--desktop", "--resume", session], cwd=cwd if Path(cwd).is_dir() else Path.home(),
+                              stdin=follow, stdout=follow, stderr=follow, timeout=15, check=False)
+        return done.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    finally:
+        os.close(lead)
+        os.close(follow)
+
+
+def reset(ticket, task):
+    """`app-windows reset`: APP-CC1 open again (resumed when its chat is not running), then given the layout task. Run twice, it changes nothing."""
+    chat = window("app-cc1")
+    if not live(chat) or app_place(chat)[0] == "gone":
+        last = read(STATE / "app-cc1-last.json")
+        if not re.fullmatch(r"[A-Za-z0-9-]{3,80}", str(last.get("session", ""))) or not resume(last["session"], str(last.get("cwd") or "/")):
+            return "refused no_app_cc1", 3
+        for _ in range(30):  # its SessionStart hook names it APP-CC1 again
+            time.sleep(0.5)
+            if live(window("app-cc1")):
+                break
+        else:
+            return "refused no_app_cc1", 3
+    right = window("app-cc2")
+    local = next((about["sessionId"] for about in app_records() if live(right) and about["cliSessionId"] == right.get("session")), "no chat yet")
+    return send("app-cc1", task, ticket, RESET.format(right=local))
+
+
 def on_screen(sessions):
     """{session: when the Claude app last had it on screen}."""
     return {about["cliSessionId"]: about["lastFocusedAt"] / 1000 for about in app_records()
@@ -514,6 +555,8 @@ def hook(kind, event, me):
                                                            "orca": orca.group(1) if place == "orca" else "",
                                                            "transcript": str(event.get("transcript_path") or "") if app else "",
                                                            "turn": what == "UserPromptSubmit"})
+                if name == "app-cc1":  # the chat that `reset` opens again when the app closed it
+                    write(STATE / "app-cc1-last.json", {"session": session, "cwd": str(event.get("cwd") or "")})
             told = {"hookSpecificOutput": {"hookEventName": what, "additionalContext": f"You are {name.upper()}."}}
     if what == "UserPromptSubmit":
         # Other Claude chats take their tasks in `wait`; the prompt that wakes them names a task they already have.
@@ -607,6 +650,9 @@ def gateway(command, text):
     name = words[0] if words else ""
     if verb == "list" and not words:
         return "\n".join(rows().values()), 0
+    if verb == "reset" and len(words) == 3 and words[2] == "jim_asked" and TICKET.fullmatch(words[0]) and TASK.fullmatch(words[1]):
+        said, code = reset(*words[:2])  # Buzz adds jim_asked only for CHAT-CL1 quoting Jim: the only time the screen may change
+        return (f"reset_sent app-cc1 {words[1]}", 0) if not code else (said, code)
     if verb == "natives" and not words:
         return "{}", 0
     if verb == "window" and len(words) in (3, 4) and words[1].isdigit():  # which chat runs the bridge that just signed a post?

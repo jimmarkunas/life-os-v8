@@ -461,6 +461,23 @@ class Connector(unittest.TestCase):
         kill.assert_called_once()
         self.assertEqual(agents.gateway("v1 cancel app-cc1 now", ""), ("refused bad_request", 2))
 
+    def test_a_reset_resumes_app_cc1_only_when_needed_and_hands_it_the_layout_task(self):
+        self.app_chats()
+        self.assertEqual(agents.read(agents.STATE / "app-cc1-last.json")["session"], "one")
+        self.assertEqual(agents.gateway("v1 reset LOS8-1 reset-1", ""), ("refused bad_request", 2))  # never without Jim
+        with mock.patch.object(agents, "resume") as resume:
+            self.assertEqual(agents.gateway("v1 reset LOS8-1 reset-1 jim_asked", ""), ("reset_sent app-cc1 reset-1", 0))
+        resume.assert_not_called()  # APP-CC1 runs: nothing is reopened
+        sent = agents.read(agents.task_path("reset-1"))
+        self.assertEqual(sent["name"], "app-cc1")
+        self.assertIn("open APP-CC2 (local_two) on the right", sent["text"])
+        self.assertIn("If it is already so, change nothing.", sent["text"])
+        agents.task_path("reset-1").unlink()
+        self.app_record("one", isArchived=True)  # the app closed APP-CC1's chat
+        with mock.patch.object(agents, "resume", return_value=False) as resume:
+            self.assertEqual(agents.gateway("v1 reset LOS8-1 reset-2 jim_asked", ""), ("refused no_app_cc1", 3))
+        resume.assert_called_once_with("one", "/")  # no folder recorded: the home folder is used
+
 
 if __name__ == "__main__":
     unittest.main()

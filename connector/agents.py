@@ -6,6 +6,7 @@
   agents.py reply TASK                        where the task stands, then its answer
   agents.py hook claude|codex                 called by the chat itself on its lifecycle events, never by hand
   agents.py gateway                           answers the one command Buzz's key may run here (SSH_ORIGINAL_COMMAND); see `gateway`
+  agents.py layout < json                     APP-CC1 hands over the app's window layout it just read: {"on_screen": [local_... ids]}
   agents.py whoami PID,PID... [CHAT]          the name of the chat that runs one of these processes
   agents.py wait                              a Claude chat's own background hook (not in Orca): sleeps until a task comes, then wakes it
 
@@ -213,6 +214,77 @@ def used_at(chat):
 def app_records():
     """The Claude app's own record of each of its chats. The app may change these files one day; then every chat counts as opened by Jim."""
     return [about for about in map(read, APP_FILES.glob("*/*/local_*.json")) if about.get("cliSessionId")]
+
+
+LAYOUT_FRESH = 600  # seconds a layout reading of the Claude app counts; older, an app chat's place is unknown
+
+
+def record_layout(text):
+    """APP-CC1 reads the app's window layout with its own window tools and hands it here: JSON {"on_screen": [local_... or session ids]}."""
+    try:
+        seen = json.loads(text)
+    except ValueError:
+        return "refused bad_layout", 2
+    shown = seen.get("on_screen") if isinstance(seen, dict) else None
+    if not isinstance(shown, list) or not all(isinstance(one, str) and TASK.fullmatch(one) for one in shown) or len(shown) > 20:
+        return "refused bad_layout", 2
+    ids = {about["sessionId"]: about["cliSessionId"] for about in app_records() if about.get("sessionId")}
+    write(STATE / "layout.json", {"read_at": time.time(), "on_screen": sorted({ids.get(one, one) for one in shown})})
+    return f"layout {len(shown)}", 0
+
+
+def app_place(chat):
+    """-> (gone | on_screen | hidden | unknown, when the layout was read or ""). A running process alone never means Jim can see the chat."""
+    about = next((about for about in app_records() if about["cliSessionId"] == chat.get("session")), {})
+    if not live(chat) or about.get("isArchived") is True:
+        return "gone", ""
+    layout = read(STATE / "layout.json")
+    at = layout.get("read_at")
+    if not isinstance(at, (int, float)) or time.time() - at > LAYOUT_FRESH:
+        return "unknown", ""
+    when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
+    return ("on_screen" if chat.get("session") in layout.get("on_screen", []) else "hidden"), when
+
+
+RESET = ("App windows reset that Jim asked for. Use only your own window tools (mcp__ccd_window__*), never a mouse or keys. "
+         "1. Read the layout with get_window_layout. 2. Wanted: two chats in split view, you (APP-CC1) on the left and APP-CC2 on the right, "
+         "each once. If it is already so, change nothing. 3. Otherwise open APP-CC2 ({right}) on the right with open_session_in "
+         "(if it has no chat, start one with start_session: it becomes APP-CC2), and take any other chat out of the split. "
+         "4. Read the layout again and run: python3 -I ~/.lifeos/bin/v8_agents.py layout, with {{\"on_screen\": [the local_ ids on screen]}} on stdin. "
+         "5. End with the layout you read: the left id, the right id and the time of the reading.")
+
+
+def resume(session, cwd):
+    """Open APP-CC1's own chat again in the Claude app: `claude --desktop --resume` refuses to run without a terminal, so it gets a pseudo-terminal."""
+    import pty
+    lead, follow = pty.openpty()
+    try:
+        done = subprocess.run(["claude", "--desktop", "--resume", session], cwd=cwd if Path(cwd).is_dir() else Path.home(),
+                              stdin=follow, stdout=follow, stderr=follow, timeout=15, check=False)
+        return done.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    finally:
+        os.close(lead)
+        os.close(follow)
+
+
+def reset(ticket, task):
+    """`app-windows reset`: APP-CC1 open again (resumed when its chat is not running), then given the layout task. Run twice, it changes nothing."""
+    chat = window("app-cc1")
+    if not live(chat) or app_place(chat)[0] == "gone":
+        last = read(STATE / "app-cc1-last.json")
+        if not re.fullmatch(r"[A-Za-z0-9-]{3,80}", str(last.get("session", ""))) or not resume(last["session"], str(last.get("cwd") or "/")):
+            return "refused no_app_cc1", 3
+        for _ in range(30):  # its SessionStart hook names it APP-CC1 again
+            time.sleep(0.5)
+            if live(window("app-cc1")):
+                break
+        else:
+            return "refused no_app_cc1", 3
+    right = window("app-cc2")
+    local = next((about["sessionId"] for about in app_records() if live(right) and about["cliSessionId"] == right.get("session")), "no chat yet")
+    return send("app-cc1", task, ticket, RESET.format(right=local))
 
 
 def on_screen(sessions):
@@ -488,6 +560,8 @@ def hook(kind, event, me):
                                                            "orca": orca.group(1) if place == "orca" else "",
                                                            "transcript": str(event.get("transcript_path") or "") if app else "",
                                                            "turn": what == "UserPromptSubmit"})
+                if name == "app-cc1":  # the chat that `reset` opens again when the app closed it
+                    write(STATE / "app-cc1-last.json", {"session": session, "cwd": str(event.get("cwd") or "")})
             told = {"hookSpecificOutput": {"hookEventName": what, "additionalContext": f"You are {name.upper()}."}}
     if what == "UserPromptSubmit":
         # Other Claude chats take their tasks in `wait`; the prompt that wakes them names a task they already have.
@@ -531,8 +605,13 @@ def rows():
     for name in sorted({chat["name"] for chat in chats()} | {name for name in folders if NAME.fullmatch(name)}):
         place, chat = spot(name)[0], window(name)
         job = next((t for t in open_tasks() if t["name"] == name), {})
+        where, when = app_place(chat) if place == "claude-app" else ("", "")
+        if where == "gone":
+            continue  # the app archived it or its process ended: no live row
         if live(chat):
-            found[name] = f"{name} {job.get('ticket', '-')} {place} {job.get('task', 'registered')} {chat['pid']} {chat['began']} UTC state={'working' if job else 'idle'} project=life-os-v8"
+            state = "working" if job else where or "idle"  # an app chat is idle only for a layout reading that shows it
+            found[name] = (f"{name} {job.get('ticket', '-')} {place} {job.get('task', 'registered')} {chat['pid']} {chat['began']} UTC state={state} project=life-os-v8"
+                           + (f" seen={when}" if when else ""))
         elif name in folders and startable(name):
             found[name] = f"{name} {job.get('ticket', '-')} {place} {job.get('task', 'starts-with-a-task')} 0 closed state={'working' if job else 'finished'} project=life-os-v8"
     return found
@@ -544,12 +623,16 @@ def whoami(pids, session=""):
                  if live(chat) and str(chat["pid"]) in map(str, pids) and session in ("", chat["session"])), "")
 
 
-def cancel(name, wanted=""):
+def cancel(name, *rest):
+    """Stop a chat. An app chat only with `jim_asked`, which Buzz adds only for CHAT-CL1 quoting Jim's own request, and never while it works."""
     chat, place = window(name), spot(name)[0]
+    wanted, restart = next((one for one in rest if one.isdigit()), ""), "jim_asked" in rest
     if not live(chat) or wanted not in ("", str(chat["pid"])):
         return f"none_live {name}", 0
-    if not chat.get("orca"):  # Jim opened it himself, so he closes it
+    if not chat.get("orca") and not (restart and place == "claude-app"):  # Jim opened it himself, so he closes it
         return f"refused registered_window {name} {place} {chat['pid']}", 8
+    if restart and (turning(chat) or any(task["name"] == name for task in open_tasks())):
+        return f"refused window_busy {name} {place} {chat['pid']}", 17
     os.kill(int(chat["pid"]), signal.SIGTERM)  # Orca has no command that closes a chat
     for _ in range(20):
         if not live(chat):
@@ -572,6 +655,9 @@ def gateway(command, text):
     name = words[0] if words else ""
     if verb == "list" and not words:
         return "\n".join(rows().values()), 0
+    if verb == "reset" and len(words) == 3 and words[2] == "jim_asked" and TICKET.fullmatch(words[0]) and TASK.fullmatch(words[1]):
+        said, code = reset(*words[:2])  # Buzz adds jim_asked only for CHAT-CL1 quoting Jim: the only time the screen may change
+        return (f"reset_sent app-cc1 {words[1]}", 0) if not code else (said, code)
     if verb == "natives" and not words:
         return "{}", 0
     if verb == "window" and len(words) in (3, 4) and words[1].isdigit():  # which chat runs the bridge that just signed a post?
@@ -583,6 +669,8 @@ def gateway(command, text):
         until = time.time() + START_BY
         place = words[3] if len(words) > 3 and not words[3].isdigit() else "orca"
         asker = REPLY_TO.search(text)
+        if name in ORCA_MODELS and place == "claude-app":
+            return "refused no_new_app_chat", 2  # no command opens an app chat that runs by itself, and an old one is not a new one
         name = choose(place, name, asker.group(1).lower() if asker else "") if name in ORCA_MODELS else name
         ticket, task = words[1:3]
         if words[-1].isdigit() and len(words) > 3 and words[-1] != str(window(name).get("pid")):  # that one window only
@@ -599,14 +687,14 @@ def gateway(command, text):
         while not started and read(task_path(task)).get("state") == "sent" and time.time() < until:
             time.sleep(0.5)
         seen = started or read(task_path(task)).get("state") != "sent"  # a chat that a task starts opened with it as its first message
-        return f"delivered {name} vscode {window(name).get('pid', 0)} {'codex_ipc' if '-cx' in name else 'socket'} {'confirmed' if seen else 'unconfirmed'}", 0
+        return f"delivered {name} {spot(name)[0] or 'other'} {window(name).get('pid', 0)} {'codex_ipc' if '-cx' in name else 'socket'} {'confirmed' if seen else 'unconfirmed'}", 0
     if not NAME.fullmatch(name):
         return ("none_live " + name, 0) if verb in ("status", "reply", "cancel") and re.fullmatch(r"[a-z0-9_.-]{1,40}", name) else ("refused bad_request", 2)
-    if verb == "cancel" and len(words) in (1, 2):
+    if verb == "cancel" and 1 <= len(words) <= 3 and all(one.isdigit() or one == "jim_asked" for one in words[1:]):
         return cancel(*words)
     row = rows().get(name, f"{name} - vscode registered 0 ended state=finished project=life-os-v8")
     if verb == "status" and len(words) in (1, 2):
-        return row if live(window(name)) else f"none_live {name}", 0
+        return row if name in rows() else f"none_live {name}", 0
     if verb == "reply" and len(words) in (2, 3):
         said = reply(words[1])[0]
         state = {"answered": "replied", "sent": "working", "taken": "working", "refused": "dispatch_not_found"}.get(said.split()[0], "no_reply_yet")
@@ -660,6 +748,8 @@ def _main(argv):
         said, code = whoami(argv[1].split(","), *argv[2:]), 0
     elif argv[:1] == ["send"] and len(argv) == 4:
         said, code = send(*argv[1:], sys.stdin.read(TEXT_MAX + 1))
+    elif argv == ["layout"]:  # run by APP-CC1 after it reads the layout with its own window tools; Buzz's key cannot reach it
+        said, code = record_layout(sys.stdin.read(4000))
     elif argv[:1] == ["reply"] and len(argv) == 2:
         said, code = reply(argv[1])
     else:

@@ -427,6 +427,57 @@ class Connector(unittest.TestCase):
         self.assertEqual(agents.send("vsc-cc1", "task-2", "LOS8-1", "help\nReply to: APP-CC2")[0], "sent vsc-cc1 task-2")
         self.assertEqual(agents.read(agents.task_path("task-2"))["reply_to"], "app-cc2")
 
+    def test_an_app_chat_is_on_screen_only_by_a_layout_reading_and_a_new_app_chat_never_lands_in_an_old_one(self):
+        self.app_chats()
+        state = lambda name: agents.rows()[name].split("state=")[1].split()[0]  # noqa: E731
+        self.assertEqual((state("app-cc1"), state("app-cc2")), ("unknown", "unknown"))  # a running process is not a chat Jim sees
+        self.assertEqual(agents.record_layout('{"on_screen": ["local_one"]}'), ("layout 1", 0))
+        self.assertEqual((state("app-cc1"), state("app-cc2")), ("on_screen", "hidden"))
+        self.assertIn(" seen=", agents.rows()["app-cc1"])
+        self.assertEqual(agents.record_layout('{"on_screen": "all"}'), ("refused bad_layout", 2))
+        with mock.patch.object(agents, "LAYOUT_FRESH", -1):  # an old reading says nothing
+            self.assertEqual(state("app-cc1"), "unknown")
+        self.app_record("two", isArchived=True)
+        self.assertNotIn("app-cc2", agents.rows())
+        self.assertEqual(agents.gateway("v1 status app-cc2", ""), ("none_live app-cc2", 0))
+        self.assertEqual(agents.gateway("v1 start claude LOS8-1 task-9 claude-app", "go"), ("refused no_new_app_chat", 2))
+        self.assertFalse(agents.task_path("task-9").exists())
+        with mock.patch.object(agents, "START_BY", 0):
+            said, code = agents.gateway("v1 start app-cc1 LOS8-1 task-8 claude-app", "go")
+        self.assertEqual((said.split()[:3], code), (["delivered", "app-cc1", "claude-app"], 0))  # the real surface, never vscode
+
+    def test_an_app_chat_stops_only_when_jim_asked_and_never_while_it_works(self):
+        self.app_chats()
+        pid = agents.window("app-cc1")["pid"]
+        self.assertEqual(agents.gateway("v1 cancel app-cc1", ""), (f"refused registered_window app-cc1 claude-app {pid}", 8))
+        self.event("UserPromptSubmit", "one", "claude", prompt="work")  # a turn runs
+        self.assertEqual(agents.gateway("v1 cancel app-cc1 jim_asked", ""), (f"refused window_busy app-cc1 claude-app {pid}", 17))
+        self.event("Stop", "one", "claude")
+        agents.send("app-cc1", "task-3", "LOS8-3", "go")
+        self.assertEqual(agents.gateway("v1 cancel app-cc1 jim_asked", "")[1], 17)  # an open task holds it too
+        agents.task_path("task-3").unlink()
+        with mock.patch.object(agents.os, "kill") as kill, mock.patch.object(agents, "live", side_effect=[True, False]):
+            self.assertEqual(agents.gateway(f"v1 cancel app-cc1 {pid} jim_asked", ""), (f"cancelled app-cc1 claude-app {pid} gone", 0))
+        kill.assert_called_once()
+        self.assertEqual(agents.gateway("v1 cancel app-cc1 now", ""), ("refused bad_request", 2))
+
+    def test_a_reset_resumes_app_cc1_only_when_needed_and_hands_it_the_layout_task(self):
+        self.app_chats()
+        self.assertEqual(agents.read(agents.STATE / "app-cc1-last.json")["session"], "one")
+        self.assertEqual(agents.gateway("v1 reset LOS8-1 reset-1", ""), ("refused bad_request", 2))  # never without Jim
+        with mock.patch.object(agents, "resume") as resume:
+            self.assertEqual(agents.gateway("v1 reset LOS8-1 reset-1 jim_asked", ""), ("reset_sent app-cc1 reset-1", 0))
+        resume.assert_not_called()  # APP-CC1 runs: nothing is reopened
+        sent = agents.read(agents.task_path("reset-1"))
+        self.assertEqual(sent["name"], "app-cc1")
+        self.assertIn("open APP-CC2 (local_two) on the right", sent["text"])
+        self.assertIn("If it is already so, change nothing.", sent["text"])
+        agents.task_path("reset-1").unlink()
+        self.app_record("one", isArchived=True)  # the app closed APP-CC1's chat
+        with mock.patch.object(agents, "resume", return_value=False) as resume:
+            self.assertEqual(agents.gateway("v1 reset LOS8-1 reset-2 jim_asked", ""), ("refused no_app_cc1", 3))
+        resume.assert_called_once_with("one", "/")  # no folder recorded: the home folder is used
+
 
 if __name__ == "__main__":
     unittest.main()

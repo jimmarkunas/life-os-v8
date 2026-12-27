@@ -176,6 +176,11 @@ class Connector(unittest.TestCase):
                    "103 100 /bin/zsh -l\n")
         with mock.patch.object(agents.subprocess, "run", return_value=mock.Mock(stdout=helpers)):
             self.assertFalse(agents.background_running({"pid": 100}))
+        wrapped_helpers = ("100 1 /Applications/CodeHelper\n"
+                           "101 100 /bin/zsh -c helper-wrapper\n"
+                           "102 101 /usr/local/bin/node /pkg/@modelcontextprotocol/server.js\n")
+        with mock.patch.object(agents.subprocess, "run", return_value=mock.Mock(stdout=wrapped_helpers)):
+            self.assertFalse(agents.background_running({"pid": 100}))
         active = "100 1 /Applications/CodeHelper\n101 100 /bin/zsh -c pytest\n102 101 /usr/bin/pytest\n"
         with mock.patch.object(agents.subprocess, "run", return_value=mock.Mock(stdout=active)):
             self.assertTrue(agents.background_running({"pid": 100}))

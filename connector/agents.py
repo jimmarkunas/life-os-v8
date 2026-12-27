@@ -322,7 +322,8 @@ def background_running(chat, me=0):
                     continue
                 command = Path(argv[0]).name.lower()
                 if command in ("zsh", "bash", "sh", "fish"):
-                    if "-c" in argv or any(arg not in ("-l", "-i", "-s", "-f") and not arg.startswith("-") for arg in argv[1:]):
+                    has_command = "-c" in argv or any(arg not in ("-l", "-i", "-s", "-f") and not arg.startswith("-") for arg in argv[1:])
+                    if has_command and not any(ppid == child for ppid, _ in rows.values()):
                         return True
                     continue
                 return True  # unknown child: keep the task open

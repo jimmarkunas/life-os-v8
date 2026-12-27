@@ -27,7 +27,7 @@ Part of the [Production Contract](../production-contract.md). **DRAFT. Not in fo
 - **Both UK lanes:** London or UK-wide remote counts; no stated place is Review. Scale-Up excludes any other stated place. For Skilled Worker another place is Review unless V7's code names it as outside.
 - **Admission age:** US Remote 14 days, Scale-Up 30, Skilled Worker 14; older is excluded. With no posting date, the date V7 first saw the job counts. (`LANES.md` differs on undated jobs; the code is followed.)
   - **Employer's own board:** the same limits in US Remote and Scale-Up; no age limit in Skilled Worker.
-  - **Newsletter jobs:** the age stated on the job card plus the days since the email arrived.
+  - **Newsletter jobs:** at intake, the age on the job card plus the days since the email arrived; too old is dropped. After that, the job page's posting date counts, else the date V7 first saw the job.
 - Scale-Up needs positive route evidence; membership of its curated sponsor list counts. Skilled Worker needs the actual employer on the sponsor register; vacancy silence does not override the list; a recruiter's own licence never qualifies an unknown client; an unresolved employer or unloaded register is Review.
 - A vacancy valid for both UK routes is one job shown under Scale-Up, with both routes kept. Each new vacancy has exactly one visible lane, never duplicated across pages.
 - Review and excluded jobs keep the exact reason. Safe identity lets a job be stored before final enrichment. A source or accounting failure is DEGRADED, never zero.

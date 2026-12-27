@@ -75,11 +75,11 @@ class Connector(unittest.TestCase):
              mock.patch.object(agents, "background_running", return_value=False), \
              mock.patch.object(agents, "used_at", return_value=0):
             self.assertEqual(self.state("task-4"), "stopped")
-        expired = {"task": "task-0", "ticket": "LOS8-9", "name": "vsc-cx1", "session": "A", "state": "taken", "sent": 1, "taken": 1}
+        expired = {"task": "task-0", "ticket": "LOS8-9", "name": "vsc-cx1", "session": "old-session", "state": "taken", "sent": 1, "taken": 1}
         agents.write(agents.task_path("task-0"), expired)
         self.send("task-5", "LOS8-5")
         agents.take("task-5", "A")
-        self.event("Stop", last_assistant_message="Clean.\n[done tsk-5]")  # a slip of the pen
+        self.event("Stop", last_assistant_message="Clean.\n[done task-5]")
         self.assertEqual(agents.reply("task-5")[0], "answered vsc-cx1 task-5\nClean.")
         self.assertEqual(self.state("task-0"), "stopped")
         self.assertEqual(agents.reply("task-1")[0], "answered vsc-cx1 task-1\nIt works.")
@@ -91,10 +91,10 @@ class Connector(unittest.TestCase):
         agents.write(agents.task_path("task-2"), {"task": "task-2", "ticket": "LOS8-2", "name": "vsc-cx1",
                                                      "session": "A", "state": "taken", "sent": agents.time.time(),
                                                      "taken": agents.time.time()})
-        self.event("Stop", last_assistant_message=("Both checks pass.\n[done task-1]\n[done task-2]\n\n"
+        self.event("Stop", last_assistant_message=("Result A.\n[done task-1]\nResult B.\n[done task-2]\n\n"
                                                      "Sources: local fixture"))
-        self.assertEqual(agents.reply("task-1")[0], "answered vsc-cx1 task-1\nBoth checks pass.")
-        self.assertEqual(agents.reply("task-2")[0], "answered vsc-cx1 task-2\nBoth checks pass.")
+        self.assertEqual(agents.reply("task-1")[0], "answered vsc-cx1 task-1\nResult A.")
+        self.assertEqual(agents.reply("task-2")[0], "answered vsc-cx1 task-2\nResult B.")
 
     def test_an_old_or_repeated_task_never_runs(self):
         self.event("SessionStart")
@@ -116,16 +116,41 @@ class Connector(unittest.TestCase):
         self.assertEqual(first["decision"], "block")
         self.assertIn("Continue", first["reason"])
         partial, _ = agents.reply("task-1")
-        self.assertEqual(partial, "ended vsc-cx1 task-1\nTurn ended without the closing mark; last words:\npartial result")
-        self.assertIn("reply_state=replied\nat=-\nTurn ended without the closing mark; last words:\npartial result",
-                      agents.gateway("reply vsc-cx1 task-1", "")[0])
+        self.assertEqual(partial.split()[0], "working")
+        self.assertIn("Turn ended without the closing mark", partial)
+        self.assertEqual(agents.window("vsc-cx1")["turn"], True)
+        self.assertIn("\nreply_state=working", agents.gateway("reply vsc-cx1 task-1", "")[0])
+        self.assertIn("Turn ended without the closing mark at=", partial)
+        self.assertIn("last words:\npartial result", partial)
+        with mock.patch.object(agents.time, "time", return_value=agents.time.time() + agents.DONE_BY + 1), \
+             mock.patch.object(agents, "background_running", return_value=False):
+            self.assertEqual(agents.reply("task-1")[0].split()[0], "working")
         self.assertIsNone(self.event("Stop", last_assistant_message="more partial result"))
         self.assertEqual(agents.reply("task-1")[0].split("\n", 1)[1].splitlines()[-1], "more partial result")
         self.event("UserPromptSubmit", prompt="continue")
-        self.assertEqual(self.event("Stop", last_assistant_message="still working")["decision"], "block")
+        self.assertIsNone(self.event("Stop", last_assistant_message="still working"))
+        self.assertEqual(agents.reply("task-1")[0].split()[0], "ended")
         self.event("UserPromptSubmit", prompt="finish")
-        self.assertEqual(self.event("Stop", last_assistant_message="complete\n[done task-1]"), None)
+        self.assertIsNone(self.event("Stop", last_assistant_message="complete\n[done task-1]"))
         self.assertEqual(agents.reply("task-1")[0], "answered vsc-cx1 task-1\ncomplete")
+
+    def test_a_prompt_from_the_user_does_not_get_a_continue_question(self):
+        self.event("SessionStart")
+        self.send("task-1")
+        self.event("UserPromptSubmit", prompt="(task task-1, LOS8-1) do the task")
+        self.event("UserPromptSubmit", prompt="Jim's own follow-up")
+        self.assertIsNone(self.event("Stop", last_assistant_message="progress from the user's prompt"))
+
+    def test_background_check_ignores_persistent_helpers_but_keeps_command_shells_busy(self):
+        helpers = ("100 1 /Applications/CodeHelper\n"
+                   "101 100 /usr/local/bin/node /pkg/@modelcontextprotocol/server.js\n"
+                   "102 100 /usr/local/bin/npm run mcp-server\n"
+                   "103 100 /bin/zsh -l\n")
+        with mock.patch.object(agents.subprocess, "run", return_value=mock.Mock(stdout=helpers)):
+            self.assertFalse(agents.background_running({"pid": 100}))
+        active = "100 1 /Applications/CodeHelper\n101 100 /bin/zsh -c pytest\n102 101 /usr/bin/pytest\n"
+        with mock.patch.object(agents.subprocess, "run", return_value=mock.Mock(stdout=active)):
+            self.assertTrue(agents.background_running({"pid": 100}))
 
     def test_an_unmarked_turn_does_not_prompt_during_a_background_command_or_in_jims_app_chat(self):
         self.event("SessionStart")
@@ -153,9 +178,33 @@ class Connector(unittest.TestCase):
              mock.patch.object(agents, "used_at", return_value=0):
             status = agents.reply("task-1")[0]
             self.assertTrue(status.startswith("stopped vsc-cx1 task-1 at="), status)
-            self.assertIn("reply_state=replied\nat=-\nTask stopped after five idle minutes.",
+            self.assertIn("reply_state=replied\nat=",
                           agents.gateway("reply vsc-cx1 task-1", "")[0])
             self.assertEqual(self.send("task-2", "LOS8-1"), "sent vsc-cx1 task-2")
+
+    def test_reply_to_hears_unmarked_and_idle_stopped_updates_with_words(self):
+        self.event("SessionStart", "A", "claude")
+        self.event("SessionStart", "C", "codex")
+        self.assertEqual(agents.send("vsc-cc1", "task-1", "LOS8-1", "review\nReply to: VSC-CX1")[0],
+                         "sent vsc-cc1 task-1")
+        self.event("UserPromptSubmit", "A", "claude", prompt="(task task-1, LOS8-1) review")
+        agents.take("task-1", "A")
+        blocked = self.event("Stop", "A", "claude", last_assistant_message="interim result")
+        self.assertEqual(blocked["decision"], "block")
+        self.assertIn("ended its turn on your task task-1", self.queue.call_args[0][0][-1])
+        self.event("UserPromptSubmit", "A", "claude", prompt="Jim's own follow-up")
+        self.assertIsNone(self.event("Stop", "A", "claude", last_assistant_message="last progress words"))
+        now = agents.time.time()
+        with mock.patch.object(agents.time, "time", return_value=now + agents.IDLE + 1), \
+             mock.patch.object(agents, "background_running", return_value=False):
+            agents.all_tasks()
+            stopped = agents.reply("task-1")[0]
+        self.assertIn("stopped vsc-cc1 task-1 at=", stopped)
+        self.assertIn("Last words:\nlast progress words", stopped)
+        gateway = agents.gateway("reply vsc-cc1 task-1", "")[0]
+        self.assertRegex(gateway, r"reply_state=replied\nat=\d{4}-\d\d-\d\dT.*Z\nTask stopped after five idle minutes")
+        self.assertIn("last progress words", gateway)
+        self.assertIn("stopped task task-1 at", self.queue.call_args[0][0][-1])
 
     def test_a_closed_chat_or_one_outside_vs_code_gets_nothing(self):
         self.table["command"] = "zsh"

@@ -20,7 +20,13 @@ One feature: reads, rules, one hourly job, and sprint tools kept apart. Ticket h
 **Quarterly metric promotion: approved, not delivered.** It decides whether the v2 goal metric replaces the legacy one for both boards at once. Legacy stays official until a promotion succeeds.
 - Quarters start on the first Wednesday of January, April, July and October. It runs only inside daily reconciliation, first on Wednesday January 6, 2027, and needs two passing days at least 24 hours apart; a failure, a missed day or a changed input resets the count.
 - Both boards need a frozen task list Jim approved (by December 31, 2026, 11:59 PM CT for Q1 2027; nothing inherited from a parent or epic), every eligible item counted, no double counting, completion dates from history, cancellations excluded, the four completion kinds kept apart, history matching legacy, and at most one unexplained difference per board. Bad or missing input fails outright.
-- The only write is `V2_OFFICIAL` on. First its write permission is proven by one separately approved, manual update that resends `off` and reads back unchanged; no live on-and-off test. It may promote only after V7 work items LIFE-1024, 1025 and 1026 are accepted. The proof is never run by a schedule and never sets the row on. `V2_PROMOTION` on only runs the check; off stops it. A retry never writes or alerts twice.
+- The only write is `V2_OFFICIAL` on. First its write permission is proven by one separately approved, manual update that resends `off` and reads back unchanged; no live on-and-off test. The proof is never run by a schedule and never sets the row on. `V2_PROMOTION` on only runs the check; off stops it. A retry never writes or alerts twice.
+
+**Every quarter: goals and task list.** This must work, automated, every quarter; it is never put off to a later quarter.
+- In the last week of December, March, June and September, the goals for the next quarter are set on both boards.
+- A program drafts each board's task list from Jira. A draft gives no credit by itself: **Jim approves the list**, by 11:59 PM CT on the last day of that month. The approved list is frozen, loaded by a program and read back.
+- Before the quarter starts, a check confirms that both boards have goals, tasks, an approved list and the previous quarter's baseline. Anything missing leaves an Agent Inbox item; a missing list never passes quietly.
+- **Not built yet.** Until it is, each step is done by hand on the same dates.
 
 **Shared accountability page:** V7's weekly and quarterly views are its one writer; legacy figures are official, v2 a preview. The old dashboard sync stays retired. The page's Must-Wins, archive, Jim's toggles, links and content are preserved.
 

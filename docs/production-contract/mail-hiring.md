@@ -7,7 +7,7 @@ Part of the [Production Contract](../production-contract.md). **DRAFT. Not in fo
 **Job newsletters (V7 runs this inside the hourly pipeline).**
 - Sender names never define what is searched. No message silently disappears between being seen, classified and processed. Every list is read to its last page; missing or truncated results are not zero. Missing metadata is never guessed.
 - A card list counts only when complete, with company and role on every card; never a first-N sample. Every DEGRADED result names a safe error code; an error outranks pending recovery, which outranks PASS. No production message ID or provider is hard-coded into lasting behavior.
-- A message is marked done only after its jobs are saved in the Job Ledger. **Open, see question 2:** when it may leave the inbox.
+- A message is marked done only after its jobs are saved in the Job Ledger. It may leave the inbox for the newsletter folder before it is read.
 - Direct recruiter, hiring-manager, staffing, referral, interview and application-status mail is never touched by newsletter cleanup. Later mail waits for a later run. Cleanup failure does not undo saved jobs.
 - Retention rule (nothing runs it): accepted newsletter mail 60 days old by Gmail's own date may be moved to Trash, one verified exact ID at a time, never permanently deleted, never searched more widely, never untrashed automatically; this is upkeep, not a condition of a run passing.
 

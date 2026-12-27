@@ -9,7 +9,7 @@ Part of the [Production Contract](../production-contract.md). **DRAFT. Not in fo
 **Lanes**
 - **US Remote**, fed by newsletters and the public web (both are routes into this one lane, not lanes of their own). Web sources: the configured registry plus gap discovery capped at 200 new candidates a day.
 - **UK Scale-Up:** active. It has known gaps (boards with no reader, some non-vacancy pages reaching Review) and is not certified complete. Jim's keep list names roles that must reach Review whatever their score.
-- **UK Skilled Worker:** **OPEN, see Jim's question 1.** The old contract says quarantined (no acquisition, no source-driven changes, no empty or closed lane inferred; existing rows and the reference page kept; re-entry only on Jim's explicit authorization). V7's lane notes and code say Jim made it active. Its approved later design uses cloud jobs for compute and a sheet only as a non-canonical employer index.
+- **UK Skilled Worker:** active. Its route evidence is the sponsor register; until that is loaded a job stays in its own lane's decision. Its approved later design uses cloud jobs for compute and a sheet only as a non-canonical employer index.
 
 **Identity and storage**
 - One Stable Job Key per vacancy: the existing key; else company + provider job ID; else the cleaned application URL; else company, role and location. A production key is never rewritten.
@@ -23,7 +23,7 @@ Part of the [Production Contract](../production-contract.md). **DRAFT. Not in fo
 - US Remote is remote only (unknown is Review). Both UK lanes need London or Greater London, any work mode.
 - New admission age: US Remote 14 days (unknown is Review), Scale-Up 30 days (unknown is not suppressed), Skilled Worker 14 days. A first-party board role stays while its board lists it. An email's arrival date never stands in for the posting date.
 - Scale-Up needs positive route evidence; membership of its curated sponsor list counts. Skilled Worker needs the actual employer on the sponsor register; vacancy silence does not override the list; a recruiter's own licence never qualifies an unknown client; unresolved employer is Review.
-- A vacancy valid for both UK routes is one job shown under Scale-Up, with both routes kept. Each new vacancy has exactly one visible lane, never duplicated across pages. Any re-entry of a quarantined lane sets its precedence first.
+- A vacancy valid for both UK routes is one job shown under Scale-Up, with both routes kept. Each new vacancy has exactly one visible lane, never duplicated across pages.
 - Newsletter jobs below the floor are Excluded, not sent to Review. Plausible Review or excluded jobs are shown with the exact reason.
 - Safe identity lets a job be stored before final enrichment. A source or accounting failure is DEGRADED, never zero.
 - Terminal evidence comes from the employer, its job system or a verified application page. Without it, a newsletter job and its message stay **pending recovery** and are never finalized; browser recovery is not delivered. Never fabricate a vacancy URL.

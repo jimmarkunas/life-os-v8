@@ -51,7 +51,7 @@ Timezone: America/Chicago (CT). Owner: Jim, the single scheduling authority thro
 
 **Never sent, stored or printed:** secret values; raw email bodies or raw MIME; full delivery addresses; payment details; tracking tokens. Personal and business data, grants and caches stay separate; client material stays out until Jim confirms its access rules.
 
-**Alerts.** Phone alerts are off until LIFE OS is stable. This overrides every phone push named in older text.
+**Alerts.** Phone alerts are off until LIFE OS is stable. This overrides every phone push named in older text. While they are off, each failure that would have reached the phone leaves one Agent Inbox item instead.
 
 ## 4. Schedules and approvals
 

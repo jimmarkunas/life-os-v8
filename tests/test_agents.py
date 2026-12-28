@@ -171,24 +171,24 @@ class Connector(unittest.TestCase):
         self.assertIsNone(self.event("Stop", last_assistant_message="progress from the user's prompt"))
 
     def test_background_check_ignores_persistent_helpers_but_keeps_command_shells_busy(self):
-        helpers = ("100 1 /Applications/CodeHelper\n"
-                   "101 100 /usr/local/bin/node /pkg/@modelcontextprotocol/server.js\n"
-                   "102 100 /usr/local/bin/npm run mcp-server\n"
-                   "103 100 /bin/zsh -l\n")
+        helpers = ("100 1 Mon Jan 1 00:00:00 2026 /Applications/CodeHelper\n"
+                   "101 100 Mon Jan 1 00:00:00 2026 /usr/local/bin/node /pkg/@modelcontextprotocol/server.js\n"
+                   "102 100 Mon Jan 1 00:00:00 2026 /usr/local/bin/npm run mcp-server\n"
+                   "103 100 Mon Jan 1 00:00:00 2026 /bin/zsh -l\n")
         with mock.patch.object(agents.subprocess, "run", return_value=mock.Mock(stdout=helpers)):
             self.assertFalse(agents.background_running({"pid": 100}))
-        wrapped_helpers = ("100 1 /Applications/CodeHelper\n"
-                           "101 100 /bin/zsh -c helper-wrapper\n"
-                           "102 101 /usr/local/bin/node /pkg/@modelcontextprotocol/server.js\n")
+        wrapped_helpers = ("100 1 Mon Jan 1 00:00:00 2026 /Applications/CodeHelper\n"
+                           "101 100 Mon Jan 1 00:00:00 2026 /bin/zsh -c helper-wrapper\n"
+                           "102 101 Mon Jan 1 00:00:00 2026 /usr/local/bin/node /pkg/@modelcontextprotocol/server.js\n")
         with mock.patch.object(agents.subprocess, "run", return_value=mock.Mock(stdout=wrapped_helpers)):
             self.assertFalse(agents.background_running({"pid": 100}))
-        connector_helper = "100 1 /Applications/CodeHelper\n101 100 /usr/bin/python3 /pkg/lifeos_concord_stdio.py\n"
+        connector_helper = "100 1 Mon Jan 1 00:00:00 2026 /Applications/CodeHelper\n101 100 Mon Jan 1 00:00:00 2026 /usr/bin/python3 /pkg/lifeos_concord_stdio.py\n"
         with mock.patch.object(agents.subprocess, "run", return_value=mock.Mock(stdout=connector_helper)):
             self.assertFalse(agents.background_running({"pid": 100}))
-        lookalike = "100 1 /Applications/CodeHelper\n101 100 /usr/bin/python3 /pkg/lifeos_concord_stdio.py.backup\n"
+        lookalike = "100 1 Mon Jan 1 00:00:00 2026 /Applications/CodeHelper\n101 100 Mon Jan 1 00:00:00 2026 /usr/bin/python3 /pkg/lifeos_concord_stdio.py.backup\n"
         with mock.patch.object(agents.subprocess, "run", return_value=mock.Mock(stdout=lookalike)):
             self.assertTrue(agents.background_running({"pid": 100}))
-        active = "100 1 /Applications/CodeHelper\n101 100 /bin/zsh -c pytest\n102 101 /usr/bin/pytest\n"
+        active = "100 1 Mon Jan 1 00:00:00 2026 /Applications/CodeHelper\n101 100 Mon Jan 1 00:00:00 2026 /bin/zsh -c pytest\n102 101 Mon Jan 1 00:00:00 2026 /usr/bin/pytest\n"
         with mock.patch.object(agents.subprocess, "run", return_value=mock.Mock(stdout=active)):
             self.assertTrue(agents.background_running({"pid": 100}))
 
@@ -531,6 +531,29 @@ class Connector(unittest.TestCase):
             now = agents.time.time()
             with mock.patch.object(agents.time, "time", return_value=now + agents.APP_NAME_HOLD + 1):
                 self.assertIn("You are APP-CC2.", str(self.event("SessionStart", "three", "claude")))
+
+    def test_list_reads_recent_files_once_and_uses_one_process_snapshot(self):
+        self.app_chats()
+        stale = agents.STATE / "tasks" / "stale-task.json"
+        agents.write(stale, {"task": "stale-task", "name": "vsc-cx1", "session": "one", "state": "answered",
+                             "sent": agents.time.time() - 90000, "ticket": "LOS8-1"})
+        os.utime(stale, (agents.time.time() - 90000, agents.time.time() - 90000))
+        agents.write(agents.task_path("open-task"), {"task": "open-task", "name": "app-cc1", "session": "one",
+                                                       "state": "taken", "sent": agents.time.time(),
+                                                       "taken": agents.time.time(), "ticket": "LOS8-1"})
+        counts, original = {}, Path.read_text
+
+        def counted(path, *args, **kwargs):
+            counts[path] = counts.get(path, 0) + 1
+            return original(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", counted), mock.patch.object(agents.subprocess, "run", wraps=self.queue) as ps, \
+             mock.patch.object(agents, "turning", return_value=False), mock.patch("builtins.print"):
+            agents.gateway("v1 list", "")
+        self.assertNotIn(stale, counts)
+        self.assertTrue(counts)
+        self.assertTrue(all(count == 1 for count in counts.values()), counts)
+        self.assertEqual(ps.call_count, 1)
 
     def test_app_layout_keeps_left_right_order_and_defers_a_swap_until_tasks_end(self):
         self.app_chats()

@@ -15,6 +15,14 @@ agents = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(agents)
 
 
+def ps_output(entries):
+    header = "  PID  PPID START                        COMM             COMMAND"
+    rows = [header]
+    for pid, ppid, comm, command in entries:
+        rows.append(f"{pid:>5}  {ppid:>4} {'Mon Jan 1 00:00:00 2026':<28} {comm:<16} {command}")
+    return "\n".join(rows)
+
+
 class Connector(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -171,25 +179,29 @@ class Connector(unittest.TestCase):
         self.assertIsNone(self.event("Stop", last_assistant_message="progress from the user's prompt"))
 
     def test_background_check_ignores_persistent_helpers_but_keeps_command_shells_busy(self):
-        helpers = ("100 1 Mon Jan 1 00:00:00 2026 /Applications/CodeHelper\n"
-                   "101 100 Mon Jan 1 00:00:00 2026 /usr/local/bin/node /pkg/@modelcontextprotocol/server.js\n"
-                   "102 100 Mon Jan 1 00:00:00 2026 /usr/local/bin/npm run mcp-server\n"
-                   "103 100 Mon Jan 1 00:00:00 2026 /bin/zsh -l\n")
-        with mock.patch.object(agents.subprocess, "run", return_value=mock.Mock(stdout=helpers)):
+        helpers = ps_output([(100, 1, "CodeHelper", "/Applications/CodeHelper"),
+                             (101, 100, "node", "/usr/local/bin/node /pkg/@modelcontextprotocol/server.js"),
+                             (102, 100, "npm", "/usr/local/bin/npm run mcp-server"),
+                             (103, 100, "zsh", "/bin/zsh -l")])
+        with mock.patch.object(agents.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=helpers)):
             self.assertFalse(agents.background_running({"pid": 100}))
-        wrapped_helpers = ("100 1 Mon Jan 1 00:00:00 2026 /Applications/CodeHelper\n"
-                           "101 100 Mon Jan 1 00:00:00 2026 /bin/zsh -c helper-wrapper\n"
-                           "102 101 Mon Jan 1 00:00:00 2026 /usr/local/bin/node /pkg/@modelcontextprotocol/server.js\n")
-        with mock.patch.object(agents.subprocess, "run", return_value=mock.Mock(stdout=wrapped_helpers)):
+        wrapped_helpers = ps_output([(100, 1, "CodeHelper", "/Applications/CodeHelper"),
+                                     (101, 100, "zsh", "/bin/zsh -c helper-wrapper"),
+                                     (102, 101, "node", "/usr/local/bin/node /pkg/@modelcontextprotocol/server.js")])
+        with mock.patch.object(agents.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=wrapped_helpers)):
             self.assertFalse(agents.background_running({"pid": 100}))
-        connector_helper = "100 1 Mon Jan 1 00:00:00 2026 /Applications/CodeHelper\n101 100 Mon Jan 1 00:00:00 2026 /usr/bin/python3 /pkg/lifeos_concord_stdio.py\n"
-        with mock.patch.object(agents.subprocess, "run", return_value=mock.Mock(stdout=connector_helper)):
+        connector_helper = ps_output([(100, 1, "CodeHelper", "/Applications/CodeHelper"),
+                                      (101, 100, "python3", "/usr/bin/python3 /pkg/lifeos_concord_stdio.py")])
+        with mock.patch.object(agents.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=connector_helper)):
             self.assertFalse(agents.background_running({"pid": 100}))
-        lookalike = "100 1 Mon Jan 1 00:00:00 2026 /Applications/CodeHelper\n101 100 Mon Jan 1 00:00:00 2026 /usr/bin/python3 /pkg/lifeos_concord_stdio.py.backup\n"
-        with mock.patch.object(agents.subprocess, "run", return_value=mock.Mock(stdout=lookalike)):
+        lookalike = ps_output([(100, 1, "CodeHelper", "/Applications/CodeHelper"),
+                               (101, 100, "python3", "/usr/bin/python3 /pkg/lifeos_concord_stdio.py.backup")])
+        with mock.patch.object(agents.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=lookalike)):
             self.assertTrue(agents.background_running({"pid": 100}))
-        active = "100 1 Mon Jan 1 00:00:00 2026 /Applications/CodeHelper\n101 100 Mon Jan 1 00:00:00 2026 /bin/zsh -c pytest\n102 101 Mon Jan 1 00:00:00 2026 /usr/bin/pytest\n"
-        with mock.patch.object(agents.subprocess, "run", return_value=mock.Mock(stdout=active)):
+        active = ps_output([(100, 1, "CodeHelper", "/Applications/CodeHelper"),
+                            (101, 100, "zsh", "/bin/zsh -c pytest"),
+                            (102, 101, "pytest", "/usr/bin/pytest")])
+        with mock.patch.object(agents.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=active)):
             self.assertTrue(agents.background_running({"pid": 100}))
 
     def test_an_unmarked_turn_does_not_prompt_during_a_background_command_or_in_jims_app_chat(self):
@@ -554,6 +566,56 @@ class Connector(unittest.TestCase):
         self.assertTrue(counts)
         self.assertTrue(all(count == 1 for count in counts.values()), counts)
         self.assertEqual(ps.call_count, 1)
+
+    def test_reply_rechecks_the_task_after_taking_the_lock(self):
+        self.event("SessionStart")
+        self.send("task-1")
+        self.event("UserPromptSubmit", prompt="(task task-1, LOS8-1) go")
+        path = agents.task_path("task-1")
+        old = agents.time.time() - agents.IDLE - 1
+        task = dict(agents.read(path), taken=old, last_turn_at=old)
+        agents.write(path, task)
+
+        def answer_before_lock():
+            path.write_text(json.dumps(dict(task, state="answered", answer="kept answer")), encoding="utf-8")
+            return agents.nullcontext(object())
+
+        with agents.snapshot(), mock.patch.object(agents, "turning", return_value=False), \
+             mock.patch.object(agents, "background_running", return_value=False), \
+             mock.patch.object(agents, "locked", side_effect=answer_before_lock):
+            self.assertEqual(agents.reply("task-1")[0], "answered vsc-cx1 task-1\nkept answer")
+
+    def test_process_table_timeout_is_cached_and_conservative(self):
+        timeout = agents.subprocess.TimeoutExpired("/bin/ps", 2)
+        with agents.snapshot(), mock.patch.object(agents.subprocess, "run", side_effect=timeout) as run:
+            self.assertTrue(agents.live({"pid": 100, "began": "then"}))
+            self.assertTrue(agents.background_running({"pid": 100}))
+            agents.parents(100)
+        self.assertEqual(run.call_count, 1)
+
+    def test_process_table_keeps_native_comm_separate_from_command(self):
+        output = ps_output([(555, 1, "python3", "/renamed process title /bridge.py")])
+        with mock.patch.object(agents.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=output)):
+            row = agents.process_table()["555"]
+        self.assertEqual(row["comm"], "python3")
+        self.assertEqual(row["command"], "/renamed process title /bridge.py")
+
+    def test_awake_command_uses_the_executable_when_comm_is_truncated(self):
+        values = {"comm": "caffein", "command": "/usr/bin/caffeinate -i -s -t 30"}
+        with mock.patch.object(agents, "ps", side_effect=lambda field, pid: values[field]):
+            self.assertEqual(agents._awake_command(555), "/usr/bin/caffeinate")
+
+    def test_open_tasks_retries_notifications_for_already_stopped_tasks(self):
+        path = agents.task_path("task-1")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"task": "task-1", "ticket": "LOS8-1", "name": "vsc-cx1", "session": "A",
+                                    "state": "stopped", "reply_to": "vsc-cc1", "reply_session": "C",
+                                    "stopped_at": agents.time.time(), "last_words": "last words"}), encoding="utf-8")
+        agents.write(agents.STATE / "open-tasks.json", {"ids": ["task-1"], "scan_at": agents.time.time()})
+        with mock.patch.object(agents, "send_back") as send_back:
+            self.assertEqual(agents.open_tasks(), [])
+        send_back.assert_called_once()
+        self.assertEqual(send_back.call_args.args[0]["task"], "task-1")
 
     def test_app_layout_keeps_left_right_order_and_defers_a_swap_until_tasks_end(self):
         self.app_chats()

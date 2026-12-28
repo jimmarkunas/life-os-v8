@@ -53,6 +53,7 @@ GIVEN = re.compile(r"\(task (" + TASK.pattern + r"), ")
 START_BY = 20  # seconds the gateway has for its answer, less a margin
 REPLY_TO = re.compile(r"^Reply to: (" + NAME.pattern + r")[ .]*$", re.IGNORECASE | re.MULTILINE)
 MARK = re.compile(r"\*{0,2}\[done\b ?([^\]\n]*)\]\*{0,2}")
+ROUND = 30  # looks of a waiting chat between two rounds that expire tasks
 TAKE_BY = 600  # seconds a chat has to take a task; later it is refused, so a chat opened again tomorrow never runs an old one
 TWICE = 3  # seconds in which a second hook for the same prompt is the same delivery
 DONE_BY = 7200  # seconds a taken task holds its chat and ticket
@@ -363,7 +364,7 @@ def background_running(chat, me=0):
 
 def all_tasks(lock=True):
     tasks, now, stopped = [], time.time(), []
-    with locked() if lock else nullcontext():
+    with locked() if lock else nullcontext(), snapshot():
         for path in sorted((STATE / "tasks").glob("*.json")):
             task = read(path)
             chat = named(task.get("session", ""))
@@ -387,6 +388,18 @@ def all_tasks(lock=True):
                       f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(task['stopped_at']))}. Last words:\n\n"
                       f"{task.get('last_words') or '(none)'}")
     return tasks
+
+
+def new_tasks():
+    """The tasks whose files changed so lately that one can still be waiting for its chat."""
+    found, since = [], time.time() - DONE_BY
+    for path in sorted((STATE / "tasks").glob("*.json")):
+        try:
+            if path.stat().st_mtime > since:
+                found.append(read(path))
+        except OSError:
+            pass  # taken away meanwhile
+    return found
 
 
 def open_tasks(lock=True):
@@ -1119,10 +1132,16 @@ def wait(event, pause=1):
         if named(session):
             break
         time.sleep(pause)
+    looks = 0
     while mine and live(named(session)):
-        for task in filter(is_open, all_tasks()):
-            if task["session"] == session and task["state"] == "sent" and take(task["task"], session):
+        # Every Claude chat runs this loop: it reads the few new files without the lock, and only now and then does the round
+        # that expires tasks. A full round each second in each chat held the lock so long that Buzz got no answer (Dec 28).
+        for task in new_tasks():
+            if task.get("session") == session and task.get("state") == "sent" and is_open(task) and take(task["task"], session):
                 return wording(task)
+        looks += 1
+        if looks % ROUND == 0:
+            all_tasks()
         time.sleep(pause)
     return None
 

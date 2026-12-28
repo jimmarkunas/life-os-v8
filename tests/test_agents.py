@@ -54,6 +54,9 @@ class Connector(unittest.TestCase):
         self.assertEqual(self.send("task-2", "LOS8-2"), "refused busy vsc-cx1 task-1")
         self.event("SessionStart", "C", "claude")
         self.assertEqual(self.send("task-2", name="vsc-cc1"), "refused ticket_owned vsc-cx1 task-1")
+        with mock.patch.object(agents.Path, "home", return_value=Path(self.id())):  # Buzz hears who holds it, and nothing is kept
+            self.assertEqual(agents.gateway("start vsc-cc1 LOS8-1 task-2", "go"), ("refused ticket_busy vsc-cx1", 19))
+        self.assertFalse(agents.task_path("task-2").exists())
         self.event("Stop", "B", last_assistant_message="[done task-1]")
         self.assertEqual(self.state("task-1"), "taken")
         for said in ("", "about something else", "I cannot write [done task-1] yet, a test fails",

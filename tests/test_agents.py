@@ -778,6 +778,24 @@ class Connector(unittest.TestCase):
             self.assertEqual(agents.gateway("v1 reset LOS8-1 reset-2 jim_asked", ""), ("refused no_app_cc1", 3))
         resume.assert_called_once_with("one", "/")  # no folder recorded: the home folder is used
 
+    def test_buzz_gets_its_answer_with_each_file_and_the_process_list_read_once(self):
+        """Dec 28: `status` took 48 seconds on the Mac, because every agent's line read every task, chat and process again."""
+        for n in range(1, 7):
+            name = f"orca-cx{n}"
+            agents.write(agents.STATE / "windows" / f"{name}.json", {"name": name, "session": name, "pid": 5, "began": "then"})
+            agents.write(agents.task_path(f"open-{n}"), {"task": f"open-{n}", "ticket": f"LOS8-{n}", "name": name, "session": name, "state": "taken",
+                                                         "sent": agents.time.time(), "taken": agents.time.time() - agents.IDLE, "pid": 5, "began": "then"})
+        self.queue.return_value = mock.Mock(returncode=0, stdout="")
+        whole = agents.read
+        for question in ("v1 list", "v1 status orca-cx1", "v1 reply orca-cx1 open-1"):
+            read = []
+            self.queue.reset_mock()
+            with mock.patch.object(agents, "read", lambda path: read.append(path) or whole(path)):
+                self.assertEqual(agents.gateway(question, "")[1], 0)
+            self.assertLessEqual(self.queue.call_count, 1, question)
+            self.assertLessEqual(max(map(read.count, read)), 4, question)
+        self.assertIsNone(agents._seen)  # the next question looks again
+
 
 if __name__ == "__main__":
     unittest.main()

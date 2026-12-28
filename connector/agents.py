@@ -22,7 +22,7 @@ A task for a closed Orca name goes to the newest finished chat in that name's ow
 with the task as its first message. "codex" or "claude" is any idle chat, or a new one."""
 
 import fcntl
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import json
 import os
 import re
@@ -179,7 +179,33 @@ def locked(name="lock", wait=True):
         return None
 
 
+_seen = None
+
+
+@contextmanager
+def snapshot():
+    """While one question is answered, each file and process is looked up once: Buzz waits under five seconds for an answer."""
+    global _seen
+    before, _seen = _seen, {} if _seen is None else _seen
+    try:
+        yield
+    finally:
+        _seen = before
+
+
+def once(key, look):
+    if _seen is None:
+        return look()
+    if key not in _seen:
+        _seen[key] = look()
+    return _seen[key]
+
+
 def ps(field, pid):
+    return once(("ps", field, str(pid)), lambda: _ps(field, pid))
+
+
+def _ps(field, pid):
     # One clock and language for everyone: a chat and a sender with different settings must read the same start time.
     done = subprocess.run(["/bin/ps", "-o", field + "=", "-p", str(pid)], capture_output=True, text=True, check=False,
                           env={"LC_ALL": "C", "TZ": "UTC"})
@@ -201,7 +227,7 @@ def window(name):
 
 def chats():
     """Every chat that got a name, open or not."""
-    return [chat for chat in map(read, sorted((STATE / "windows").glob("*.json"))) if chat.get("name")]
+    return once("chats", lambda: [chat for chat in map(read, sorted((STATE / "windows").glob("*.json"))) if chat.get("name")])
 
 
 def spot(name):
@@ -293,7 +319,8 @@ def background_running(chat, me=0):
     if not chat.get("pid"):
         return False
     try:
-        done = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True, timeout=2, check=False)
+        done = once("processes", lambda: subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True, timeout=2,
+                                                        check=False))
         output = done.stdout if isinstance(done.stdout, str) else ""
         rows = {}
         for line in output.splitlines():
@@ -379,7 +406,7 @@ def used_at(chat):
 
 def app_records():
     """The Claude app's own record of each of its chats. The app may change these files one day; then every chat counts as opened by Jim."""
-    return [about for about in map(read, APP_FILES.glob("*/*/local_*.json")) if about.get("cliSessionId")]
+    return once("app", lambda: [about for about in map(read, APP_FILES.glob("*/*/local_*.json")) if about.get("cliSessionId")])
 
 
 LAYOUT_FRESH = 600  # seconds a layout reading of the Claude app counts; older, an app chat's place is unknown
@@ -969,9 +996,10 @@ def hook(kind, event, me):
 def rows():
     """One line per agent, in the form Buzz reads: the open chats, then the closed ones that a task starts."""
     found, folders = {}, [folder.name.removesuffix("-v8") for folder in ORCA_FOLDERS.glob("orca-c*-v8")]
+    jobs = open_tasks()
     for name in sorted({chat["name"] for chat in chats()} | {name for name in folders if NAME.fullmatch(name)}):
         place, chat = spot(name)[0], window(name)
-        job = next((t for t in open_tasks() if t["name"] == name), {})
+        job = next((t for t in jobs if t["name"] == name), {})
         where, when = app_place(chat) if place == "claude-app" else ("", "")
         if where == "gone":
             continue  # the app archived it or its process ended: no live row
@@ -1021,7 +1049,8 @@ def gateway(command, text):
         return f"refused contract {CONTRACT}", 18
     name = words[0] if words else ""
     if verb == "list" and not words:
-        return "\n".join(rows().values()), 0
+        with snapshot():
+            return "\n".join(rows().values()), 0
     if verb == "name" and len(words) == 2:
         return name_app_session(*words)
     if verb == "rename" and len(words) in (2, 3) and (len(words) == 2 or words[2].isdigit()):
@@ -1063,11 +1092,13 @@ def gateway(command, text):
         return ("none_live " + name, 0) if verb in ("status", "reply", "cancel") and re.fullmatch(r"[a-z0-9_.-]{1,40}", name) else ("refused bad_request", 2)
     if verb == "cancel" and 1 <= len(words) <= 3 and all(one.isdigit() or one == "jim_asked" for one in words[1:]):
         return cancel(*words)
-    row = rows().get(name, f"{name} - vscode registered 0 ended state=finished project=life-os-v8")
+    with snapshot():
+        row = rows().get(name)
+        said = reply(words[1])[0] if verb == "reply" and len(words) in (2, 3) else ""
     if verb == "status" and len(words) in (1, 2):
-        return row if name in rows() else f"none_live {name}", 0
-    if verb == "reply" and len(words) in (2, 3):
-        said = reply(words[1])[0]
+        return row or f"none_live {name}", 0
+    row = row or f"{name} - vscode registered 0 ended state=finished project=life-os-v8"
+    if said:
         state = {"answered": "replied", "stopped": "replied", "never_taken": "replied",
                  "sent": "working", "taken": "working", "working": "working", "ended": "working",
                  "refused": "dispatch_not_found"}.get(said.split()[0], "no_reply_yet")
@@ -1143,7 +1174,9 @@ def main(argv):
     finally:
         if _awake_allowed:
             try:
-                _awake_sync(open_tasks())
+                with snapshot():
+                    tasks = open_tasks()
+                _awake_sync(tasks)
             except Exception:
                 pass  # sleep management must never change the connector's result
 

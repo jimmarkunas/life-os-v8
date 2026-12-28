@@ -835,6 +835,21 @@ class Connector(unittest.TestCase):
         self.assertEqual(self.queue.call_count, 1)
         self.assertIsNone(agents._seen)
 
+    def test_a_question_from_buzz_is_answered_while_another_program_keeps_the_lock(self):
+        self.event("SessionStart")
+        self.assertEqual(self.send("task-1"), "sent vsc-cx1 task-1")
+        self.event("UserPromptSubmit", prompt="(task task-1, LOS8-1) go")
+        old = dict(agents.read(agents.task_path("task-1")), taken=1)
+        agents.write(agents.task_path("task-1"), old)
+        began = agents.time.monotonic()
+        with agents.locked():
+            said = agents.gateway("v1 reply vsc-cx1 task-1", "")[0]
+        self.assertLess(agents.time.monotonic() - began, 4)
+        self.assertIn("Task stopped", said)
+        self.assertEqual(agents.read(agents.task_path("task-1")), old)  # nothing is written without the lock
+        agents.gateway("v1 reply vsc-cx1 task-1", "")
+        self.assertEqual(agents.read(agents.task_path("task-1"))["state"], "stopped")
+
 
 if __name__ == "__main__":
     unittest.main()

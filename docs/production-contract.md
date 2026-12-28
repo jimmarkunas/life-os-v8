@@ -1,10 +1,10 @@
 # LIFE OS Production Contract (V8)
 
-**DRAFT. Not in force.** Until Jim approves this text, the contract in force is [life-os-v7 `docs/life-os-production-contract.md`](https://github.com/jimmarkunas/life-os-v7/blob/main/docs/life-os-production-contract.md) with its seven parts. Once approved, this file is the only copy.
+**In force since December 27, 2026 (Jim, 11:20 PM CT).** This file and its parts are the only copy. The older V7 contract (v2.15.30) is replaced and stays in V7's git history.
 
 | Version | Status | Approval | Replaces |
 | --- | --- | --- | --- |
-| V8 1.0 | Draft | none yet; Jim's yes and the exact commit go on LOS8-33 | V7 v2.15.30 |
+| V8 1.0 | In force | Jim, December 27, 2026, 11:20 PM CT; the exact commit is on LOS8-33 | V7 v2.15.30 |
 
 **Approving this text turns nothing on.** It decides which rules count. Moving a job, a release, a login, a schedule and archiving V7 each still need their own yes.
 

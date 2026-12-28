@@ -1,6 +1,6 @@
 # Mail, hiring and recruiters
 
-Part of the [Production Contract](../production-contract.md). **DRAFT. Not in force.**
+Part of the [Production Contract](../production-contract.md).
 
 ## 8. Mail
 

@@ -1,6 +1,6 @@
 # Daily Report, Calendar, money and orders
 
-Part of the [Production Contract](../production-contract.md). **DRAFT. Not in force.**
+Part of the [Production Contract](../production-contract.md).
 
 ## 10. Daily Report, Calendar, money and orders
 

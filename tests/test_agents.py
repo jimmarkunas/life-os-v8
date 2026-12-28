@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import re
 import tempfile
 import threading
 import unittest
@@ -471,7 +472,9 @@ class Connector(unittest.TestCase):
             self.assertEqual(agents.gateway("start vsc-cx1 LIFE-3 task-4 1", "go"), ("refused none_live_window", 3))
             self.assertEqual(agents.gateway("status app-cc1", ""), ("none_live app-cc1", 0))
             self.assertEqual(agents.gateway("start orca-cc1 LIFE-1 task-3", "go")[1], 3)
-            for bad in ("", "rename vsc-cx1 x", "start vsc-cx1", "list; id", "exec id"):
+            self.assertEqual(agents.gateway("rename vsc-cx1 x", "")[0], "refused not_a_label")
+            self.assertEqual(agents.gateway("rename vsc-cx1 app-cc2", "")[0], "refused unknown_agent")
+            for bad in ("", "start vsc-cx1", "list; id", "exec id"):
                 self.assertEqual(agents.gateway(bad, "")[0], "refused bad_request")
             self.assertEqual(agents.gateway("v1 list", ""), agents.gateway("list", ""))
             for other in ("v2 list", "v2 start vsc-cx1 LIFE-9 task-9", "v0"):  # refused before anything starts
@@ -560,11 +563,87 @@ class Connector(unittest.TestCase):
         self.assertEqual(agents.record_layout('{"on_screen":["local_one","local_two"]}'), ("layout 2", 0))
         self.assertEqual(agents.window("app-cc1")["session"], "two")
 
-    def test_agent_rename_gateway_word_reaches_the_app_registry(self):
+    RENAMED = re.compile(  # what Buzz accepts, from lifeos/platform/agent_start.py
+        r"^renamed ([a-z0-9][a-z0-9_.-]{0,39}) ([a-z0-9][a-z0-9_.-]{0,39}) (orca|vscode|claude-app|other) ([A-Za-z0-9_.-]{1,80}) "
+        r"(notified|unconfirmed|not_delivered|unchanged)((?: relabeled [A-Za-z0-9_.-]{1,80} [a-z0-9][a-z0-9_.-]{0,39})*)$"
+    )
+
+    def test_agent_rename_is_answered_in_the_form_buzz_accepts_and_a_repeat_changes_nothing(self):
         self.app_chats()
-        self.assertEqual(agents.gateway("rename app-cc1 app-cc2", ""), ("named one app-cc2", 0))
-        self.assertEqual(agents.window("app-cc2")["session"], "one")
+        said, code = agents.gateway("v1 rename app-cc1 app-cc2", "")
+        self.assertEqual((said, code), ("renamed app-cc1 app-cc2 claude-app one notified relabeled two app-cc1", 0))
+        self.assertTrue(self.RENAMED.match(said))
+        self.assertEqual([agents.window(f"app-cc{n}")["session"] for n in (1, 2)], ["two", "one"])
+        self.assertEqual(agents.gateway("v1 rename app-cc1 app-cc2", ""), ("renamed app-cc1 app-cc2 claude-app one unchanged", 0))
+        self.assertEqual([agents.window(f"app-cc{n}")["session"] for n in (1, 2)], ["two", "one"])  # not swapped back
+        self.assertEqual(agents.gateway("rename app-cc1 notaname", "")[0], "refused not_a_label")
+        self.assertEqual(agents.gateway("rename vsc-cx1 app-cc2", "")[0], "refused unknown_agent")
+
+    def test_a_name_given_while_a_task_is_open_survives_every_layout_reading_and_applies_when_the_task_ends(self):
+        self.app_chats()
+        agents.send("app-cc1", "task-1", "LOS8-1", "go")
+        agents.take("task-1", "one")
+        self.assertEqual(agents.gateway("name two app-cc1", ""), ("name_pending two app-cc1", 0))
+        for reading in ('{"on_screen":["local_one","local_two"]}', '{"on_screen":["local_two","local_one"]}', '{"on_screen":[]}'):
+            agents.record_layout(reading)
+        self.assertEqual([agents.window(f"app-cc{n}")["session"] for n in (1, 2)], ["one", "two"])
+        self.assertFalse(agents.window("app-cc2").get("manual_name"))  # not pinned under the wrong name meanwhile
+        self.event("Stop", "one", "claude", last_assistant_message="done\n[done task-1]")
+        self.assertEqual([agents.window(f"app-cc{n}")["session"] for n in (1, 2)], ["two", "one"])
+        self.assertTrue(agents.window("app-cc1")["manual_name"])
+        agents.record_layout('{"on_screen":["local_one","local_two"]}')  # the pin holds
         self.assertEqual(agents.window("app-cc1")["session"], "two")
+        self.assertFalse((agents.STATE / "pending_name.json").exists())
+
+    def test_a_rename_while_a_task_is_open_is_unconfirmed_and_asking_again_changes_nothing(self):
+        self.app_chats()
+        agents.send("app-cc1", "task-1", "LOS8-1", "go")
+        agents.take("task-1", "one")
+        first = agents.gateway("rename app-cc1 app-cc2", "")[0]
+        self.assertEqual(first, "renamed app-cc1 app-cc2 claude-app one unconfirmed")
+        self.assertTrue(self.RENAMED.match(first))
+        self.assertEqual(agents.gateway("rename app-cc1 app-cc2", "")[0], first)
+        self.event("Stop", "one", "claude", last_assistant_message="done\n[done task-1]")
+        self.assertEqual([agents.window(f"app-cc{n}")["session"] for n in (1, 2)], ["two", "one"])
+        self.assertEqual(agents.gateway("rename app-cc1 app-cc2", "")[0], "renamed app-cc1 app-cc2 claude-app one unchanged")
+        self.assertEqual(agents.window("app-cc2")["session"], "one")
+
+    def test_a_layout_reading_older_than_ten_minutes_never_swaps_names(self):
+        self.app_chats()
+        agents.write(agents.STATE / "layout.json", {"read_at": agents.time.time() - agents.LAYOUT_FRESH - 1, "on_screen": ["two", "one"]})
+        self.event("Stop", "one", "claude", last_assistant_message="fine")
+        self.assertEqual([agents.window(f"app-cc{n}")["session"] for n in (1, 2)], ["one", "two"])
+        agents.write(agents.STATE / "layout.json", {"read_at": agents.time.time(), "on_screen": ["two", "one"]})
+        self.event("Stop", "one", "claude", last_assistant_message="fine")
+        self.assertEqual([agents.window(f"app-cc{n}")["session"] for n in (1, 2)], ["two", "one"])
+
+    def test_name_works_with_one_app_chat_open(self):
+        self.table["command"] = "claude"
+        os.environ["CLAUDE_CODE_ENTRYPOINT"] = "claude-desktop"
+        self.app_record("one")
+        self.assertIn("You are APP-CC1.", str(self.event("SessionStart", "one", "claude")))
+        self.assertEqual(agents.gateway("name one app-cc2", ""), ("named one app-cc2", 0))
+        self.assertEqual(agents.window("app-cc2")["session"], "one")
+        self.assertEqual(agents.window("app-cc1"), {})
+        self.assertEqual(agents.named("one")["name"], "app-cc2")
+        self.assertEqual(agents.gateway("name one app-cc1", ""), ("named one app-cc1", 0))
+
+    def test_no_swap_in_the_middle_of_a_turn_also_one_jim_started_himself(self):
+        self.app_chats()
+        self.event("UserPromptSubmit", "two", "claude", prompt="a question of Jim's")
+        self.assertEqual(agents.record_layout('{"on_screen":["local_two","local_one"]}')[0], "layout 2")
+        self.event("Stop", "one", "claude", last_assistant_message="fine")  # the other chat ends, this one still turns
+        self.assertEqual([agents.window(f"app-cc{n}")["session"] for n in (1, 2)], ["one", "two"])
+        self.event("Stop", "two", "claude", last_assistant_message="fine")  # at its end
+        self.assertEqual([agents.window(f"app-cc{n}")["session"] for n in (1, 2)], ["two", "one"])
+
+    def test_a_name_given_in_words_waits_for_the_end_of_a_turn(self):
+        self.app_chats()
+        self.event("UserPromptSubmit", "one", "claude", prompt="a question of Jim's")
+        self.assertEqual(agents.name_app_session("two", "APP-CC1"), ("name_pending two app-cc1", 0))
+        self.assertEqual(agents.window("app-cc1")["session"], "one")
+        self.event("Stop", "one", "claude", last_assistant_message="fine")
+        self.assertEqual([agents.window(f"app-cc{n}")["session"] for n in (1, 2)], ["two", "one"])
 
     def test_app_layout_ignores_helper_and_closed_chats(self):
         self.app_chats()

@@ -411,27 +411,50 @@ def app_task_open():
     return False
 
 
+PENDING, REPEAT = "pending_name.json", 300  # a name given while a task is open; seconds in which the same rename again changes nothing
+
+
+def _give(target, other, wanted):
+    """The chat `target` takes the app name `wanted`; the other app chat, if there is one, takes the other. -> the other's id."""
+    rest = "app-cc2" if wanted == "app-cc1" else "app-cc1"
+    old = target["name"]
+    for name, chat, mine in ((wanted, target, True), (rest, other, False)):
+        if chat:
+            chat.update(name=name, manual_name=mine, name_notice=f"You are {name.upper()}.")
+            write(STATE / "windows" / f"{name}.json", chat)
+    if not other and old != wanted:
+        (STATE / "windows" / f"{old}.json").unlink(missing_ok=True)  # one chat, one record
+    last = read(STATE / "app-cc1-last.json")
+    holder = target if wanted == "app-cc1" else other
+    if last and holder:
+        write(STATE / "app-cc1-last.json", {**last, "session": holder["session"]})
+    return other["session"] if other else ""
+
+
+def _busy(current):
+    """A task is open on an app chat, or one of them is in the middle of a turn: a name changes between turns, never in one."""
+    return app_task_open() or any(turning(chat) for chat in current if chat)
+
+
 def reconcile_app_names():
-    """Keep app labels in recorded split-view order; a live task or explicit name waits/holds."""
-    layout = read(STATE / "layout.json")
+    """Keep app labels in recorded split-view order. A name Jim gave while a task was open is kept apart from the layout and applies once
+    nothing is open or turning; a layout reading older than LAYOUT_FRESH never swaps names."""
     current = [window(name) for name in ("app-cc1", "app-cc2")]
-    if app_task_open():
+    if _busy(current):
         return False
-    pending = layout.get("pending_name")
-    if isinstance(pending, list) and len(pending) == 2 and pending[1] in ("app-cc1", "app-cc2"):
-        target = named(pending[0])
-        if target and target in current:
-            other = next(chat for chat in current if chat["session"] != target["session"])
-            by_name = {pending[1]: target, "app-cc2" if pending[1] == "app-cc1" else "app-cc1": other}
-            for name, chat in by_name.items():
-                chat.update(name=name, manual_name=(chat["session"] == target["session"]), name_notice=f"You are {name.upper()}.")
-                write(STATE / "windows" / f"{name}.json", chat)
-            last = read(STATE / "app-cc1-last.json")
-            if last:
-                write(STATE / "app-cc1-last.json", {**last, "session": by_name["app-cc1"]["session"]})
-            write(STATE / "layout.json", {key: value for key, value in layout.items() if key != "pending_name"})
+    pending = read(STATE / PENDING)
+    if pending:
+        target = named(pending.get("session", ""))
+        mine = [chat for chat in current if chat and chat["session"] == target.get("session")]
+        if mine and live(mine[0]) and pending.get("name") in ("app-cc1", "app-cc2") and time.time() - pending.get("at", 0) < 86400:
+            other = next((chat for chat in current if chat and chat["session"] != mine[0]["session"]), None)
+            _give(mine[0], other, pending["name"])
+            (STATE / PENDING).unlink(missing_ok=True)
             return True
-    if any(chat.get("manual_name") for chat in current):
+        (STATE / PENDING).unlink(missing_ok=True)  # that chat is gone: the wish goes with it
+    layout = read(STATE / "layout.json")
+    at = layout.get("read_at")
+    if not isinstance(at, (int, float)) or time.time() - at > LAYOUT_FRESH or any(chat.get("manual_name") for chat in current if chat):
         return False
     sessions = {chat.get("session") for chat in current}
     shown = [session for session in layout.get("on_screen", []) if session in sessions and app_place(named(session))[0] != "gone" and starter(session) == ""]
@@ -447,29 +470,53 @@ def reconcile_app_names():
     return True
 
 
+def _rename_chat(session, wanted):
+    """-> (done | unchanged | pending, the chat, the other chat's id and name when it changed) or (refused word, None, ())."""
+    if wanted not in ("app-cc1", "app-cc2"):
+        return "refused bad_name", None, ()
+    target = named(session)
+    records = [window(name) for name in ("app-cc1", "app-cc2")]
+    if not target or target not in records or starter(session) != "" or not live(target):
+        return "refused unknown_app_chat", None, ()
+    other = next((chat for chat in records if chat and chat["session"] != session), None)
+    if _busy(records):
+        write(STATE / PENDING, {"session": session, "name": wanted, "at": time.time()})  # apart from the layout: no reading rewrites it
+        return "pending", target, ()
+    if target["name"] == wanted and target.get("manual_name"):
+        return "unchanged", target, ()
+    rest = "app-cc2" if wanted == "app-cc1" else "app-cc1"
+    moved = ((other["session"], rest),) if other and other["name"] != rest else ()
+    _give(target, other, wanted)
+    (STATE / PENDING).unlink(missing_ok=True)
+    return "done", target, moved
+
+
 def name_app_session(session, wanted):
     wanted = wanted.lower()
-    if wanted not in ("app-cc1", "app-cc2"):
-        return "refused bad_name", 2
     with locked():
-        target = named(session)
-        records = [window(name) for name in ("app-cc1", "app-cc2")]
-        if not target or target not in records or starter(session) != "" or not live(target):
-            return "refused unknown_app_chat", 3
-        if app_task_open():
-            target["manual_name"] = wanted
-            write(STATE / "windows" / f"{target['name']}.json", target)
-            write(STATE / "layout.json", {**read(STATE / "layout.json"), "pending_name": [session, wanted]})
-            return f"name_pending {session} {wanted}", 0
-        other = next(chat for chat in records if chat["session"] != session)
-        by_name = {wanted: target, "app-cc2" if wanted == "app-cc1" else "app-cc1": other}
-        for name, chat in by_name.items():
-            chat.update(name=name, manual_name=(chat["session"] == session), name_notice=f"You are {name.upper()}.")
-            write(STATE / "windows" / f"{name}.json", chat)
-        last = read(STATE / "app-cc1-last.json")
-        if last:
-            write(STATE / "app-cc1-last.json", {**last, "session": by_name["app-cc1"]["session"]})
-    return f"named {session} {wanted}", 0
+        what, _, _ = _rename_chat(session, wanted)
+    return (f"{'name_pending' if what == 'pending' else 'named'} {session} {wanted}", 0) if what in ("pending", "done", "unchanged") else (what, 2 if what.endswith("bad_name") else 3)
+
+
+def rename_app_chat(agent, wanted, pid=""):
+    """Buzz's agent_rename: `renamed <agent> <new> claude-app <id> <notice>`. The same request again within REPEAT seconds changes nothing."""
+    if wanted not in ("app-cc1", "app-cc2"):
+        return "refused not_a_label", 2
+    with locked():
+        before, asked = read(STATE / "renamed.json"), {"agent": agent, "new": wanted}
+        if {k: before.get(k) for k in asked} == asked and time.time() - before.get("at", 0) < REPEAT:  # the same request again: its first answer
+            waits = (STATE / PENDING).exists() and read(STATE / PENDING).get("session") == before.get("session")
+            if waits or named(before["session"]).get("name") == wanted:
+                return f"renamed {agent} {wanted} claude-app {before['session']} {'unconfirmed' if waits else 'unchanged'}", 0
+        chat = window(agent)
+        if agent not in ("app-cc1", "app-cc2") or not chat or (pid and str(chat.get("pid")) != pid):
+            return "refused unknown_agent", 3
+        what, target, moved = _rename_chat(chat["session"], wanted)
+        if target is None:
+            return "refused rename_failed", 3
+        write(STATE / "renamed.json", {**asked, "session": target["session"], "at": time.time(), "pending": what == "pending"})
+        notice = {"pending": "unconfirmed", "done": "notified", "unchanged": "unchanged"}[what]
+        return f"renamed {agent} {wanted} claude-app {target['session']} {notice}" + "".join(f" relabeled {one} {name}" for one, name in moved), 0
 
 
 def name_notice(session, what):
@@ -977,8 +1024,8 @@ def gateway(command, text):
         return "\n".join(rows().values()), 0
     if verb == "name" and len(words) == 2:
         return name_app_session(*words)
-    if verb == "rename" and len(words) == 2 and all(re.fullmatch(r"app-cc[12]", one) for one in words):
-        return name_app_session(window(words[0]).get("session", ""), words[1])
+    if verb == "rename" and len(words) in (2, 3) and (len(words) == 2 or words[2].isdigit()):
+        return rename_app_chat(*words)
     if verb == "reset" and len(words) == 3 and words[2] == "jim_asked" and TICKET.fullmatch(words[0]) and TASK.fullmatch(words[1]):
         said, code = reset(*words[:2])  # Buzz adds jim_asked only for CHAT-CL1 quoting Jim: the only time the screen may change
         return (f"reset_sent app-cc1 {words[1]}", 0) if not code else (said, code)

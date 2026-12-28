@@ -362,9 +362,21 @@ def background_running(chat, me=0):
         return True
 
 
-def all_tasks(lock=True):
+def lock_soon(seconds=0.5):
+    """The lock when it comes free within half a second, else None."""
+    until = time.monotonic() + seconds
+    while not (held := locked(wait=False)) and time.monotonic() < until:
+        time.sleep(0.05)
+    return held
+
+
+def all_tasks(lock=True, hurry=False):
+    """Every task, those past their time marked as stopped. `lock` False: the caller holds the lock. `hurry`: a question from Buzz
+    waits half a second at most; when another program keeps the lock, the answer is the same but nothing is written or sent."""
     tasks, now, stopped = [], time.time(), []
-    with locked() if lock else nullcontext(), snapshot():
+    held = lock_soon() if lock and hurry else locked() if lock else None
+    writes = bool(held) or not lock
+    with held or nullcontext(), snapshot():
         for path in sorted((STATE / "tasks").glob("*.json")):
             task = read(path)
             chat = named(task.get("session", ""))
@@ -372,7 +384,9 @@ def all_tasks(lock=True):
             if task.get("state") == "taken" and (now - task.get("taken", now) >= TAKEN_MAX or
                     not turning(chat) and now - idle_at >= IDLE and not background_running(chat)):
                 current = read(path)  # re-read under the lock before expiring it
-                if current.get("state") == "taken":
+                if not writes:
+                    task = dict(current, state="stopped", stopped_at=now) if current.get("state") == "taken" else current
+                elif current.get("state") == "taken":
                     task = dict(current, state="stopped", stopped_at=now)
                     write(path, task)
                     if task.get("reply_to"):
@@ -382,7 +396,7 @@ def all_tasks(lock=True):
             if task.get("state") == "stopped" and task.get("reply_to") and task not in stopped:
                 stopped.append(task)
             tasks.append(task)
-    if lock:
+    if held:
         for task in stopped:
             send_back(task, f"{task['name'].upper()} stopped task {task['task']} at "
                       f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(task['stopped_at']))}. Last words:\n\n"
@@ -402,8 +416,8 @@ def new_tasks():
     return found
 
 
-def open_tasks(lock=True):
-    return [t for t in all_tasks(lock) if is_open(t) and not t.get("answer_to")]  # an answer on its way back is nobody's job
+def open_tasks(lock=True, hurry=False):
+    return [t for t in all_tasks(lock, hurry) if is_open(t) and not t.get("answer_to")]  # an answer on its way back is nobody's job
 
 
 def used_at(chat):
@@ -852,7 +866,7 @@ def take(task, session):
 
 
 def reply(task):
-    found = next((one for one in all_tasks() if one.get("task") == task), {}) if TASK.fullmatch(task) else {}
+    found = next((one for one in all_tasks(hurry=True) if one.get("task") == task), {}) if TASK.fullmatch(task) else {}
     if not found:
         return "refused no_such_task", 8
     if found["state"] == "answered":
@@ -1009,7 +1023,7 @@ def hook(kind, event, me):
 def rows():
     """One line per agent, in the form Buzz reads: the open chats, then the closed ones that a task starts."""
     found, folders = {}, [folder.name.removesuffix("-v8") for folder in ORCA_FOLDERS.glob("orca-c*-v8")]
-    jobs = open_tasks()
+    jobs = open_tasks(hurry=True)
     for name in sorted({chat["name"] for chat in chats()} | {name for name in folders if NAME.fullmatch(name)}):
         place, chat = spot(name)[0], window(name)
         job = next((t for t in jobs if t["name"] == name), {})
@@ -1194,7 +1208,7 @@ def main(argv):
         if _awake_allowed:
             try:
                 with snapshot():
-                    tasks = open_tasks()
+                    tasks = open_tasks(hurry=True)
                 _awake_sync(tasks)
             except Exception:
                 pass  # sleep management must never change the connector's result

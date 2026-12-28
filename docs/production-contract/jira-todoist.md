@@ -26,7 +26,12 @@ One feature: reads, rules, one hourly job, and sprint tools kept apart. Ticket h
 - In the last week of December, March, June and September, the goals for the next quarter are set on both boards.
 - A program drafts each board's task list from Jira. A draft gives no credit by itself: **Jim approves the list**, by 11:59 PM CT on the last day of that month. The approved list is frozen, loaded by a program and read back.
 - Before the quarter starts, a check confirms that both boards have goals, tasks, an approved list and the previous quarter's baseline. Anything missing leaves an Agent Inbox item; a missing list never passes quietly.
-- **Not built yet.** Until it is, each step is done by hand on the same dates.
+- **Built in V7, which still runs it** (LIFE-1375: `lifeos/accountability/quarter.py` and `quarter_due.py`):
+  - The daily Jira reconcile checks both boards in the last seven days before a quarter starts (the first Wednesday of January, April, July and October) and on its first day. It writes nothing to Jira and sends one phone alert per set of gaps; a check that cannot run alerts too.
+  - Draft, load and figures are manual commands (`python -m lifeos.accountability.quarter`). `load` needs Jim's approval words, never made up by an agent.
+- **Still by hand:** setting the goals, and Jim's approval, on the dates above. For Q1 2027 the daily check first runs December 30, one day before the approval deadline.
+- **Gap:** the daily check leaves no Agent Inbox item, because the Jira job holds no inbox token. While phone alerts are off (section 3) it tells nobody, so `check --live`, which leaves the item, is run by hand in that window.
+- **For whoever ports the Jira job:** the check moves with the reconcile, for both boards and the same days, and a failing metric promotion must not silence it. Its gaps must leave an Agent Inbox item while phone alerts are off; giving the job that access needs Jim's yes. Move the manual commands and the approved lists (`lifeos/accountability/mej_quarter_membership.json`) too.
 
 **Shared accountability page:** V7's weekly and quarterly views are its one writer; legacy figures are official, v2 a preview. The old dashboard sync stays retired. The page's Must-Wins, archive, Jim's toggles, links and content are preserved.
 

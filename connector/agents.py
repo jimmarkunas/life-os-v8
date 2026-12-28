@@ -395,8 +395,139 @@ def record_layout(text):
     if not isinstance(shown, list) or not all(isinstance(one, str) and TASK.fullmatch(one) for one in shown) or len(shown) > 20:
         return "refused bad_layout", 2
     ids = {about["sessionId"]: about["cliSessionId"] for about in app_records() if about.get("sessionId")}
-    write(STATE / "layout.json", {"read_at": time.time(), "on_screen": sorted({ids.get(one, one) for one in shown})})
-    return f"layout {len(shown)}", 0
+    layout = list(dict.fromkeys(ids.get(one, one) for one in shown))
+    with locked():
+        write(STATE / "layout.json", {"read_at": time.time(), "on_screen": layout})
+        swapped = reconcile_app_names()
+    return ("layout " + str(len(shown)) + (" swapped APP-CC1 and APP-CC2" if swapped else "")), 0
+
+
+def app_task_open():
+    sessions = {window(name).get("session") for name in ("app-cc1", "app-cc2")}
+    for path in (STATE / "tasks").glob("*.json"):
+        task = read(path)
+        if task.get("state") in ("sent", "taken") and (task.get("session") in sessions or task.get("name") in ("app-cc1", "app-cc2")) and is_open(task):
+            return True
+    return False
+
+
+PENDING, REPEAT = "pending_name.json", 300  # a name given while a task is open; seconds in which the same rename again changes nothing
+
+
+def _give(target, other, wanted):
+    """The chat `target` takes the app name `wanted`; the other app chat, if there is one, takes the other. -> the other's id."""
+    rest = "app-cc2" if wanted == "app-cc1" else "app-cc1"
+    old = target["name"]
+    for name, chat, mine in ((wanted, target, True), (rest, other, False)):
+        if chat:
+            chat.update(name=name, manual_name=mine, name_notice=f"You are {name.upper()}.")
+            write(STATE / "windows" / f"{name}.json", chat)
+    if not other and old != wanted:
+        (STATE / "windows" / f"{old}.json").unlink(missing_ok=True)  # one chat, one record
+    last = read(STATE / "app-cc1-last.json")
+    holder = target if wanted == "app-cc1" else other
+    if last and holder:
+        write(STATE / "app-cc1-last.json", {**last, "session": holder["session"]})
+    return other["session"] if other else ""
+
+
+def _busy(current):
+    """A task is open on an app chat, or one of them is in the middle of a turn: a name changes between turns, never in one."""
+    return app_task_open() or any(turning(chat) for chat in current if chat)
+
+
+def reconcile_app_names():
+    """Keep app labels in recorded split-view order. A name Jim gave while a task was open is kept apart from the layout and applies once
+    nothing is open or turning; a layout reading older than LAYOUT_FRESH never swaps names."""
+    current = [window(name) for name in ("app-cc1", "app-cc2")]
+    if _busy(current):
+        return False
+    pending = read(STATE / PENDING)
+    if pending:
+        target = named(pending.get("session", ""))
+        mine = [chat for chat in current if chat and chat["session"] == target.get("session")]
+        if mine and live(mine[0]) and pending.get("name") in ("app-cc1", "app-cc2") and time.time() - pending.get("at", 0) < 86400:
+            other = next((chat for chat in current if chat and chat["session"] != mine[0]["session"]), None)
+            _give(mine[0], other, pending["name"])
+            (STATE / PENDING).unlink(missing_ok=True)
+            return True
+        (STATE / PENDING).unlink(missing_ok=True)  # that chat is gone: the wish goes with it
+    layout = read(STATE / "layout.json")
+    at = layout.get("read_at")
+    if not isinstance(at, (int, float)) or time.time() - at > LAYOUT_FRESH or any(chat.get("manual_name") for chat in current if chat):
+        return False
+    sessions = {chat.get("session") for chat in current}
+    shown = [session for session in layout.get("on_screen", []) if session in sessions and app_place(named(session))[0] != "gone" and starter(session) == ""]
+    if len(shown) < 2 or shown[:2] == [chat.get("session") for chat in current]:
+        return False
+    left, right = (dict(named(session)) for session in shown[:2])
+    for name, chat, side in (("app-cc1", left, "left"), ("app-cc2", right, "right")):
+        chat.update(name=name, name_notice=f"You are {name.upper()}, the {side} window.")
+        write(STATE / "windows" / f"{name}.json", chat)
+    last = read(STATE / "app-cc1-last.json")
+    if last:
+        write(STATE / "app-cc1-last.json", {**last, "session": left["session"]})
+    return True
+
+
+def _rename_chat(session, wanted):
+    """-> (done | unchanged | pending, the chat, the other chat's id and name when it changed) or (refused word, None, ())."""
+    if wanted not in ("app-cc1", "app-cc2"):
+        return "refused bad_name", None, ()
+    target = named(session)
+    records = [window(name) for name in ("app-cc1", "app-cc2")]
+    if not target or target not in records or starter(session) != "" or not live(target):
+        return "refused unknown_app_chat", None, ()
+    other = next((chat for chat in records if chat and chat["session"] != session), None)
+    if _busy(records):
+        write(STATE / PENDING, {"session": session, "name": wanted, "at": time.time()})  # apart from the layout: no reading rewrites it
+        return "pending", target, ()
+    if target["name"] == wanted and target.get("manual_name"):
+        return "unchanged", target, ()
+    rest = "app-cc2" if wanted == "app-cc1" else "app-cc1"
+    moved = ((other["session"], rest),) if other and other["name"] != rest else ()
+    _give(target, other, wanted)
+    (STATE / PENDING).unlink(missing_ok=True)
+    return "done", target, moved
+
+
+def name_app_session(session, wanted):
+    wanted = wanted.lower()
+    with locked():
+        what, _, _ = _rename_chat(session, wanted)
+    return (f"{'name_pending' if what == 'pending' else 'named'} {session} {wanted}", 0) if what in ("pending", "done", "unchanged") else (what, 2 if what.endswith("bad_name") else 3)
+
+
+def rename_app_chat(agent, wanted, pid=""):
+    """Buzz's agent_rename: `renamed <agent> <new> claude-app <id> <notice>`. The same request again within REPEAT seconds changes nothing."""
+    if wanted not in ("app-cc1", "app-cc2"):
+        return "refused not_a_label", 2
+    with locked():
+        before, asked = read(STATE / "renamed.json"), {"agent": agent, "new": wanted}
+        if {k: before.get(k) for k in asked} == asked and time.time() - before.get("at", 0) < REPEAT:  # the same request again: its first answer
+            waits = (STATE / PENDING).exists() and read(STATE / PENDING).get("session") == before.get("session")
+            if waits or named(before["session"]).get("name") == wanted:
+                return f"renamed {agent} {wanted} claude-app {before['session']} {'unconfirmed' if waits else 'unchanged'}", 0
+        chat = window(agent)
+        if agent not in ("app-cc1", "app-cc2") or not chat or (pid and str(chat.get("pid")) != pid):
+            return "refused unknown_agent", 3
+        what, target, moved = _rename_chat(chat["session"], wanted)
+        if target is None:
+            return "refused rename_failed", 3
+        write(STATE / "renamed.json", {**asked, "session": target["session"], "at": time.time(), "pending": what == "pending"})
+        notice = {"pending": "unconfirmed", "done": "notified", "unchanged": "unchanged"}[what]
+        return f"renamed {agent} {wanted} claude-app {target['session']} {notice}" + "".join(f" relabeled {one} {name}" for one, name in moved), 0
+
+
+def name_notice(session, what):
+    if what != "UserPromptSubmit":
+        return None
+    with locked():
+        chat = named(session)
+        said = chat.pop("name_notice", "")
+        if said:
+            write(STATE / "windows" / f"{chat['name']}.json", chat)
+    return {"hookSpecificOutput": {"hookEventName": what, "additionalContext": said}} if said else None
 
 
 def app_place(chat):
@@ -725,6 +856,7 @@ def hook(kind, event, me):
     desktop = kind == "claude" and os.environ.get("CLAUDE_CODE_ENTRYPOINT") == "claude-desktop"
     app = desktop and not os.environ.get("ORCA_AGENT_SESSION_ID")
     given = what == "UserPromptSubmit" and GIVEN.match(str(event.get("prompt") or ""))
+    told = name_notice(session, what)
     if what in ("UserPromptSubmit", "Stop"):
         with locked():
             if chat := named(session):
@@ -740,7 +872,6 @@ def hook(kind, event, me):
     by = starter(session) if app and what in ("SessionStart", "UserPromptSubmit") else ""
     # An app chat is a helper, lost its name or none was free; an Orca chat was handed a task after its program ended or was started again.
     nameless = app and (by or not named(session)) or given and os.environ.get("ORCA_AGENT_SESSION_ID") and not live(named(session))
-    told = None
     if what == "SessionStart" or what == "UserPromptSubmit" and nameless:
         chain = parents(me)
         programs = [(pid, os.path.basename(ps("comm", pid))) for pid, _ in chain]
@@ -759,8 +890,10 @@ def hook(kind, event, me):
                     told = no_name(session, by, "" if name else what)
                 if not name:
                     return told
+                previous = named(session)
                 unname(session, keep=name)  # Orca and VS Code can open the same Codex thread: it has only its newest name
-                write(STATE / "windows" / f"{name}.json", {"name": name, "kind": kind, "session": session, "pid": host,
+                write(STATE / "windows" / f"{name}.json", {**({"manual_name": True} if previous.get("manual_name") else {}),
+                                                           "name": name, "kind": kind, "session": session, "pid": host,
                                                            "began": ps("lstart", host), "program": ps("comm", host),
                                                            "orca": orca.group(1) if place == "orca" else "",
                                                            "transcript": str(event.get("transcript_path") or "") if app else "",
@@ -807,6 +940,8 @@ def hook(kind, event, me):
             send_back(task, notice)
         if block:
             return {"decision": "block", "reason": "Continue the open task, or close it with its [done TASK] mark: " + ", ".join(block)}
+        with locked():
+            reconcile_app_names()
     elif what == "SessionEnd" and named(session).get("pid") in [pid for pid, _ in parents(me)]:  # the same thread may be open elsewhere by now
         stopped = []
         with locked():
@@ -825,6 +960,7 @@ def hook(kind, event, me):
             with locked():
                 if chat := named(session):
                     write(STATE / "windows" / f"{chat['name']}.json", dict(chat, turn=False, ended_at=time.time()))
+                reconcile_app_names()
         else:
             unname(session)
     return told
@@ -886,6 +1022,10 @@ def gateway(command, text):
     name = words[0] if words else ""
     if verb == "list" and not words:
         return "\n".join(rows().values()), 0
+    if verb == "name" and len(words) == 2:
+        return name_app_session(*words)
+    if verb == "rename" and len(words) in (2, 3) and (len(words) == 2 or words[2].isdigit()):
+        return rename_app_chat(*words)
     if verb == "reset" and len(words) == 3 and words[2] == "jim_asked" and TICKET.fullmatch(words[0]) and TASK.fullmatch(words[1]):
         said, code = reset(*words[:2])  # Buzz adds jim_asked only for CHAT-CL1 quoting Jim: the only time the screen may change
         return (f"reset_sent app-cc1 {words[1]}", 0) if not code else (said, code)

@@ -529,6 +529,55 @@ class Connector(unittest.TestCase):
             with mock.patch.object(agents.time, "time", return_value=now + agents.APP_NAME_HOLD + 1):
                 self.assertIn("You are APP-CC2.", str(self.event("SessionStart", "three", "claude")))
 
+    def test_app_layout_keeps_left_right_order_and_defers_a_swap_until_tasks_end(self):
+        self.app_chats()
+        said, code = agents.record_layout('{"on_screen":["local_two","local_one"]}')
+        self.assertEqual((said, code), ("layout 2 swapped APP-CC1 and APP-CC2", 0))
+        self.assertEqual(agents.read(agents.STATE / "layout.json")["on_screen"], ["two", "one"])
+        self.assertEqual(agents.window("app-cc1")["session"], "two")
+        self.assertEqual(agents.window("app-cc2")["session"], "one")
+        self.assertIn("You are APP-CC1, the left window.", str(self.event("UserPromptSubmit", "two", "claude", prompt="next")))
+        self.assertNotIn("name_notice", agents.window("app-cc1"))
+        agents.send("app-cc1", "task-1", "LOS8-1", "go")
+        agents.take("task-1", "two")
+        said, _ = agents.record_layout('{"on_screen":["local_one","local_two"]}')
+        self.assertNotIn("swapped", said)
+        self.assertEqual(agents.window("app-cc1")["session"], "two")
+        self.event("Stop", "two", "claude", last_assistant_message="done\n[done task-1]")
+        self.assertEqual(agents.window("app-cc1")["session"], "one")
+        self.assertEqual(agents.window("app-cc2")["session"], "two")
+
+    def test_app_names_survive_a_restart_and_a_direct_name_pins_the_chat(self):
+        self.app_chats()
+        self.assertEqual(agents.gateway("name two APP-CC1", ""), ("named two app-cc1", 0))
+        self.assertEqual(agents.window("app-cc1")["session"], "two")
+        self.assertEqual(agents.window("app-cc2")["session"], "one")
+        self.assertIn("You are APP-CC1.", str(self.event("UserPromptSubmit", "two", "claude", prompt="next")))
+        self.event("SessionEnd", "two", "claude")
+        self.assertEqual(agents.window("app-cc1")["session"], "two")
+        self.assertIn("You are APP-CC1.", str(self.event("SessionStart", "two", "claude")))
+        self.assertTrue(agents.window("app-cc1")["manual_name"])
+        self.assertEqual(agents.record_layout('{"on_screen":["local_one","local_two"]}'), ("layout 2", 0))
+        self.assertEqual(agents.window("app-cc1")["session"], "two")
+
+    def test_agent_rename_gateway_word_reaches_the_app_registry(self):
+        self.app_chats()
+        self.assertEqual(agents.gateway("rename app-cc1 app-cc2", ""), ("named one app-cc2", 0))
+        self.assertEqual(agents.window("app-cc2")["session"], "one")
+        self.assertEqual(agents.window("app-cc1")["session"], "two")
+
+    def test_app_layout_ignores_helper_and_closed_chats(self):
+        self.app_chats()
+        self.app_record("helper", spawnedFrom={"sessionId": "local_one"})
+        self.assertIsNone(self.event("SessionStart", "helper", "claude"))
+        self.assertEqual(agents.record_layout('{"on_screen":["local_helper","local_two","local_one"]}'),
+                         ("layout 3 swapped APP-CC1 and APP-CC2", 0))
+        self.assertEqual(agents.named("helper"), {})
+        self.app_record("two", isArchived=True)
+        self.event("SessionEnd", "two", "claude")
+        self.assertEqual(agents.record_layout('{"on_screen":["local_one","local_two"]}'), ("layout 2", 0))
+        self.assertEqual(agents.window("app-cc1")["session"], "two")
+
     def test_an_app_chat_that_was_just_used_keeps_its_name_and_the_nameless_one_is_told_once(self):
         self.app_chats()
         self.assertIsNone(self.event("SessionStart", "three", "claude"))

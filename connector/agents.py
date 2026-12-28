@@ -395,8 +395,92 @@ def record_layout(text):
     if not isinstance(shown, list) or not all(isinstance(one, str) and TASK.fullmatch(one) for one in shown) or len(shown) > 20:
         return "refused bad_layout", 2
     ids = {about["sessionId"]: about["cliSessionId"] for about in app_records() if about.get("sessionId")}
-    write(STATE / "layout.json", {"read_at": time.time(), "on_screen": sorted({ids.get(one, one) for one in shown})})
-    return f"layout {len(shown)}", 0
+    layout = list(dict.fromkeys(ids.get(one, one) for one in shown))
+    with locked():
+        write(STATE / "layout.json", {"read_at": time.time(), "on_screen": layout})
+        swapped = reconcile_app_names()
+    return ("layout " + str(len(shown)) + (" swapped APP-CC1 and APP-CC2" if swapped else "")), 0
+
+
+def app_task_open():
+    sessions = {window(name).get("session") for name in ("app-cc1", "app-cc2")}
+    for path in (STATE / "tasks").glob("*.json"):
+        task = read(path)
+        if task.get("state") in ("sent", "taken") and (task.get("session") in sessions or task.get("name") in ("app-cc1", "app-cc2")) and is_open(task):
+            return True
+    return False
+
+
+def reconcile_app_names():
+    """Keep app labels in recorded split-view order; a live task or explicit name waits/holds."""
+    layout = read(STATE / "layout.json")
+    current = [window(name) for name in ("app-cc1", "app-cc2")]
+    if app_task_open():
+        return False
+    pending = layout.get("pending_name")
+    if isinstance(pending, list) and len(pending) == 2 and pending[1] in ("app-cc1", "app-cc2"):
+        target = named(pending[0])
+        if target and target in current:
+            other = next(chat for chat in current if chat["session"] != target["session"])
+            by_name = {pending[1]: target, "app-cc2" if pending[1] == "app-cc1" else "app-cc1": other}
+            for name, chat in by_name.items():
+                chat.update(name=name, manual_name=(chat["session"] == target["session"]), name_notice=f"You are {name.upper()}.")
+                write(STATE / "windows" / f"{name}.json", chat)
+            last = read(STATE / "app-cc1-last.json")
+            if last:
+                write(STATE / "app-cc1-last.json", {**last, "session": by_name["app-cc1"]["session"]})
+            write(STATE / "layout.json", {key: value for key, value in layout.items() if key != "pending_name"})
+            return True
+    if any(chat.get("manual_name") for chat in current):
+        return False
+    sessions = {chat.get("session") for chat in current}
+    shown = [session for session in layout.get("on_screen", []) if session in sessions and app_place(named(session))[0] != "gone" and starter(session) == ""]
+    if len(shown) < 2 or shown[:2] == [chat.get("session") for chat in current]:
+        return False
+    left, right = (dict(named(session)) for session in shown[:2])
+    for name, chat, side in (("app-cc1", left, "left"), ("app-cc2", right, "right")):
+        chat.update(name=name, name_notice=f"You are {name.upper()}, the {side} window.")
+        write(STATE / "windows" / f"{name}.json", chat)
+    last = read(STATE / "app-cc1-last.json")
+    if last:
+        write(STATE / "app-cc1-last.json", {**last, "session": left["session"]})
+    return True
+
+
+def name_app_session(session, wanted):
+    wanted = wanted.lower()
+    if wanted not in ("app-cc1", "app-cc2"):
+        return "refused bad_name", 2
+    with locked():
+        target = named(session)
+        records = [window(name) for name in ("app-cc1", "app-cc2")]
+        if not target or target not in records or starter(session) != "" or not live(target):
+            return "refused unknown_app_chat", 3
+        if app_task_open():
+            target["manual_name"] = wanted
+            write(STATE / "windows" / f"{target['name']}.json", target)
+            write(STATE / "layout.json", {**read(STATE / "layout.json"), "pending_name": [session, wanted]})
+            return f"name_pending {session} {wanted}", 0
+        other = next(chat for chat in records if chat["session"] != session)
+        by_name = {wanted: target, "app-cc2" if wanted == "app-cc1" else "app-cc1": other}
+        for name, chat in by_name.items():
+            chat.update(name=name, manual_name=(chat["session"] == session), name_notice=f"You are {name.upper()}.")
+            write(STATE / "windows" / f"{name}.json", chat)
+        last = read(STATE / "app-cc1-last.json")
+        if last:
+            write(STATE / "app-cc1-last.json", {**last, "session": by_name["app-cc1"]["session"]})
+    return f"named {session} {wanted}", 0
+
+
+def name_notice(session, what):
+    if what != "UserPromptSubmit":
+        return None
+    with locked():
+        chat = named(session)
+        said = chat.pop("name_notice", "")
+        if said:
+            write(STATE / "windows" / f"{chat['name']}.json", chat)
+    return {"hookSpecificOutput": {"hookEventName": what, "additionalContext": said}} if said else None
 
 
 def app_place(chat):
@@ -725,6 +809,7 @@ def hook(kind, event, me):
     desktop = kind == "claude" and os.environ.get("CLAUDE_CODE_ENTRYPOINT") == "claude-desktop"
     app = desktop and not os.environ.get("ORCA_AGENT_SESSION_ID")
     given = what == "UserPromptSubmit" and GIVEN.match(str(event.get("prompt") or ""))
+    told = name_notice(session, what)
     if what in ("UserPromptSubmit", "Stop"):
         with locked():
             if chat := named(session):
@@ -740,7 +825,6 @@ def hook(kind, event, me):
     by = starter(session) if app and what in ("SessionStart", "UserPromptSubmit") else ""
     # An app chat is a helper, lost its name or none was free; an Orca chat was handed a task after its program ended or was started again.
     nameless = app and (by or not named(session)) or given and os.environ.get("ORCA_AGENT_SESSION_ID") and not live(named(session))
-    told = None
     if what == "SessionStart" or what == "UserPromptSubmit" and nameless:
         chain = parents(me)
         programs = [(pid, os.path.basename(ps("comm", pid))) for pid, _ in chain]
@@ -759,8 +843,10 @@ def hook(kind, event, me):
                     told = no_name(session, by, "" if name else what)
                 if not name:
                     return told
+                previous = named(session)
                 unname(session, keep=name)  # Orca and VS Code can open the same Codex thread: it has only its newest name
-                write(STATE / "windows" / f"{name}.json", {"name": name, "kind": kind, "session": session, "pid": host,
+                write(STATE / "windows" / f"{name}.json", {**({"manual_name": True} if previous.get("manual_name") else {}),
+                                                           "name": name, "kind": kind, "session": session, "pid": host,
                                                            "began": ps("lstart", host), "program": ps("comm", host),
                                                            "orca": orca.group(1) if place == "orca" else "",
                                                            "transcript": str(event.get("transcript_path") or "") if app else "",
@@ -807,6 +893,8 @@ def hook(kind, event, me):
             send_back(task, notice)
         if block:
             return {"decision": "block", "reason": "Continue the open task, or close it with its [done TASK] mark: " + ", ".join(block)}
+        with locked():
+            reconcile_app_names()
     elif what == "SessionEnd" and named(session).get("pid") in [pid for pid, _ in parents(me)]:  # the same thread may be open elsewhere by now
         stopped = []
         with locked():
@@ -825,6 +913,7 @@ def hook(kind, event, me):
             with locked():
                 if chat := named(session):
                     write(STATE / "windows" / f"{chat['name']}.json", dict(chat, turn=False, ended_at=time.time()))
+                reconcile_app_names()
         else:
             unname(session)
     return told
@@ -886,6 +975,10 @@ def gateway(command, text):
     name = words[0] if words else ""
     if verb == "list" and not words:
         return "\n".join(rows().values()), 0
+    if verb == "name" and len(words) == 2:
+        return name_app_session(*words)
+    if verb == "rename" and len(words) == 2 and all(re.fullmatch(r"app-cc[12]", one) for one in words):
+        return name_app_session(window(words[0]).get("session", ""), words[1])
     if verb == "reset" and len(words) == 3 and words[2] == "jim_asked" and TICKET.fullmatch(words[0]) and TASK.fullmatch(words[1]):
         said, code = reset(*words[:2])  # Buzz adds jim_asked only for CHAT-CL1 quoting Jim: the only time the screen may change
         return (f"reset_sent app-cc1 {words[1]}", 0) if not code else (said, code)

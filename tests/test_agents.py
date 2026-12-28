@@ -796,6 +796,22 @@ class Connector(unittest.TestCase):
             self.assertLessEqual(max(map(read.count, read)), 4, question)
         self.assertIsNone(agents._seen)  # the next question looks again
 
+    def test_a_waiting_chat_finds_its_task_while_another_program_holds_the_lock_and_a_round_asks_for_processes_once(self):
+        """Dec 28: every idle Claude chat did a full round each second under the lock, so Buzz got no answer."""
+        self.event("SessionStart", "C", "claude")
+        self.assertEqual(self.send("task-1", name="vsc-cc1"), "sent vsc-cc1 task-1")
+        with mock.patch.object(agents, "locked", side_effect=AssertionError("no lock for a look")):
+            self.assertEqual([t["task"] for t in agents.new_tasks()], ["task-1"])
+        for n in range(1, 7):
+            agents.write(agents.STATE / "windows" / f"orca-cx{n}.json", {"name": f"orca-cx{n}", "session": f"s{n}", "pid": 5, "began": "then"})
+            agents.write(agents.task_path(f"open-{n}"), {"task": f"open-{n}", "ticket": f"LOS8-{n}", "name": f"orca-cx{n}", "session": f"s{n}",
+                                                         "state": "taken", "sent": 1, "taken": agents.time.time() - agents.IDLE, "pid": 5, "began": "then"})
+        self.queue.return_value = mock.Mock(returncode=0, stdout="")
+        self.queue.reset_mock()
+        agents.all_tasks()
+        self.assertEqual(self.queue.call_count, 1)
+        self.assertIsNone(agents._seen)
+
 
 if __name__ == "__main__":
     unittest.main()

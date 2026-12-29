@@ -68,7 +68,8 @@ ROWS = {
 
 
 class Readers:
-    def __init__(self, fail=(), table=TABLE, mark=None):
+    def __init__(self, fail=(), table=TABLE, mark=None, rules=None):
+        self.rules = RULES if rules is None else rules
         self.fail, self.table, self.mark = fail, table, mark
 
     def today(self):
@@ -81,7 +82,7 @@ class Readers:
             return {
                 "results": [
                     {"type": "table", "id": "t"},
-                    *[{"type": "paragraph", "paragraph": {"rich_text": text(r)}} for r in RULES],
+                    *[{"type": "paragraph", "paragraph": {"rich_text": text(r)}} for r in self.rules],
                 ]
             }
         if path.startswith("blocks/t"):
@@ -140,6 +141,10 @@ class Fake:
         return []
 
 
+def collect(readers, v7, extra=None):
+    return load._collect(readers, v7, "2026-12-29", sources.read(readers), extra)
+
+
 class LoadTest(unittest.TestCase):
     def setUp(self):
         self.real, sources.SOURCES_MARK = (
@@ -182,10 +187,10 @@ class LoadTest(unittest.TestCase):
         self.assertEqual(sorted(e["type"] for e in links if e["source"] == "jira:BAD").count("BLOCKS"), 1)
         self.assertEqual(
             {r["name"]: r["ws"] for r in by("Decision")},
-            {"Pick a vendor": "Bytalos", "Pick a supplier": "TGP", "Pick a partner": "TGP"},
+            {"Pick a vendor": "Bytalos", "Pick a supplier": "TGP", "Pick a partner": "Bytalos"},
         )
         self.assertEqual([r.get("status") for r in by("Decision") if r["name"] == "Pick a vendor"], ["Approved"])
-        self.assertEqual({r["name"]: r["ws"] for r in by("Meeting")}, {"Review": "TGP", "Sync TGP": "Personal"})
+        self.assertEqual({r["name"]: r["ws"] for r in by("Meeting")}, {"Review": "TGP", "Sync TGP": "TGP"})
         self.assertEqual(by("Meeting")[0].get("people"), None)
 
     def test_checks(self):
@@ -198,19 +203,17 @@ class LoadTest(unittest.TestCase):
 
     def test_load_writes_reads_back_and_keeps_failed(self):
         v7 = Fake()
-        first = load.load(v7, load._collect(Readers(), v7, "2026-12-29"), v7)
+        first = load.load(v7, collect(Readers(), v7), v7)
         self.assertEqual((first["held"], first["hidden"]), (["notiondb:z"], 0))
         self.assertEqual(first["failed"], {"notiondb:z": "UNKNOWN_REF"})
         self.assertEqual({ns for _, ns in v7.log if ns}, {AREA_V8})
-        again = load.load(v7, load._collect(Readers(), v7, "2026-12-29"), v7)
+        again = load.load(v7, collect(Readers(), v7), v7)
         self.assertEqual(again["written"], 0)
-        held = load.load(v7, load._collect(Readers(fail=("c", "jira")), v7, "2026-12-29"), v7)
+        held = load.load(v7, collect(Readers(fail=("c", "jira")), v7), v7)
         self.assertEqual(held["held"], ["jira:BAD", "notiondb:c", "notiondb:z"])
         self.assertTrue(all(not n["suppressed"] for n in v7.n.values()))
         self.assertNotIn("down", str(held))
-        gone = load.load(
-            v7, load._collect(Readers(table=TABLE[:2]), v7, "2026-12-29"), v7
-        )  # the list dropped three sources
+        gone = load.load(v7, collect(Readers(table=TABLE[:2]), v7), v7)  # the list dropped three sources
         self.assertGreater(gone["hidden"], 0)
         self.assertTrue(any(n["suppressed"] for n in v7.n.values()))
 
@@ -226,10 +229,10 @@ class LoadTest(unittest.TestCase):
 
     def test_refresh_counts_and_career_rows(self):
         v7 = Fake()
-        career = types.SimpleNamespace(rows=lambda readers: ([], [], ["drive:cv"]))
+        career = types.SimpleNamespace(rows=lambda readers, table: ([], [], ["drive:cv"]))
         counts = load.refresh(Readers(), career, v7=v7)
         self.assertEqual(counts["failed"], {"drive:cv": "SOURCE_UNAVAILABLE", "notiondb:z": "UNKNOWN_REF"})
-        self.assertEqual((counts["workspaces"]["TGP"] > 0, counts["meetings_left_out"]), (True, 1))
+        self.assertEqual((counts["workspaces"]["TGP"] > 0, counts["notes"]["meetings_left_out"]), (True, 1))
         self.assertNotIn("load", counts)
         cv = {
             "id": "x",
@@ -241,10 +244,74 @@ class LoadTest(unittest.TestCase):
             "name": "Go",
         }
         mine = types.SimpleNamespace(rows=lambda readers: ([cv], [], []))
-        load.load(v7, load._collect(Readers(), v7, "2026-12-29", mine.rows(None)), v7)
+        load.load(v7, collect(Readers(), v7, mine.rows(None)), v7)
         self.assertIn("Personal/Skill:" + cv["key"], v7.n)
-        load.load(v7, load._collect(Readers(), v7, "2026-12-29", career.rows(None)), v7)  # cv failed: its row stays
+        load.load(v7, collect(Readers(), v7, career.rows(None, [])), v7)  # cv failed: its row stays
         self.assertFalse(v7.n["Personal/Skill:" + cv["key"]]["suppressed"])
+
+    def test_money_and_workspace(self):
+        for text_ in ("2 million dollars", "USD 500", "five thousand pounds", "$ 5", "300 EUR"):
+            self.assertTrue(load._MONEY.search(text_), text_)
+        self.assertFalse(load._MONEY.search("Q4 plan for 5 teams"))
+        self.assertEqual(sources.workspace("Bytalos", "Notes on TGP"), "TGP")
+        self.assertEqual(sources.workspace("Interview"), "Personal")
+        self.assertEqual(
+            (sources.workspace(None, "x"), sources.workspace(None, "x", default="Bytalos")), (None, "Bytalos")
+        )
+
+    def test_bad_jira_ref_and_paging(self):
+        v7 = Fake()
+        table = [*TABLE[:1], ["jira:project bad; DROP", "Jira", "TGP", "load"], ["notiondb:c", "x", "Personal", "load"]]
+        self.assertEqual(collect(Readers(table=table), v7)[1], {"jira:project bad; DROP": "UNKNOWN_REF"})
+
+        class Paging(Readers):
+            def notion(self, path, body=None):
+                data = super().notion(path, body)
+                return {**data, "has_more": True} if path.endswith("/query") and "/c/" in path else data
+
+        self.assertEqual(collect(Paging(), v7)[1].get("notiondb:c"), "SOURCE_UNAVAILABLE")
+
+    def test_empty_and_half_keep_earlier_rows(self):
+        v7 = Fake()
+        load.load(v7, collect(Readers(), v7), v7)
+        before = dict(v7.n)
+
+        class Few(Readers):
+            def notion(self, path, body=None):
+                data = super().notion(path, body)
+                if path.endswith("/query") and "/d/" in path:
+                    return {**data, "results": data["results"][:1]}  # 1 row of the 3 that were loaded
+                return data
+
+        out = load.load(v7, collect(Few(), v7), v7)
+        self.assertEqual(out["failed"]["notiondb:d"], "EMPTY_SOURCE")
+        self.assertTrue(all(not v7.n[i]["suppressed"] for i in before if v7.n[i]["source"] == "notiondb:d"))
+
+    def test_meta_commitment_and_notes(self):
+        v7 = Fake()
+        meta = [[*TABLE[0]], *[[*r] for r in TABLE[1:]]]
+        meta[4][3] = "meta"  # the meetings row
+        recs, links = load.rows(Readers(table=meta), v7=v7)
+        self.assertEqual({k for r in recs if r["kind"] == "Meeting" for k in r} - set(load._COMMON), {"name", "day"})
+        _, _, notes, _ = collect(Readers(), v7)
+        self.assertEqual(notes["meetings_left_out"], 1)
+        self.assertEqual(notes["own_rule_missing"], 0)
+        part = [e for e in links if e["type"] == "PART_OF" and "/Commitment:" in e["src"]]
+        self.assertTrue(all("/Project:" in e["dst"] for e in part))
+
+    def test_fresh_beats_held_and_missing_rule(self):
+        v7 = Fake()
+        key = v7.id_key("project", "BAD-1")
+        old = {"kind": "Project", "ws": "TGP", "key": key, "source": "jira:BAD", "source_version": "2026-12-01",
+               "name": "Old", "status": "Stale", "suppressed": False}  # fmt: skip
+        fresh = {**old, "name": "New", "status": "New"}
+        del fresh["suppressed"]
+        rid = f"TGP/Project:{key}"
+        records, _ = load._merge({"a": ({rid: fresh}, {})}, ({rid: old}, {}))
+        self.assertEqual(records[rid]["name"], "New")
+        done, _, notes, _ = collect(Readers(rules=[]), v7)
+        self.assertEqual(notes["own_rule_missing"], 1)
+        self.assertEqual({r["ws"] for r in done["jira:BAD"][0].values() if r["kind"] == "Project"}, {"TGP"})
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ its id without dashes) and returns (rows, rules): the table's rows as {ref, what
 below the table. A table that cannot be read or proved is Refused('SOURCE_UNAVAILABLE'), never an empty list."""
 
 import hashlib
+import re
 
 from brain.contract import SOURCES_MARK, SOURCES_TITLE, Refused
 
@@ -60,3 +61,15 @@ def read(readers):
     except Exception:  # noqa: BLE001 - any failure of the reader or the shape is the same fixed answer
         raise Refused("SOURCE_UNAVAILABLE") from None
     return rows, rules
+
+
+_TGP = re.compile(r"\bTGP\b", re.IGNORECASE)
+_FILED = {"tgp": "TGP", "bytalos": "Bytalos", "personal": "Personal", "interview": "Personal"}
+
+
+def workspace(filed, *texts, default=None):
+    """The workspace of a Decision Log row, a meeting or a Jira ticket. Anything that names TGP (the filing or any of the
+    `texts`) is TGP, whatever it is filed as. Else the filing says (Interview is Personal). Else `default`, or None."""
+    if any(_TGP.search(str(t or "")) for t in (filed, *texts)):
+        return "TGP"
+    return _FILED.get(str(filed or "").strip().casefold(), default)

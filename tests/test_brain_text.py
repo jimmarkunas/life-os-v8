@@ -12,7 +12,7 @@ from unittest import mock
 from brain import load, text
 from brain.contract import SOURCES_TITLE, Refused
 
-LIST, TABLE, GUIDE, OLD, KID, BELOW, DB, ROW = (str(n) * 32 for n in range(1, 9))
+LIST, TABLE, GUIDE, OLD, KID, BELOW, DB, ROW, MAP = (str(n) * 32 for n in range(1, 10))
 MARK = hashlib.sha256(LIST.encode()).hexdigest()[:16]
 
 
@@ -29,11 +29,18 @@ class Host:
         self.folder, self.calls, self.grants = folder, [], {"pat": {"Personal"}, "bea": {"Personal", "Bytalos"}}
         cells = [["Ref", "What", "Workspace", "Use"], [f"notion:{GUIDE}", "kite guide", "Personal", "text"],
                  [f"notion:{OLD}", "old notes", "Personal", "out"], ["drive:file1", "kite file", "Bytalos", "text"],
-                 ["jira:project KITE", "kite tickets", "Bytalos", "text"], [f"notiondb:{DB}", "kite log", "Personal", "text"]]  # fmt: skip
-        rows = [{"type": "table_row", "table_row": {"cells": [rich(c) for c in r]}} for r in cells]
+                 ["jira:project KITE", "kite tickets", "Bytalos", "text"], [f"notiondb:{DB}", "kite log", "Personal", "text"],
+                 [f"notion:{MAP}", "kite map", "Personal", "meta"]]  # fmt: skip
+        self.list(cells)
         guide = [para("Launch", "heading_2"), para("Two people launch a kite."), para("One holds the line."),
-                 {"id": KID, "type": "child_page", "child_page": {"title": "Kite knots"}}]  # fmt: skip
-        self.blocks = {LIST: [{"id": TABLE, "type": "table"}], TABLE: rows, GUIDE: guide, KID: [para("Tie a bowline.")]}
+                 {"id": KID, "type": "child_page", "child_page": {"title": "Kite knots"}},
+                 {"id": MAP, "type": "child_page", "child_page": {"title": "Kite map"}}]  # fmt: skip
+        self.blocks.update({LIST: [{"id": TABLE, "type": "table"}], GUIDE: guide, KID: [para("Tie a bowline.")], MAP: [para("Field B.")]})
+        self.cells, self.broken = cells, set()
+
+    def list(self, cells):
+        self.blocks = getattr(self, "blocks", {})
+        self.blocks[TABLE] = [{"type": "table_row", "table_row": {"cells": [rich(c) for c in r]}} for r in cells]
 
     def scope(self, caller):
         if not self.grants.get(caller):
@@ -49,6 +56,8 @@ class Host:
     def notion(self, path, body=None):
         self.calls.append(path)
         part = path.split("?")[0].split("/")
+        if set(part) & self.broken:
+            raise OSError("down")
         if part[0] == "search":
             return {"results": [{"id": LIST, "properties": {"t": {"type": "title", "title": rich(SOURCES_TITLE)}}}]}
         if part[0] == "pages":
@@ -74,7 +83,11 @@ class Host:
         if "nextPageToken" not in params:
             return {"issues": [{"key": "KITE-9", "fields": {"summary": "Old kite", "updated": "2027-01-01"}}], "nextPageToken": "p2"}
         comment = {"created": "2027-03-03", "body": {"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Wind is up"}]}]}}
-        return {"issues": [{"key": "KITE-1", "fields": {"summary": "Fly the kite", "updated": "2027-03-03", "comment": {"comments": [comment]}}}], "isLast": True}
+        named = {"created": "2027-03-04", "body": {"type": "paragraph", "content": [{"type": "text", "text": "For TGP"}]}}
+        return {"issues": [{"key": "KITE-1", "fields": {"summary": "Fly the kite", "updated": "2027-03-03", "comment": {"comments": [comment]}}},
+                           {"key": "KITE-3", "fields": {"summary": "Pack the kite", "updated": "2027-03-03"}},
+                           {"key": "KITE-4", "fields": {"summary": "Mend the kite", "updated": "2027-03-04", "comment": {"comments": [named]}}}],
+                "isLast": True}  # fmt: skip
 
     def calendar(self, start, end):
         self.calls.append((start, end))
@@ -94,8 +107,8 @@ class Host:
         return "2027-03-10"
 
 
-def rule(host, ref, rules):  # load.py's rule, as made up here: KITE-9 is TGP, KITE-1 Bytalos
-    return {"KITE-9": "TGP", "KITE-1": "Bytalos"} if ref.startswith("jira:") else {}
+def rule(host, ref, rules):  # load.py's rule, as made up here
+    return {"KITE-9": "TGP", "KITE-1": "Bytalos", "KITE-3": "Bytalos", "KITE-4": "Bytalos"} if ref.startswith("jira:") else {}
 
 
 class Text(unittest.TestCase):
@@ -121,7 +134,7 @@ class Text(unittest.TestCase):
             return dict(db.execute("SELECT ref, group_concat(text, '|') FROM passage GROUP BY ref"))
 
     def test_index_reads_no_out_row_holds_no_secret_and_reads_again_only_what_changed(self):
-        self.assertEqual((self.first["status"], self.first["documents"]), ("ok", 6))
+        self.assertEqual((self.first["status"], self.first["documents"]), ("ok", 8))
         self.assertFalse(any(OLD in str(c) for c in self.host.calls))
         held = self.held()
         self.assertIn("Two people launch a kite.\nOne holds the line.", held[f"notion:{GUIDE}"])
@@ -152,13 +165,62 @@ class Text(unittest.TestCase):
         for ref in ("jira:KITE-1", f"notion:{BELOW}"):
             with self.assertRaises(Refused) as no:
                 text.brain_read(self.host, "pat", ref)
-            self.assertEqual(no.exception.reason, "NOT_ALLOWED")
+            self.assertEqual(no.exception.reason, "UNKNOWN_REF")
         got = text.brain_read(self.host, "bea", "jira:KITE-1")
-        self.assertEqual([c["ref"] for c in got["children"]], ["jira:KITE-0", "jira:KITE-3", "jira:KITE-2"])
+        self.assertEqual([c["ref"] for c in got["children"]], ["jira:KITE-3"])  # the parent and KITE-2 are not held
         day = text.brain_read(self.host, "pat", "calendar:today..today+2")
         self.assertEqual((self.host.calls[-1], "(today+1)" in day["text"], "Hidden" in day["text"]), (("2027-03-10", "2027-03-12"), True, False))
         page = text.brain_read(self.host, "pat", f"notion:{GUIDE}")
-        self.assertEqual(page["children"], [{"ref": f"notion:{KID}", "title": "Kite knots"}])
+        self.assertEqual(page["children"], [{"ref": f"notion:{KID}", "title": "Kite knots"}, {"ref": f"notion:{MAP}", "title": "Kite map"}])
+
+    def test_hidden_and_unknown_look_the_same_and_a_v7_page_opens_only_with_page_and_passage_rows(self):
+        free = "a" * 32
+        for ref in (f"notion:{free}", f"notion:{'f' * 32}", "jira:KITE-4"):  # node only; unknown; TGP by its comment
+            with self.assertRaises(Refused) as no:
+                text.brain_read(self.host, "bea", ref)
+            self.assertEqual(no.exception.reason, "UNKNOWN_REF")
+        with sqlite3.connect(f"{self.host.folder}/text.sqlite") as db:
+            self.assertEqual(db.execute("SELECT ws FROM doc WHERE ref = 'jira:KITE-4'").fetchone(), ("TGP",))
+        with sqlite3.connect(self.host.sections()) as db:
+            db.execute("INSERT INTO page VALUES (?, '2027-02-01', 1)", (free,))
+        self.assertEqual(text.brain_read(self.host, "pat", f"notion:{free}")["ws"], "Personal")
+
+    def test_a_meta_row_is_left_out_of_the_tree_and_read_gives_title_and_date_only(self):
+        self.assertNotIn(f"notion:{MAP}", self.held())
+        self.assertFalse([c for c in self.host.calls if f"blocks/{MAP}" in str(c)])
+        got = text.brain_read(self.host, "pat", f"notion:{MAP}")
+        self.assertEqual((got["text"], got["title"], got["edited"]), ("", "Kite guide", "2027-03-01"))
+
+    def test_a_page_below_a_newly_out_page_is_deleted_also_when_its_source_fails(self):
+        self.host.list([*self.host.cells, [f"notion:{KID}", "knots", "Personal", "out"]])
+        self.host.broken = {GUIDE}
+        with mock.patch("brain.sources.SOURCES_MARK", MARK), mock.patch.object(load, "workspaces", rule, create=True):
+            got = text.index(self.host)
+        self.assertEqual((got["could_not_read"], f"notion:{KID}" in self.held(), f"notion:{GUIDE}" in self.held()), (["source list row 1"], False, True))
+
+    def test_v8_decides_before_v7_mark_and_an_out_above_still_wins(self):
+        parents, held = {"c": "d", "d": ""}, mock.Mock(listed={"notion:c": ("Bytalos", "text")}, docs={}, shut=set())
+        self.assertEqual(text._owner(parents, {"c"}, "c", held), ("v8", "Bytalos", "text"))
+        held.listed["notiondb:d"] = ("Personal", "out")  # the table form of a listed id counts too
+        self.assertEqual(text._owner(parents, set(), "c", held)[0], "out")
+
+    def test_v7_out_mark_is_read_live(self):
+        ask = "a kite needs wind"
+        self.assertIn("A kite needs wind.", str(text.brain_search(self.host, "pat", ask)))
+        with sqlite3.connect(self.host.sections()) as db:
+            db.execute("UPDATE node SET out = 1 WHERE id = ?", ("a" * 32,))
+        self.assertNotIn("A kite needs wind.", str(text.brain_search(self.host, "pat", ask)))
+
+    def test_long_sections_go_in_pieces_shown_around_the_hit_and_ids_and_jira_text_keep_their_shape(self):
+        long = "\n".join(f"line {n} " + "x" * 90 for n in range(80))
+        pieces = text._pieces(long)
+        self.assertTrue(len(pieces) > 3 and max(map(len, pieces)) <= text.PIECE and "\n".join(pieces) == long)
+        shown, more = text._window(pieces, 2)
+        self.assertTrue(pieces[2] in shown and len(shown) <= text.SHOWN and more)
+        self.assertEqual((text._norm("drive:ab-cd"), text._norm("notion:ab-cd")), ("drive:ab-cd", "notion:abcd"))
+        adf = {"type": "paragraph", "content": [{"type": "text", "text": "Ask "}, {"type": "mention", "attrs": {"text": "@Sam"}},
+                                                {"type": "hardBreak"}, {"type": "text", "text": "today"}]}  # fmt: skip
+        self.assertEqual(text._adf(adf), "Ask @Sam\ntoday")
 
     def test_one_search_over_ten_thousand_passages_stays_under_three_seconds(self):
         rand = random.Random(7)

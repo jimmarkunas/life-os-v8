@@ -134,7 +134,7 @@ def signal(key, *, source="fixture:made-up", ref="goal", repeats=False, score=8)
 class ProactiveOverlay(unittest.TestCase):
     def test_connection_needs_confirmed_non_name_only_links(self):
         person = record("Person", "p1", "Example Person")
-        company = record("Company", "c1", "Example Company", source="fixture:target")
+        company = record("Company", "c1", "Example Company", source="notion:target-companies")
         meeting = record("Meeting", "m1", "Synthetic meeting")
         attendance = link("ATTENDED", person["id"], meeting["id"])
         employment = link("WORKS_AT", person["id"], company["id"])

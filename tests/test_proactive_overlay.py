@@ -58,6 +58,9 @@ workspace.WORKSPACES = ("Personal", "Bytalos", "TGP")
 workspace.BUILD = {"Build"}
 workspace.KINDS = {"Person", "Company", "Meeting", "Commitment", "Task", "Project", "Goal"}
 workspace.g2_approved = lambda ws, source: True
+for child in (graph_aura, graph_index, graph_life_key, workspace):
+    setattr(graph_package, child.__name__.rsplit(".", 1)[1], child)
+    sys.modules[child.__name__] = child
 workspace_read_path = Path(__file__).parents[1] / "gateway/files/lifeos/platform/graph/graph_workspace_read.py"
 reader_spec = importlib.util.spec_from_file_location("lifeos.platform.graph.graph_workspace_read", workspace_read_path)
 workspace_read = importlib.util.module_from_spec(reader_spec)

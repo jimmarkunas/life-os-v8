@@ -1,0 +1,191 @@
+import copy
+import fcntl
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+
+from notion import fixer
+
+EDITED = "2026-12-01T00:00:00.000Z"
+
+
+def ident(n):
+    return f"{n:032x}"
+
+
+def text(words):
+    return {"type": "text", "text": {"content": words}, "plain_text": words}
+
+
+def block(n, kind, *parts):
+    return {"id": ident(n), "type": kind, "has_children": False, kind: {"rich_text": list(parts)}}
+
+
+class FakeNotion:
+    """Pages and blocks in memory; every call that is not a read is recorded."""
+
+    def __init__(self, pages, kids):
+        self.pages, self.kids, self.calls, self.writes, self.next, self.mangle = pages, kids, 0, [], 1000, False
+
+    def _made(self, payload):
+        self.next += 1
+        kind = payload["type"]
+        body = copy.deepcopy(payload[kind])
+        for part in body.get("rich_text", []):
+            words = part["text"]["content"]
+            part["plain_text"] = words + "!" if self.mangle else words
+        return {"id": ident(self.next), "type": kind, "has_children": False, kind: body}
+
+    def _find(self, bid):
+        for parent, blocks in self.kids.items():
+            for n, b in enumerate(blocks):
+                if b["id"] == bid:
+                    return parent, n, b
+        raise fixer.NotionError("http_404")
+
+    def call(self, method, path, body=None, tries=4):
+        self.calls += 1
+        parts = path.split("?")[0].strip("/").split("/")
+        if method != "GET":
+            self.writes.append(method)
+        if parts[0] == "comments":
+            return {"results": []}
+        if method == "GET" and parts[0] == "pages":
+            if parts[1] not in self.pages:
+                raise fixer.NotionError("http_404")
+            return self.pages[parts[1]]
+        if method == "GET" and parts[-1] == "children":
+            return {"results": self.kids.get(parts[1], []), "has_more": False}
+        if method == "GET":
+            return self._find(parts[1])[2]
+        if method == "POST":
+            self.next += 1
+            child = ident(self.next)
+            title = body["properties"]["title"]["title"][0]["text"]["content"]
+            self.kids.setdefault(body["parent"]["page_id"], []).append(
+                {"id": child, "type": "child_page", "has_children": True, "child_page": {"title": title}})
+            return {"id": child}
+        if parts[-1] == "children":
+            made = [self._made(p) for p in body["children"]]
+            self.kids.setdefault(parts[1], []).extend(made)
+            return {"results": made}
+        if method == "DELETE":
+            parent, n, _ = self._find(parts[1])
+            del self.kids[parent][n]
+            return {}
+        if parts[0] == "pages":  # a split's own new page trashed on put-back
+            parent, n, _ = self._find(parts[1])
+            del self.kids[parent][n]
+            return {}
+        kind = next(iter(body))
+        self._find(parts[1])[2][kind]["rich_text"] = [
+            {**p, "plain_text": p["text"]["content"]} if p["type"] == "text" else p for p in body[kind]["rich_text"]]
+        return {}
+
+
+def world():
+    """A root page; a long page with two headings; a page linking to a trashed one."""
+    root, big, gone, linker = (ident(n) for n in (1, 2, 3, 4))
+    rec = lambda parent, key, **more: {  # noqa: E731
+        "parent": ["page_id", parent], "parent_page": parent, "title_key": key, "edited": EDITED, "ok": True,
+        "blocks": 1, **more}
+    manifest = {"pages": {
+        root: {**rec("", "k-root"), "parent": ["workspace", ""], "parent_page": ""},
+        big: rec(root, "k-big", chars=40_000, chars_v=2),
+        gone: rec(root, "k-old", trashed=True),
+        linker: rec(root, "k-linker", links=[gone]),
+    }}
+    page = lambda parent: {"last_edited_time": EDITED, "parent": parent}  # noqa: E731
+    pages = {
+        root: page({"type": "workspace", "workspace": True}),
+        big: page({"type": "page_id", "page_id": root}),
+        gone: {**page({"type": "page_id", "page_id": root}), "in_trash": True},
+        linker: page({"type": "page_id", "page_id": root}),
+    }
+    mention = {"type": "mention", "mention": {"type": "page", "page": {"id": gone}}, "plain_text": "old notes"}
+    kids = {
+        big: [block(10, "heading_2", text("One")), block(11, "paragraph", text("first")),
+              block(12, "heading_2", text("Two")), block(13, "paragraph", text("second"))],
+        linker: [block(20, "paragraph", text("see "), mention)],
+    }
+    policy = {"protected": {ident(90): {}}, "creative": {ident(91): {}}}
+    return manifest, policy, FakeNotion(pages, kids)
+
+
+class FixerTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.backups = os.path.join(self.dir, "saved")
+        os.mkdir(self.backups)
+        self.env = {"NOTION_FIXER_STATE": os.path.join(self.dir, "state.json"),
+                    "LIFEOS_NOTION_IDS": json.dumps({"canon": ident(92)})}
+
+    def run_fixer(self, fake, manifest, policy, apply=False, fill=60, **env):
+        return fixer.run(manifest, policy, fake, apply, {**self.env, **env}, fill_seconds=fill)
+
+    def test_preview_changes_nothing_and_prints_no_ids(self):
+        manifest, policy, fake = world()
+        summary = self.run_fixer(fake, manifest, policy)
+        self.assertEqual(summary["mode"], "preview")
+        self.assertEqual(summary["would_change"], {"split_at_headings": 1, "unlink": 1})
+        self.assertEqual(fake.writes, [])
+        out = json.dumps(summary)
+        self.assertFalse([n for n in range(1, 100) if ident(n) in out])
+
+    def test_apply_is_refused_without_switch_backup_folder_or_lock(self):
+        manifest, policy, fake = world()
+        self.assertEqual(self.run_fixer(fake, manifest, policy, True)["reason"], "switch_off")
+        on = {fixer.SWITCH: "on"}
+        self.assertEqual(self.run_fixer(fake, manifest, policy, True, **on)["reason"], "backup_dir_missing_or_in_repo")
+        inside = {**on, "NOTION_FIXER_BACKUP_DIR": str(Path(fixer.__file__).parent)}
+        self.assertEqual(self.run_fixer(fake, manifest, policy, True, **inside)["reason"], "backup_dir_missing_or_in_repo")
+        with open(self.env["NOTION_FIXER_STATE"] + ".lock", "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(self.run_fixer(fake, manifest, policy)["reason"], "another_run_holds_the_lock")
+        self.assertEqual(fake.writes, [])
+
+    def test_a_protected_or_unreadable_parent_is_a_skip(self):
+        for parent, reason in ((ident(90), "protected_or_creative"), (ident(77), "parent_chain_incomplete")):
+            manifest, policy, fake = world()
+            fake.pages[ident(2)]["parent"] = {"type": "page_id", "page_id": parent}
+            summary = self.run_fixer(fake, manifest, policy, NOTION_FIXER_STATE=os.path.join(self.dir, reason))
+            self.assertEqual(summary["skipped"].get(reason), 1)
+            self.assertNotIn("split_at_headings", summary["would_change"])
+
+    def test_split_waits_for_every_web_link_and_skips_a_linked_page(self):
+        manifest, policy, fake = world()
+        summary = self.run_fixer(fake, manifest, policy, fill=0)
+        self.assertEqual(summary["skipped"].get("links_by_address_not_scanned"), 1)
+        self.assertTrue(summary["links_by_address"]["splits_wait"])
+        manifest, policy, fake = world()
+        fake.kids[ident(4)].append({"id": ident(21), "type": "bookmark", "has_children": False,
+                                    "bookmark": {"url": f"https://www.notion.so/Big-{ident(2)}"}})
+        summary = self.run_fixer(fake, manifest, policy)
+        self.assertFalse(summary["links_by_address"]["splits_wait"])
+        self.assertEqual(summary["skipped"].get("linked_from_other_pages"), 1)
+
+    def test_apply_saves_a_copy_splits_puts_back_a_failed_proof_and_keeps_the_day_limit(self):
+        on = {fixer.SWITCH: "on", "NOTION_FIXER_BACKUP_DIR": self.backups}
+        manifest, policy, fake = world()
+        original = fixer._lines([{"block": b, "kids": []} for b in fake.kids[ident(2)]])
+        fake.mangle = True
+        summary = self.run_fixer(fake, manifest, policy, True, **on)
+        self.assertEqual(summary["changed"], {"put_back": 1, "unlinked": 1})
+        self.assertEqual(fixer._lines([{"block": b, "kids": []} for b in fake.kids[ident(2)]]), original)
+        self.assertEqual(len(os.listdir(self.backups)), 2)
+        os.remove(self.env["NOTION_FIXER_STATE"])
+        manifest, policy, fake = world()
+        summary = self.run_fixer(fake, manifest, policy, True, **on)
+        self.assertEqual(summary["changed"], {"split": 1, "unlinked": 1})
+        self.assertEqual([b["child_page"]["title"] for b in fake.kids[ident(2)]], ["One", "Two"])
+        state = Path(self.env["NOTION_FIXER_STATE"])
+        state.write_text(json.dumps({**json.loads(state.read_text()), "changed": fixer.MAX_PER_DAY}))
+        manifest, policy, fake = world()
+        summary = self.run_fixer(fake, manifest, policy, True, **on)
+        self.assertEqual((summary["changed"], fake.writes), ({}, []))
+
+
+if __name__ == "__main__":
+    unittest.main()

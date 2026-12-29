@@ -617,16 +617,19 @@ def _quiet(client: Client, method: str, path: str, body: dict) -> bool:
 
 def _split_apply(client: Client, plan: dict) -> str:
     pid, made, gone = plan["pages"][0], [], []
+    lost = {"title": None, "since": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M")}  # Notion keeps minutes
     try:
         for part in plan["parts"]:
+            lost["title"] = part["title"]  # until the reply comes, a page with this title may have been made
             child = client.call("POST", "/pages", {"parent": {"page_id": pid}, "properties": {"title": {"title": [{"type": "text", "text": {"content": part["title"]}}]}}}, tries=1)
             made.append(child["id"])
+            lost["title"] = None
             _append(client, child["id"], part["trees"])
             if not _same(part["trees"], read_tree(client, child["id"])):
                 raise NotionError("copy_differs")
         mine = {_id(m) for m in made}
         if _canon(_shape([t for t in read_tree(client, pid) if _id(t["block"]["id"]) not in mine])) != _canon(_shape(plan["trees"])):
-            return _put_back(client, plan, made, [], changed=True)  # someone edited it while it was copied: theirs stays
+            return _put_back(client, plan, made, [], lost, changed=True)  # someone edited it while it was copied: theirs stays
         for tree in plan["trees"]:
             gone.append(tree["block"]["id"])  # before the call: a reply lost on the way may follow a done delete
             client.call("DELETE", f"/blocks/{_id(tree['block']['id'])}", tries=1)
@@ -638,22 +641,27 @@ def _split_apply(client: Client, plan: dict) -> str:
             raise NotionError("text_differs")
         return "split"
     except Exception:  # noqa: BLE001 - any failure puts the page back
-        return _put_back(client, plan, made, gone)
+        return _put_back(client, plan, made, gone, lost)
 
 
-def _put_back(client: Client, plan: dict, made: list, gone: list, changed: bool = False) -> str:
-    pid, ok = plan["pages"][0], True
+def _put_back(client: Client, plan: dict, made: list, gone: list, lost: dict, changed: bool = False) -> str:
+    pid, ok, unclear = plan["pages"][0], True, False
     for block in gone:
         ok = _quiet(client, "PATCH", f"/blocks/{_id(block)}", {"in_trash": False}) and ok
-    try:  # a subpage made just before a lost reply has no id here: it is found by its title
-        known = {_id(i) for i in made} | {_id(t["block"]["id"]) for t in plan["trees"]}
-        titles = {p["title"] for p in plan["parts"]}
-        made = made + [t["block"]["id"] for t in read_tree(client, pid) if t["block"].get("type") == "child_page"
-                       and _id(t["block"]["id"]) not in known and (t["block"].get("child_page") or {}).get("title") in titles]
-    except (NotionError, Skip):
-        ok = False
+    if lost["title"]:  # a create got no reply: only a page with that title, made since the split began, is ours
+        try:
+            fits = [t["block"]["id"] for t in read_tree(client, pid) if t["block"].get("type") == "child_page"
+                    and _id(t["block"]["id"]) not in {_id(i) for i in made}
+                    and (t["block"].get("child_page") or {}).get("title") == lost["title"]
+                    and str(t["block"].get("created_time") or "")[:16] >= lost["since"]]
+        except (NotionError, Skip):
+            fits, ok = [], False
+        unclear = len(fits) > 1  # someone else's page may be among them: none is trashed
+        made = made + fits if len(fits) == 1 else made
     for child in made:
         ok = _quiet(client, "PATCH", f"/pages/{_id(child)}", {"in_trash": True}) and ok
+    if unclear:
+        return "lost_subpage_unclear"
     if changed:
         return "page_changed_while_staging" if ok else "put_back_unverified"
     return "put_back" if ok and _restore_order(client, plan) else "put_back_unverified"

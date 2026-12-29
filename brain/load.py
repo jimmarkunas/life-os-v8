@@ -1,60 +1,44 @@
-"""Loads companies, TGP and Bytalos into V8's own area of the graph (AREA_V8), through V7's own writer.
+"""Loads companies, TGP and Bytalos into V8's own area of the graph (AREA_V8).
 
-Runs in the refresh job on Oracle, where the lifeos package is installed: V7 is imported only inside functions.
-Only AREA_V8 is ever written; V7's area is never touched and no link leaves the area (a link whose end is not a record of
-this load is dropped). Ids are V7's: `<ws>/<Kind>:<key>` with V7's own key functions.
+Runs in the refresh job on Oracle, where the lifeos package is installed: V7 is imported only inside functions. Rows are
+checked here against FIELDS and LINKS of contract.py, written with V7's fixed statements and read back and compared. Only
+AREA_V8 is ever written. A link whose end is not a record of the load is dropped. Ids are V7's: `<ws>/<Kind>:<key>`.
 
-`readers` maps a source name to a function that returns its raw rows (plain dicts; the refresh job builds them from V7's
-clients). A reader that raises, or is missing, keeps the rows last loaded for that source, and `load` says so.
-  companies  {name, visa_route, search_tier, markets, industry}
-  jira       epics {key, type: "Epic", summary, status, due, active, own}; others {key, type, summary, status, due, epic,
-             parent, open, blocks: [keys]}. Only active epics and open tickets enter; `own` marks Bytalos's own product.
-  decisions  {id, title, day, text}
-  meetings   {id, title, day, people: [names]}
-`extra` holds the rows of career.py as (label, records, links); records None means that source failed."""
+`readers` is one object with the raw calls notion(path, body=None), drive(file_id), jira(path, params), today(). The
+source list (sources.py) says which Notion tables and which Jira project to read. A source that fails to read keeps the rows
+last loaded for it and is named in the counts; a source the list no longer holds is hidden. The area is never emptied."""
 
-import datetime
 import re
 import types
 
-from brain.contract import AREA_V7, AREA_V8
+from brain import sources
+from brain.contract import AREA_V7, AREA_V8, FIELDS, KINDS, LINKS, WORKSPACES
 
 MAX_RECORDS, MAX_LINKS = 45000, 90000
-LABELS = {
-    "companies": "notion:target-companies",
-    "jira": "jira:bad",
-    "decisions": "notion:bytalos-decisions",
-    "meetings": "notion:meetings-meta",
-}
-COMMITMENT_TYPES = (
-    "Commitment",
-    "Milestone",
-)  # a ticket of these types is a Commitment, the others are Tasks
-_TGP, _BYTALOS = (
-    re.compile(r"\bTGP\b", re.IGNORECASE),
-    re.compile(r"\bBytalos\b", re.IGNORECASE),
-)
-# a money amount: a currency sign before a number, or a number before a currency word or code
+LABELS = {"companies": "notion:target-companies", "jira": "jira:bad", "decisions": "notion:bytalos-decisions",
+          "meetings": "notion:meetings-meta"}  # fmt: skip
+WHAT = {"companies": "Target Companies", "jira": "Bytalos Jira", "decisions": "Bytalos Decision Log",
+        "meetings": "Meetings"}  # fmt: skip
+COMMITMENT_TYPES = ("Commitment", "Milestone")  # a dated promise: this ticket type only, never a guess from words
+_TGP, _BYTALOS = re.compile(r"\bTGP\b", re.IGNORECASE), re.compile(r"\bBytalos\b", re.IGNORECASE)
 _MONEY = re.compile(
-    r"[$€£¥]\s?\d|\d\s?[$€£¥]|\b\d[\d.,]*\s?(?:k|m|bn|usd|eur|gbp|cad|dollars?|euros?|pounds?)\b",
-    re.IGNORECASE,
+    r"[$€£¥]\s?\d|\d\s?[$€£¥]|\b\d[\d.,]*\s?(?:k|m|bn|usd|eur|gbp|cad|dollars?|euros?|pounds?)\b", re.IGNORECASE
 )
-_SPLIT = re.compile(r"[,;/\n]+")
+_SPLIT, _DAY = re.compile(r"[,;/\n]+"), re.compile(r"^20\d\d-\d\d-\d\d$")
+_SOURCE = re.compile(r"^[a-z]+:[A-Za-z0-9][A-Za-z0-9._/#-]{0,119}$")
+_OWN = re.compile(
+    r"own product \(([^)]*)\)", re.IGNORECASE
+)  # in the source list's rules: the epics that are Bytalos's own
 
 
 def _v7():
-    """V7's writer and key functions; this is the only place that imports lifeos."""
+    """V7's fixed statements and key functions: the only place that imports lifeos."""
+    from lifeos.platform.graph import graph_index as gi
     from lifeos.platform.graph import graph_workspace as gw
     from lifeos.platform.graph.graph_life_key import id_key, key, term
 
     return types.SimpleNamespace(
-        record_id=gw.record_id,
-        link_id=gw.link_id,
-        apply=gw.apply,
-        area=gw.AuraArea,
-        id_key=id_key,
-        key=key,
-        term=term,
+        gw=gw, totals=(gi.READ_TOTAL_NODES, gi.READ_TOTAL_RELS), id_key=id_key, key=key, term=term
     )
 
 
@@ -63,192 +47,245 @@ def _text(value, limit=200):
 
 
 def _list(value):
-    items = (
-        value if isinstance(value, (list, tuple)) else _SPLIT.split(str(value or ""))
-    )
+    items = value if isinstance(value, (list, tuple)) else _SPLIT.split(str(value or ""))
     return [t for t in (_text(i, 60) for i in items) if t][:12]
 
 
-def _strings(row):
-    for value in row.values():
-        if isinstance(value, str):
-            yield value
-        elif isinstance(value, (list, tuple)):
-            yield from (v for v in value if isinstance(v, str))
-
-
 def _day(value):
-    value = str(value or "")[:10]
-    return value if re.fullmatch(r"20\d\d-\d\d-\d\d", value) else None
+    return str(value or "")[:10] if _DAY.match(str(value or "")[:10]) else None
 
 
+# ------------------------------------------------------------------------------------------------ the checks
+def _pairs(spec):
+    out = set()
+    for clause in spec.split(";"):
+        left, right = clause.split(">")
+        out |= {(a.strip(), b.strip()) for a in left.split(",") for b in right.split(",")}
+    return out
+
+
+_PAIRS = {name: _pairs(spec) for name, spec in LINKS.items()}
+_COMMON = ("kind", "ws", "key", "source", "source_version", "suppressed")
+
+
+def check_record(rec):
+    """A record is allowed when its kind, workspace and fields are those of FIELDS; else ValueError with a fixed word."""
+    if rec.get("kind") not in KINDS or rec.get("ws") not in WORKSPACES or not rec.get("key"):
+        raise ValueError("RECORD_NOT_ALLOWED")
+    if not _SOURCE.match(rec.get("source", "")) or not _DAY.match(rec.get("source_version", "")):
+        raise ValueError("SOURCE_NOT_ALLOWED")
+    fields = {f.rstrip("[]"): f.endswith("[]") for f in FIELDS.get(rec["kind"], ())}
+    for name, value in rec.items():
+        if name in _COMMON:
+            continue
+        listed = isinstance(value, list) and all(isinstance(v, str) for v in value)
+        if (name != "name" and name not in fields) or listed != fields.get(name, False):
+            raise ValueError("FIELD_NOT_ALLOWED")
+        if not listed and not isinstance(value, str):
+            raise ValueError("FIELD_NOT_ALLOWED")
+        if name in ("due", "day", "decided") and not _DAY.match(value):
+            raise ValueError("FIELD_NOT_ALLOWED")
+
+
+def check_link(link, records):
+    ends = (link["src"], link["dst"])
+    if link["type"] not in LINKS or any(e not in records for e in ends):
+        raise ValueError("LINK_NOT_ALLOWED")
+    kinds = tuple(records[e]["kind"] for e in ends)
+    if kinds not in _PAIRS[link["type"]] or {records[e]["ws"] for e in ends} != {link["ws"]}:
+        raise ValueError("LINK_NOT_ALLOWED")
+    if link["basis"] not in ("confirmed", "inferred") or not _SOURCE.match(link["source"]):
+        raise ValueError("LINK_NOT_ALLOWED")
+
+
+# ------------------------------------------------------------------------------------------------ the rows
 class _Build:
-    """The records and links of one source."""
-
     def __init__(self, v7, label, day):
         self.v7, self.label, self.day = v7, label, day
         self.records, self.links = {}, {}
 
     def node(self, kind, ws, key, **fields):
-        rec = {
-            "kind": kind,
-            "ws": ws,
-            "key": key,
-            "source": self.label,
-            "source_version": self.day,
-        }
+        rec = {"kind": kind, "ws": ws, "key": key, "source": self.label, "source_version": self.day}
         rec.update({k: v for k, v in fields.items() if v not in (None, "", [])})
-        rid = self.v7.record_id(rec)
+        rid = self.v7.gw.record_id(rec)
         self.records[rid] = {**self.records.get(rid, {}), **rec}
         return rid
 
     def link(self, kind, src, dst, basis="confirmed"):
         ws = src.split("/", 1)[0]
-        if ws != dst.split("/", 1)[0]:
-            return
-        link = {
-            "type": kind, "src": src, "dst": dst, "ws": ws, "true_from": "unknown", "true_until": "unknown",
-            "seen_on": self.day, "source": self.label, "source_version": self.day, "basis": basis,
-            "confidence": "high" if basis == "confirmed" else "medium", "suppressed": False,
-        }  # fmt: skip
-        self.links[self.v7.link_id(link)] = link
+        link = {"type": kind, "src": src, "dst": dst, "ws": ws, "true_from": "unknown", "true_until": "unknown",
+                "seen_on": self.day, "source": self.label, "source_version": self.day, "basis": basis,
+                "confidence": "high" if basis == "confirmed" else "medium", "suppressed": False}  # fmt: skip
+        self.links[self.v7.gw.link_id(link)] = link
 
 
-def _companies(rows, build):
+def _companies(rows, build, _rules=()):
     v7 = build.v7
     for row in rows:
         name = _text(row.get("name"))
         if not name:
             continue
-        rid = build.node(
-            "Company", "Personal", v7.key("company", name), name=name, visa_route=_list(row.get("visa_route")),
-            search_tier=_text(row.get("search_tier"), 40), markets=_list(row.get("markets")),
-        )  # fmt: skip
+        rid = build.node("Company", "Personal", v7.key("company", name), name=name,
+                         visa_route=_list(row.get("visa_route")), search_tier=_text(row.get("search_tier"), 40),
+                         markets=_list(row.get("markets")))  # fmt: skip
         industry = _text(row.get("industry"), 80)
-        if (
-            industry
-        ):  # the row names the company's industry: a guess of the loader, so inferred
-            ind = build.node(
-                "Industry",
-                "Personal",
-                v7.key("industry", v7.term(industry)),
-                name=industry,
-            )
-            build.link("IN_INDUSTRY", rid, ind, "inferred")
+        if industry:  # the Industry column says it: confirmed
+            ind = build.node("Industry", "Personal", v7.key("industry", v7.term(industry)), name=industry)
+            build.link("IN_INDUSTRY", rid, ind)
 
 
-def _jira(rows, build):
+def _jira(rows, build, rules=()):
     v7 = build.v7
-    epics = {
-        r["key"]: r
-        for r in rows
-        if r.get("type") == "Epic" and r.get("active") is True and r.get("key")
-    }
-    ws_of = {k: "Bytalos" if r.get("own") else "TGP" for k, r in epics.items()}
-    ids = {}
-    for key, epic in epics.items():
-        ids[key] = build.node(
-            "Project", ws_of[key], v7.id_key("project", key), name=_text(epic.get("summary")),
-            status=_text(epic.get("status"), 40), due=_day(epic.get("due")), ticket=key,
-        )  # fmt: skip
-    kept = [
-        r
-        for r in rows
-        if r.get("type") != "Epic" and r.get("open") is True and r.get("epic") in epics
-    ]
-    for row in kept:
-        key, ws = row["key"], ws_of[row["epic"]]
-        if row.get("type") in COMMITMENT_TYPES:
-            ids[key] = build.node(
-                "Commitment", ws, v7.id_key("commitment", key), status="open", due=_day(row.get("due")),
-                owed="unknown", due_basis="source", ticket=key,
-            )  # fmt: skip
+    own = [n.strip().lower() for r in rules for m in _OWN.findall(r) for n in m.split(",") if n.strip()]
+    epics = {r["key"]: r for r in rows if r.get("type") == "Epic" and r.get("active") is True}
+    ws_of = {k: "Bytalos" if any(n in str(r.get("summary")).lower() for n in own) else "TGP" for k, r in epics.items()}
+    ids = {k: build.node("Project", ws_of[k], v7.id_key("project", k), name=_text(r.get("summary")),
+                         status=_text(r.get("status"), 40), due=_day(r.get("due")), ticket=k)
+           for k, r in epics.items()}  # fmt: skip
+    kept = [r for r in rows if r.get("type") != "Epic" and r.get("open") is True and r.get("epic") in epics]
+    for r in kept:
+        ws, k = ws_of[r["epic"]], r["key"]
+        if r.get("type") in COMMITMENT_TYPES:
+            ids[k] = build.node("Commitment", ws, v7.id_key("commitment", k), status="open", due=_day(r.get("due")),
+                                owed="unknown", due_basis="source", ticket=k)  # fmt: skip
         else:
-            ids[key] = build.node(
-                "Task", ws, v7.id_key("task", key), name=_text(row.get("summary")),
-                status=_text(row.get("status"), 40), due=_day(row.get("due")), ticket=key,
-            )  # fmt: skip
-    for row in kept:
-        build.link(
-            "PART_OF", ids[row["key"]], ids.get(row.get("parent")) or ids[row["epic"]]
-        )
-        for other in row.get("blocks") or ():
-            both = ids[row["key"]], ids.get(other)
-            if other in ids and all("/Task:" in i for i in both):
-                build.link("BLOCKS", *both)
+            ids[k] = build.node("Task", ws, v7.id_key("task", k), name=_text(r.get("summary")),
+                                status=_text(r.get("status"), 40), due=_day(r.get("due")), ticket=k)  # fmt: skip
+    for r in kept:
+        build.link("PART_OF", ids[r["key"]], ids.get(r.get("parent")) or ids[r["epic"]])
+        for other in r.get("blocks") or ():
+            if other in ids and "/Task:" in ids[other] and "/Task:" in ids[r["key"]]:
+                build.link("BLOCKS", ids[r["key"]], ids[other])
 
 
-def _decisions(rows, build):
+def _decisions(rows, build, _rules=()):
     """A row naming TGP is TGP, the others Bytalos. A row with a money amount never enters the graph."""
-    for row in rows:
-        text = " ".join(_strings(row))
-        if _MONEY.search(text) or not row.get("id"):
+    for r in rows:
+        if _MONEY.search(f"{r.get('title')} {r.get('text')}") or not r.get("id"):
             continue
-        ws = "TGP" if _TGP.search(text) else "Bytalos"
-        build.node(
-            "Decision", ws, build.v7.id_key("decision", row["id"]), name=_text(row.get("title")),
-            decided=_day(row.get("day")),
-        )  # fmt: skip
+        ws = "TGP" if _TGP.search(f"{r.get('title')} {r.get('text')}") else "Bytalos"
+        build.node("Decision", ws, build.v7.id_key("decision", r["id"]), name=_text(r.get("title")),
+                   decided=_day(r.get("day")))  # fmt: skip
 
 
-def _meetings(rows, build):
-    """Title, day and people only. A meeting naming TGP is TGP, one naming Bytalos is Bytalos, the rest Personal."""
-    v7 = build.v7
-    for row in rows:
-        if not row.get("id"):
+def _meetings(rows, build, _rules=()):
+    """Title, day and people only. A title naming TGP is TGP, one naming Bytalos is Bytalos, the rest Personal."""
+    for r in rows:
+        title = _text(r.get("title"))
+        ws = "TGP" if _TGP.search(title) else "Bytalos" if _BYTALOS.search(title) else "Personal"
+        if not r.get("id"):
             continue
-        text = _text(row.get("title"))
-        ws = (
-            "TGP"
-            if _TGP.search(text)
-            else "Bytalos"
-            if _BYTALOS.search(text)
-            else "Personal"
-        )
-        meeting = build.node(
-            "Meeting",
-            ws,
-            v7.id_key("meet", row["id"]),
-            name=text,
-            day=_day(row.get("day")),
-        )
-        for person in row.get("people") or ():
-            name = _text(person)
-            if name:
-                build.link(
-                    "ATTENDED",
-                    build.node("Person", ws, v7.key("person", name), name=name),
-                    meeting,
-                )
+        meeting = build.node("Meeting", ws, build.v7.id_key("meet", r["id"]), name=title, day=_day(r.get("day")))
+        for person in filter(None, (_text(p) for p in r.get("people") or ())):
+            build.link("ATTENDED", build.node("Person", ws, build.v7.key("person", person), name=person), meeting)
 
 
-_SOURCES = {
-    "companies": _companies,
-    "jira": _jira,
-    "decisions": _decisions,
-    "meetings": _meetings,
-}
+BUILDERS = {"companies": _companies, "jira": _jira, "decisions": _decisions, "meetings": _meetings}
+COLUMNS = (
+    ("visa_route", "Visa Route"),
+    ("search_tier", "Search Tier"),
+    ("markets", "Markets"),
+    ("industry", "Industry"),
+)
 
 
+# ------------------------------------------------------------------------------------------------ the raw calls
+def _prop(p):
+    """A Notion property as text, or a list of names for people and multi-selects."""
+    kind = p.get("type")
+    value = p.get(kind)
+    if kind in ("title", "rich_text"):
+        return "".join(t.get("plain_text", "") for t in value or ())
+    if kind in ("select", "status"):
+        return (value or {}).get("name", "")
+    if kind == "multi_select":
+        return [o["name"] for o in value or ()]
+    if kind == "people":
+        return [o.get("name", "") for o in value or ()]
+    return (value or {}).get("start", "") if kind == "date" else str(value) if kind in ("number", "url") else ""
+
+
+def _database(readers, source_id):
+    out, cursor = [], None
+    for _ in range(100):
+        body = {"page_size": 100, **({"start_cursor": cursor} if cursor else {})}
+        data = readers.notion(f"data_sources/{source_id}/query", body)
+        for page in data["results"]:
+            props = {n: _prop(p) for n, p in page["properties"].items()}
+            kinds = {p.get("type"): n for n, p in page["properties"].items()}
+            out.append({"id": page["id"], "props": props, "title": props.get(kinds.get("title"), ""),
+                        "day": props.get(kinds.get("date"), ""), "people": props.get(kinds.get("people"), [])})  # fmt: skip
+        cursor = data.get("next_cursor")
+        if not data.get("has_more") or not cursor:
+            return out
+    raise ValueError("too many rows")
+
+
+def _issues(readers, project):
+    out, token = [], None
+    for _ in range(100):
+        params = {"jql": f"project = {project} AND (issuetype = Epic OR statusCategory != Done)", "maxResults": 100,
+                  "fields": "summary,status,duedate,parent,issuetype,issuelinks",
+                  **({"nextPageToken": token} if token else {})}  # fmt: skip
+        data = readers.jira("/rest/api/3/search/jql", params)
+        out += data["issues"]
+        token = data.get("nextPageToken")
+        if data.get("isLast", not token) or not token:
+            break
+    else:
+        raise ValueError("too many issues")
+    epics = {i["key"] for i in out if i["fields"]["issuetype"]["name"] == "Epic"}
+    parent = {i["key"]: (i["fields"].get("parent") or {}).get("key") for i in out}
+    rows = []
+    for i in out:
+        f, up = i["fields"], parent[i["key"]]
+        for _ in range(5):  # a sub-task belongs to the epic of its parent
+            if up in epics or up not in parent:
+                break
+            up = parent[up]
+        live = (f.get("status") or {}).get("statusCategory", {}).get("key") != "done"
+        links = [x for x in f.get("issuelinks") or () if x.get("type", {}).get("name") == "Blocks"]
+        rows.append({"key": i["key"], "type": f["issuetype"]["name"], "summary": f.get("summary"),
+                     "due": f.get("duedate"), "status": (f.get("status") or {}).get("name"),
+                     "parent": parent[i["key"]], "epic": up, "active": live, "open": live,
+                     "blocks": [x["outwardIssue"]["key"] for x in links if x.get("outwardIssue")]})  # fmt: skip
+    return rows
+
+
+def _read(name, ref, readers):
+    if name == "jira":
+        return _issues(readers, ref.split()[-1])
+    rows = _database(readers, ref.split(":", 1)[1])
+    if name == "companies":
+        return [{"name": r["title"], **{k: r["props"].get(c, "") for k, c in COLUMNS}} for r in rows]
+    if name == "decisions":
+        join = lambda v: v if isinstance(v, str) else " ".join(v)
+        return [{**r, "text": " ".join(join(v) for v in r["props"].values())} for r in rows]
+    return rows
+
+
+# ------------------------------------------------------------------------------------------------ rows and the load
 def _collect(readers, v7, day, extra=()):
-    """-> ({label: (records, links)}, {label: SOURCE_UNAVAILABLE for each source that failed}). Reads nothing twice."""
+    """-> ({label: (records, links)}, {label: SOURCE_UNAVAILABLE}). `extra` is career.py's [(label, records, links)];
+    records None means that source failed. An unproven source list refuses the whole run (Refused)."""
+    table, rules = sources.read(readers)
+    refs = {
+        n: r["ref"] for r in table for n, w in WHAT.items() if r["what"].startswith(w) and r["use"] in ("load", "meta")
+    }
     done, failed = {}, {}
-    for name, build_rows in _SOURCES.items():
-        label, build = LABELS[name], _Build(v7, LABELS[name], day)
+    for name, ref in refs.items():
+        build = _Build(v7, LABELS[name], day)
         try:
-            build_rows(readers[name](), build)
-        except Exception:  # noqa: BLE001 - a reader may fail in any way; the code is fixed
-            failed[label] = "SOURCE_UNAVAILABLE"
+            BUILDERS[name](_read(name, ref, readers), build, rules)
+        except Exception:  # noqa: BLE001 - a reader may fail in any way; the code is fixed and carries no value
+            failed[LABELS[name]] = "SOURCE_UNAVAILABLE"
         else:
-            done[label] = (build.records, build.links)
+            done[LABELS[name]] = (build.records, build.links)
     for label, records, links in extra:
         if records is None:
             failed[label] = "SOURCE_UNAVAILABLE"
         else:
-            done[label] = (
-                {v7.record_id(r): r for r in records},
-                {v7.link_id(e): e for e in links},
-            )
+            done[label] = ({v7.gw.record_id(r): r for r in records}, {v7.gw.link_id(e): e for e in links})
     return done, failed
 
 
@@ -258,60 +295,114 @@ def _merge(done):
         for rid, rec in recs.items():
             records[rid] = {**records.get(rid, {}), **rec}
         links.update(lks)
-    return records, links
-
-
-def _check(records, links):
-    """Drop a link whose end is not in this load, and refuse a load over the caps."""
-    links = {
-        i: e for i, e in links.items() if e["src"] in records and e["dst"] in records
-    }
+    links = {i: e for i, e in links.items() if e["src"] in records and e["dst"] in records}
     if len(records) > MAX_RECORDS or len(links) > MAX_LINKS:
         raise ValueError("CAP_EXCEEDED")
+    for rec in records.values():
+        check_record(rec)
+    for link in links.values():
+        check_link(link, records)
     return records, links
 
 
 def rows(readers, day=None, v7=None):
     """-> (records, links) of the sources that could be read, as lists. Nothing is written."""
     v7 = v7 or _v7()
-    day = day or datetime.date.today().isoformat()
-    records, links = _check(*_merge(_collect(readers, v7, day)[0]))
+    records, links = _merge(_collect(readers, v7, day or readers.today())[0])
     return list(records.values()), list(links.values())
 
 
-def _held(client, labels):
-    """The rows last loaded (and not hidden) for each source in `labels`."""
-    have_nodes, have_links, _ = client.read_area(AREA_V8)
-    nodes = {
-        i: n
-        for i, n in have_nodes.items()
-        if n["source"] in labels and not n.get("suppressed")
-    }
-    links = {
-        i: e
-        for i, e in have_links.items()
-        if e["source"] in labels and not e.get("suppressed")
-    }
+def _area(drv, v7):
+    """What the area holds, hidden rows too: ({id: record}, {id: link})."""
+    gw, nodes, links = v7.gw, {}, {}
+    for row in drv._run(gw.READ_AREA_NODES, {"ns": AREA_V8}):
+        nodes[row["p"]["id"]] = {k: v for k, v in row["p"].items() if k not in ("ns", "id")}
+    for row in drv._run(gw.READ_AREA_LINKS, {"ns": AREA_V8}):
+        rest = {k: v for k, v in row["p"].items() if k not in ("ns", "id")}
+        links[row["p"]["id"]] = {"type": row["t"], "src": row["src"], "dst": row["dst"], **rest}
     return nodes, links
 
 
-def load(driver, readers, extra=(), day=None, v7=None):
-    """Writes AREA_V8 and returns counts: records, links, `held` (sources that failed and kept their last rows) and the
-    fixed code of each. The area is never emptied: a failed source's last rows go back into the load."""
-    assert AREA_V8 != AREA_V7
+def _write(drv, v7, ns, nodes, links):
+    """Only V7's fixed statements, only in AREA_V8, refused before the first write otherwise."""
+    if ns != AREA_V8 or ns == AREA_V7:
+        raise ValueError("NAMESPACE_NOT_ALLOWED")
+    gw = v7.gw
+    drv._run(gw.LOAD_BUMP, {"ns": ns})
+    for kind, text in gw.NODE_WRITE.items():
+        batch = [{"id": i, "p": n} for i, n in nodes.items() if n["kind"] == kind]
+        for at in range(0, len(batch), 500):
+            drv._run(text, {"ns": ns, "rows": batch[at : at + 500]})
+    for kind, text in gw.LINK_WRITE.items():
+        batch = [{"id": i, "src": e["src"], "dst": e["dst"], "p": {k: e[k] for k in gw.LINK_FIELDS}}
+                 for i, e in links.items() if e["type"] == kind]  # fmt: skip
+        for at in range(0, len(batch), 500):
+            drv._run(text, {"ns": ns, "rows": batch[at : at + 500]})
+    drv._run(gw.LOAD_BUMP, {"ns": ns})
+
+
+def load(driver, collected, v7):
+    """Writes AREA_V8 from `collected` = (done, failed) of _collect, reads it back and compares.
+    -> counts: records, links, written, hidden, held, failed."""
+    done, failed = collected
+    have_nodes, have_links = _area(driver, v7)
+    if failed:  # a failed source keeps what was last loaded for it
+        done["held"] = ({i: n for i, n in have_nodes.items() if n["source"] in failed and not n.get("suppressed")},
+                        {i: e for i, e in have_links.items() if e["source"] in failed and not e.get("suppressed")})  # fmt: skip
+    records, links = _merge(done)
+    want_nodes = {i: {**n, "suppressed": False} for i, n in records.items()}
+    want_links = {i: {**e, "suppressed": False} for i, e in links.items()}
+    hidden = 0
+    for have, want in ((have_nodes, want_nodes), (have_links, want_links)):
+        for i, row in have.items():
+            if i not in want and not row.get("suppressed"):
+                want[i], hidden = {**row, "suppressed": True}, hidden + 1
+    new_nodes = {i: n for i, n in want_nodes.items() if have_nodes.get(i) != n}
+    new_links = {i: e for i, e in want_links.items() if have_links.get(i) != e}
+    nodes_now, links_now = (driver._run(s, {})[0]["c"] for s in v7.totals)
+    if nodes_now + len(new_nodes) + 1 > MAX_RECORDS or links_now + len(new_links) > MAX_LINKS:
+        raise ValueError("DATABASE_LIMIT")
+    if new_nodes or new_links:
+        _write(driver, v7, AREA_V8, new_nodes, new_links)
+    after_nodes, after_links = _area(driver, v7)
+    if any(after_nodes.get(i) != n for i, n in want_nodes.items()) or any(
+        after_links.get(i) != e for i, e in want_links.items()
+    ):
+        raise ValueError("READBACK_MISMATCH")
+    return {"records": len(records), "links": len(links), "written": len(new_nodes) + len(new_links),
+            "hidden": hidden, "held": sorted(failed), "failed": failed}  # fmt: skip
+
+
+def _store(login, v7):
+    """A driver that sends only the fixed statements of the load and the two database totals."""
+    from lifeos.platform.graph.graph_aura import HttpDriver
+
+    gw = v7.gw
+
+    class Store(HttpDriver):
+        def __init__(self, uri, user, password):
+            super().__init__(uri, user, password, read_only=False)
+            self._allowed = frozenset({gw.LOAD_BUMP, gw.READ_AREA_NODES, gw.READ_AREA_LINKS, *v7.totals,
+                                       *gw.NODE_WRITE.values(), *gw.LINK_WRITE.values()})  # fmt: skip
+
+        def _run(self, text, params):
+            return super()._run(text, params).data()
+
+    return Store(*login)
+
+
+def refresh(readers, career, login=None, day=None, v7=None):
+    """The refresh job's call: rows of this file and of career.py; written when `login` = (uri, user, password) is given.
+    -> counts per source, kind and workspace, and the load's own counts when written. Nothing else leaves it."""
     v7 = v7 or _v7()
-    day = day or datetime.date.today().isoformat()
-    done, failed = _collect(readers, v7, day, extra)
-    client = v7.area(driver)
-    if failed:
-        nodes, links = _held(client, set(failed))
-        done["held"] = (nodes, links)
-    records, links = _check(*_merge(done))
-    counts = v7.apply(client, AREA_V8, list(records.values()), list(links.values()))
-    return {
-        **counts,
-        "records": len(records),
-        "links": len(links),
-        "held": sorted(failed),
-        "failed": failed,
-    }
+    collected = _collect(readers, v7, day or readers.today(), list(career.rows(readers)))
+    done, failed = collected
+    counts = {"sources": {k: [len(r), len(e)] for k, (r, e) in done.items()}, "failed": dict(failed)}
+    if login:
+        counts["load"] = load(_store(login, v7), collected, v7)
+    records, _ = _merge(done)
+    for key, name in (("kind", "kinds"), ("ws", "workspaces")):
+        counts[name] = {
+            k: sum(r[key] == k for r in records.values()) for k in sorted({r[key] for r in records.values()})
+        }
+    return counts

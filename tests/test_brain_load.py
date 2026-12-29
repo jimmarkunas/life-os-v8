@@ -2,215 +2,202 @@ import hashlib
 import types
 import unittest
 
-from brain import load
-from brain.contract import AREA_V8
+from brain import load, sources
+from brain.contract import AREA_V8, SOURCES_MARK, SOURCES_TITLE, Refused
+
+PAGE = "a" * 8 + "-0000-0000-0000-" + "b" * 12
 
 
 def _h(*parts):
     return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
 
 
-class Area:
-    """A made-up area: what apply was given, and what the area held before."""
-
-    def __init__(self, nodes=None, links=None):
-        self.nodes, self.links, self.applied = nodes or {}, links or {}, None
-
-    def read_area(self, ns):
-        assert ns == AREA_V8
-        return self.nodes, self.links, 0
+def text(value):
+    return [{"plain_text": value}]
 
 
-def fake(area):
-    def apply(client, ns, nodes, links):
-        client.applied = (ns, nodes, links)
-        return {"written": len(nodes)}
-
-    return types.SimpleNamespace(
-        record_id=lambda n: f"{n['ws']}/{n['kind']}:{n['key']}",
-        link_id=lambda e: (
-            f"{e['ws']}/{e['type']}|{e['src']}|{e['dst']}|{e['true_from']}|{e['source']}"
-        ),
-        apply=apply,
-        area=lambda driver: area,
-        id_key=lambda kind, ident: _h("id", kind, str(ident)),
-        key=lambda kind, text: _h("key", kind, str(text).lower()),
-        term=lambda text: text,
-    )
+def prop(kind, value):
+    return {"type": kind, kind: value}
 
 
-def epic(key, active=True, own=False):
-    return {
-        "key": key,
-        "type": "Epic",
-        "summary": "Epic " + key,
-        "status": "In Progress",
-        "active": active,
-        "own": own,
-    }
+def page(pid, **props):
+    return {"id": pid, "properties": props}
 
 
-def issue(key, epic_key, **kw):
-    return {
-        "key": key,
-        "type": "Task",
-        "summary": "Do " + key,
-        "status": "To Do",
-        "open": True,
-        "epic": epic_key,
-        **kw,
-    }
+TABLE = [
+    ["Ref", "What", "Workspace", "Use"],
+    ["notiondb:c", "Target Companies: tier", "Personal", "load"],
+    ["jira:project BAD", "Bytalos Jira: epics", "TGP", "load"],
+    ["notiondb:d", "Bytalos Decision Log", "Bytalos", "load"],
+    ["notiondb:m", "Meetings: by name", "TGP", "meta"],
+    ["notion:x", "Business plan", "Bytalos", "text"],
+]
+RULES = [
+    "Within the Bytalos Jira project, tickets are TGP unless their epic is Bytalos's own product (Alpha OS, Beta OS)."
+]
 
 
-READERS = {
-    "companies": lambda: [
-        {
-            "name": "Acme Labs",
-            "visa_route": "Sponsor; Global Talent",
-            "search_tier": "1",
-            "markets": "UK, DE",
-            "industry": "Robotics",
-        },
-        {"name": "", "industry": "x"},
-    ],
-    "jira": lambda: [
-        epic("BAD-1"),
-        epic("BAD-2", own=True),
-        epic("BAD-3", active=False),
-        issue("BAD-10", "BAD-1", due="2026-12-30", blocks=["BAD-11"]),
-        issue("BAD-11", "BAD-1"),
-        issue("BAD-12", "BAD-2", type="Milestone", due="2027-01-05"),
-        {**issue("BAD-13", "BAD-1"), "open": False},
-        issue("BAD-14", "BAD-3"),
-    ],
-    "decisions": lambda: [
-        {"id": "d1", "title": "Pick a vendor", "day": "2026-12-01", "text": "plain"},
-        {"id": "d2", "title": "Pick TGP vendor", "day": "2026-12-02", "text": "plain"},
-        {
-            "id": "d3",
-            "title": "Budget",
-            "day": "2026-12-03",
-            "text": "Spend $5,000 on tools",
-        },
-        {"id": "d4", "title": "Fee", "day": "2026-12-03", "text": "costs 300 USD"},
-    ],
-    "meetings": lambda: [
-        {
-            "id": "m1",
-            "title": "Weekly sync",
-            "day": "2026-12-04",
-            "people": ["Ann Example", "Bo Example"],
-        },
-        {
-            "id": "m2",
-            "title": "TGP review",
-            "day": "2026-12-05",
-            "people": ["Ann Example"],
-        },
-        {"id": "m3", "title": "Bytalos planning", "day": "2026-12-06", "people": []},
-    ],
-}
+def issue(key, kind="Task", status="To Do", cat="new", parent=None, links=(), due=None, summary=None):
+    fields = {"summary": summary or "Do " + key, "status": {"name": status, "statusCategory": {"key": cat}},
+              "issuetype": {"name": kind}, "duedate": due, "issuelinks": list(links)}  # fmt: skip
+    return {"key": key, "fields": {**fields, **({"parent": {"key": parent}} if parent else {})}}
+
+
+class Readers:
+    def __init__(self, fail=(), table=TABLE, mark=None):
+        self.fail, self.table, self.mark = fail, table, mark
+
+    def today(self):
+        return "2026-12-29"
+
+    def notion(self, path, body=None):
+        if path == "search":
+            return {"results": [page(PAGE, name=prop("title", text(SOURCES_TITLE)))]}
+        if path.startswith("blocks/" + PAGE):
+            return {
+                "results": [
+                    {"type": "table", "id": "t"},
+                    *[{"type": "paragraph", "paragraph": {"rich_text": text(r)}} for r in RULES],
+                ]
+            }
+        if path.startswith("blocks/t"):
+            return {"results": [{"table_row": {"cells": [text(c) for c in row]}} for row in self.table]}
+        name = path.split("/")[1]
+        if name in self.fail:
+            raise OSError("down")
+        rows = {
+            "c": [page("1", Name=prop("title", text("Acme Labs")), **{"Visa Route": prop("multi_select", [{"name": "Sponsor"}]),
+                  "Search Tier": prop("select", {"name": "1"}), "Markets": prop("rich_text", text("UK, DE")),
+                  "Industry": prop("select", {"name": "Robotics"})})],
+            "d": [page("d1", T=prop("title", text("Pick a vendor")), D=prop("date", {"start": "2026-12-01"})),
+                  page("d2", T=prop("title", text("Pick TGP vendor")), D=prop("date", {"start": "2026-12-02"})),
+                  page("d3", T=prop("title", text("Spend $5,000 on tools")))],
+            "m": [page("m1", T=prop("title", text("TGP review")), D=prop("date", {"start": "2026-12-05"}),
+                       P=prop("people", [{"name": "Ann Example"}])),
+                  page("m2", T=prop("title", text("Weekly sync")), P=prop("people", [{"name": "Ann Example"}]))],
+        }[name]  # fmt: skip
+        return {"results": rows, "has_more": False}
+
+    def jira(self, path, params):
+        if "jira" in self.fail:
+            raise OSError("down")
+        blocks = [{"type": {"name": "Blocks"}, "outwardIssue": {"key": "BAD-11"}}]
+        return {"isLast": True, "issues": [
+            issue("BAD-1", "Epic", "Active", "indeterminate"), issue("BAD-2", "Epic", "Active", "new", summary="Alpha OS"),
+            issue("BAD-3", "Epic", "Retired", "done"), issue("BAD-10", parent="BAD-1", links=blocks, due="2026-12-30"),
+            issue("BAD-11", parent="BAD-1"), issue("BAD-12", "Milestone", parent="BAD-2", due="2027-01-05"),
+            issue("BAD-13", "Sub-task", parent="BAD-10")]}  # fmt: skip
+
+
+class Fake:
+    """V7's statements as words, and a made-up area that answers them."""
+
+    def __init__(self, nodes=None):
+        self.n, self.e, self.log = nodes or {}, {}, []
+        self.gw = types.SimpleNamespace(
+            record_id=lambda n: f"{n['ws']}/{n['kind']}:{n['key']}",
+            link_id=lambda e: f"{e['ws']}/{e['type']}|{e['src']}|{e['dst']}|{e['true_from']}|{e['source']}",
+            LOAD_BUMP="bump", READ_AREA_NODES="rn", READ_AREA_LINKS="rl",
+            NODE_WRITE={k: "w:" + k for k in ("Company", "Industry", "Project", "Task", "Commitment", "Decision", "Meeting", "Person")},
+            LINK_WRITE={k: "l:" + k for k in ("IN_INDUSTRY", "PART_OF", "BLOCKS", "ATTENDED")},
+            LINK_FIELDS=("ws", "true_from", "true_until", "seen_on", "source", "source_version", "basis", "confidence", "suppressed"),
+        )  # fmt: skip
+        self.totals = ("tn", "tl")
+        self.id_key = lambda kind, ident: _h("id", kind, str(ident))
+        self.key = lambda kind, name: _h("key", kind, str(name).lower())
+        self.term = lambda t: t
+
+    def _run(self, text_, params):
+        self.log.append((text_, params.get("ns")))
+        if text_ == "rn":
+            return [{"labels": [], "p": {**n, "id": i, "ns": AREA_V8}} for i, n in self.n.items()]
+        if text_ == "rl":
+            return [{"t": e["type"], "src": e["src"], "dst": e["dst"], "ans": AREA_V8, "bns": AREA_V8,
+                     "p": {**{k: v for k, v in e.items() if k not in ("type", "src", "dst")}, "id": i, "ns": AREA_V8}}
+                    for i, e in self.e.items()]  # fmt: skip
+        if text_ in ("tn", "tl"):
+            return [{"c": 10}]
+        for row in params.get("rows", ()):
+            if text_.startswith("w:"):
+                self.n[row["id"]] = row["p"]
+            else:
+                self.e[row["id"]] = {"type": text_[2:], "src": row["src"], "dst": row["dst"], **row["p"]}
+        return []
 
 
 class LoadTest(unittest.TestCase):
-    def rows(self, readers=READERS):
-        recs, links = load.rows(readers, "2026-12-29", fake(Area()))
+    def setUp(self):
+        self.real, sources.SOURCES_MARK = (
+            sources.SOURCES_MARK,
+            hashlib.sha256(PAGE.replace("-", "").encode()).hexdigest()[:16],
+        )
+        self.addCleanup(setattr, sources, "SOURCES_MARK", self.real)
+
+    def rows(self, **kw):
+        recs, links = load.rows(Readers(**kw), v7=Fake())
         return {f"{r['ws']}/{r['kind']}:{r['key']}": r for r in recs}, links
 
-    def test_companies(self):
+    def test_source_list_is_proved(self):
+        rows, rules = sources.read(Readers())
+        self.assertEqual((len(rows), rows[0]["use"], len(rules)), (5, "load", 1))
+
+    def test_unproved_table_refuses(self):
+        sources.SOURCES_MARK = SOURCES_MARK  # the real mark: the made-up page does not have it
+        for readers in (Readers(), Readers(table=[["Ref"]])):
+            with self.assertRaises(Refused) as ctx:
+                sources.read(readers)
+            self.assertEqual(ctx.exception.reason, "SOURCE_UNAVAILABLE")
+        with self.assertRaises(Refused):
+            load.rows(Readers(), v7=Fake())
+        sources.SOURCES_MARK = self.real
+
+    def test_bad_columns_refuse(self):
+        with self.assertRaises(Refused):
+            sources.read(Readers(table=[["Ref"]]))
+
+    def test_rows(self):
         recs, links = self.rows()
-        co = next(r for r in recs.values() if r["kind"] == "Company")
+        by = lambda kind: [r for r in recs.values() if r["kind"] == kind]
+        co = by("Company")[0]
+        self.assertEqual((co["visa_route"], co["markets"], co["search_tier"]), (["Sponsor"], ["UK", "DE"], "1"))
+        self.assertEqual([e["basis"] for e in links if e["type"] == "IN_INDUSTRY"], ["confirmed"])
+        self.assertEqual({r["ticket"]: r["ws"] for r in by("Project")}, {"BAD-1": "TGP", "BAD-2": "Bytalos"})
+        self.assertEqual(sorted(r["ticket"] for r in by("Task")), ["BAD-10", "BAD-11", "BAD-13"])
+        self.assertEqual([r["ticket"] for r in by("Commitment")], ["BAD-12"])
+        self.assertEqual(sorted(e["type"] for e in links if e["source"] == "jira:bad").count("BLOCKS"), 1)
         self.assertEqual(
-            (co["visa_route"], co["markets"], co["search_tier"]),
-            (["Sponsor", "Global Talent"], ["UK", "DE"], "1"),
+            {r["name"]: r["ws"] for r in by("Decision")}, {"Pick a vendor": "Bytalos", "Pick TGP vendor": "TGP"}
         )
-        self.assertEqual(
-            [e["basis"] for e in links if e["type"] == "IN_INDUSTRY"], ["inferred"]
-        )
+        self.assertEqual({r["name"]: r["ws"] for r in by("Meeting")}, {"TGP review": "TGP", "Weekly sync": "Personal"})
 
-    def test_jira(self):
+    def test_checks(self):
         recs, links = self.rows()
-        kinds = lambda ws, kind: [
-            r["ticket"] for r in recs.values() if r["ws"] == ws and r["kind"] == kind
-        ]
-        self.assertEqual(kinds("TGP", "Project"), ["BAD-1"])
-        self.assertEqual(kinds("Bytalos", "Project"), ["BAD-2"])
-        self.assertEqual(
-            sorted(kinds("TGP", "Task")), ["BAD-10", "BAD-11"]
-        )  # not the closed one, not the retired epic's
-        self.assertEqual(kinds("Bytalos", "Commitment"), ["BAD-12"])
-        self.assertEqual(
-            sorted(e["type"] for e in links if e["source"] == "jira:bad"),
-            ["BLOCKS", "PART_OF", "PART_OF", "PART_OF"],
-        )
+        bad = {**next(iter(recs.values())), "secret": "x"}
+        with self.assertRaises(ValueError):
+            load.check_record(bad)
+        with self.assertRaises(ValueError):
+            load.check_link({**links[0], "type": "KNOWS"}, recs)
 
-    def test_decisions_and_meetings(self):
-        recs, _ = self.rows()
-        decisions = {
-            r["name"]: r["ws"] for r in recs.values() if r["kind"] == "Decision"
-        }
-        self.assertEqual(
-            decisions, {"Pick a vendor": "Bytalos", "Pick TGP vendor": "TGP"}
-        )  # the two with money are out
-        meetings = {r["name"]: r["ws"] for r in recs.values() if r["kind"] == "Meeting"}
-        self.assertEqual(
-            meetings,
-            {
-                "Weekly sync": "Personal",
-                "TGP review": "TGP",
-                "Bytalos planning": "Bytalos",
-            },
-        )
-        self.assertEqual(
-            len([r for r in recs if "/Person:" in r]), 3
-        )  # a person is one record in each workspace
+    def test_load_writes_reads_back_and_keeps_failed(self):
+        v7 = Fake()
+        first = load.load(v7, load._collect(Readers(), v7, "2026-12-29"), v7)
+        self.assertEqual((first["held"], first["hidden"]), ([], 0))
+        self.assertEqual({ns for _, ns in v7.log if ns}, {AREA_V8})
+        again = load.load(v7, load._collect(Readers(), v7, "2026-12-29"), v7)
+        self.assertEqual(again["written"], 0)
+        held = load.load(v7, load._collect(Readers(fail=("c", "jira")), v7, "2026-12-29"), v7)
+        self.assertEqual(held["held"], ["jira:bad", "notion:target-companies"])
+        self.assertTrue(all(not n["suppressed"] for n in v7.n.values()))
+        self.assertNotIn("down", str(held))
+        gone = load.load(
+            v7, load._collect(Readers(table=TABLE[:2]), v7, "2026-12-29"), v7
+        )  # the list dropped three sources
+        self.assertGreater(gone["hidden"], 0)
+        self.assertTrue(any(n["suppressed"] for n in v7.n.values()))
 
-    def test_links_stay_inside(self):
-        recs, links = self.rows()
-        self.assertTrue(all(e["src"] in recs and e["dst"] in recs for e in links))
-        self.assertTrue(
-            all(
-                e["ws"] == e["src"].split("/")[0] == e["dst"].split("/")[0]
-                for e in links
-            )
-        )
-
-    def test_load_writes_only_v8(self):
-        area = Area()
-        counts = load.load(None, READERS, v7=fake(area), day="2026-12-29")
-        self.assertEqual(area.applied[0], AREA_V8)
-        self.assertEqual(counts["held"], [])
-
-    def test_failed_source_keeps_its_rows(self):
-        old = {
-            "Personal/Company:" + _h("key", "company", "old co"): {
-                "kind": "Company",
-                "ws": "Personal",
-                "key": _h("key", "company", "old co"),
-                "source": load.LABELS["companies"],
-                "source_version": "2026-12-28",
-                "name": "Old Co",
-            }
-        }
-        area = Area(nodes=old)
-
-        def broken():
-            raise RuntimeError("secret detail")
-
-        counts = load.load(
-            None, {**READERS, "companies": broken}, v7=fake(area), day="2026-12-29"
-        )
-        self.assertEqual(counts["held"], [load.LABELS["companies"]])
-        self.assertEqual(
-            counts["failed"], {load.LABELS["companies"]: "SOURCE_UNAVAILABLE"}
-        )
-        self.assertNotIn("secret", str(counts))
-        self.assertIn(
-            next(iter(old)),
-            {f"{n['ws']}/{n['kind']}:{n['key']}" for n in area.applied[1]},
-        )
-
-    def test_caps(self):
+    def test_namespace_and_caps(self):
+        with self.assertRaises(ValueError):
+            load._write(Fake(), Fake(), "gi4-real-v1", {}, {})
         old, load.MAX_RECORDS = load.MAX_RECORDS, 3
         try:
             with self.assertRaises(ValueError):
@@ -218,16 +205,12 @@ class LoadTest(unittest.TestCase):
         finally:
             load.MAX_RECORDS = old
 
-    def test_extra_failed_source_is_held(self):
-        area = Area()
-        counts = load.load(
-            None,
-            READERS,
-            extra=[("drive:cv", None, [])],
-            v7=fake(area),
-            day="2026-12-29",
-        )
-        self.assertEqual(counts["held"], ["drive:cv"])
+    def test_refresh_counts(self):
+        career = types.SimpleNamespace(rows=lambda readers: [("drive:cv", None, [])])
+        counts = load.refresh(Readers(), career, v7=Fake())
+        self.assertEqual(counts["failed"], {"drive:cv": "SOURCE_UNAVAILABLE"})
+        self.assertEqual(counts["workspaces"]["TGP"] > 0, True)
+        self.assertNotIn("load", counts)
 
 
 if __name__ == "__main__":

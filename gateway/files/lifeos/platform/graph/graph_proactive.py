@@ -456,12 +456,29 @@ def _ticket_ref(signal):
     )
 
 
+def _ticket_record_ids(projects):
+    """Opaque graph ids for dated Jira tickets already present in the answer, without a ticket-number ceiling."""
+    return {
+        f"{kind}:{graph_life_key.id_key(kind.lower(), ticket)}"
+        for ticket in _listed_ticket_keys(projects)
+        for kind in ("Task", "Project", "Goal")
+    }
+
+
+def _listed(signal, ticket_keys, record_ids):
+    if _ticket_ref(signal) in ticket_keys:
+        return True
+    ids = str(signal.get("key") or "").partition(":")[2].split(",")
+    return any(record.rsplit("/", 1)[-1] in record_ids for record in ids)
+
+
 def pick(candidates, today, projects=()):
     """The signals for the daily picture: first what it does not say yet, nearest due date first. One that only repeats an
     open dated item comes last, at most one, and only into a place that is left. A dated Jira ticket already listed in the
     same `jim_context` answer is omitted. Fewer than three, or none, is an answer."""
     listed = _listed_ticket_keys(projects)
-    candidates = [s for s in candidates if _ticket_ref(s) not in listed]
+    record_ids = _ticket_record_ids(projects)
+    candidates = [s for s in candidates if not _listed(s, listed, record_ids)]
     new, _, _ = brief([s for s in candidates if not s.get("repeats")], {}, today)
     again, _, _ = brief([s for s in candidates if s.get("repeats")], {}, today)
     return sorted(new, key=lambda s: _due_rank(s, today)) + again[: min(1, MAX_SHOWN - len(new))]

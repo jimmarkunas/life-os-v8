@@ -172,6 +172,11 @@ class ProactiveOverlay(unittest.TestCase):
         self.assertEqual([row["key"] for row in found], ["neglected:next-best"])
         self.assertEqual(proactive.pick([repeated], TODAY, listed_projects), [])
 
+        beyond_reverse_map = signal("risk:large-ticket", source="jira:jfm", ref="task", repeats=True, score=12)
+        beyond_reverse_map["key"] = "risk:Personal/Task:" + graph_life_key.id_key("task", "JFM-6001")
+        large_ticket = [{"key": "JFM-6001", "due": "2027-01-02"}]
+        self.assertEqual(proactive.pick([beyond_reverse_map], TODAY, large_ticket), [])
+
 
 if __name__ == "__main__":
     unittest.main()

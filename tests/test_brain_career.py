@@ -371,15 +371,18 @@ class RealSheetShapes(unittest.TestCase):
             "[Work, header] Section | Engagement | Titles (T) | Scope (S) | Outcomes (O)",
             "[Work, row 2] Made Up Group (MUG), March 2023 to present | Kite | Lead | 13 teams | $10M; from 180 to 120 days",
             "[Work, row 3] Sail Shop, June 2016 to Sept 2018",
-            "[Work, row 4] Other work | Boat",
+            "[Work, row 4] Other work | Boat | Captain | | won a cup",
+            "[Work, row 5] Rope Co, 2011 to 2012 | Net | Maker | | see http://[abc/ and https://a.example:x/y",
+            "[Work, row 6]  | Float | Maker",
             "[Skills List, header] Category | Term",
             "[Skills List, row 2] Tools | Knots",
         ))  # fmt: skip
         readers = mock.Mock(drive=lambda _: {"title": "T", "edited": "2026-12-27", "text": text}, today=lambda: "2026-12-29")
         got = career.rows(readers, [{"ref": "drive:abc", "workspace": "Personal", "use": "load", "what": ""}])[0]
         names = sorted((r["kind"], r.get("name", "")) for r in got if r["kind"] != "Evidence")
-        self.assertEqual(names, [("Company", "Made Up Group"), ("Company", "Sail Shop"), ("Experience", ""), ("Experience", "Kite"),
-                                 ("Outcome", "from 180 to 120 days"), ("Skill", "Knots")])  # fmt: skip
+        self.assertEqual(names, [("Company", "Made Up Group"), ("Company", "Rope Co"), ("Company", "Sail Shop"),
+                                 ("Experience", ""), ("Experience", "Float"), ("Experience", "Kite"), ("Experience", "Net"),
+                                 ("Outcome", "from 180 to 120 days"), ("Outcome", "see and"), ("Skill", "Knots")])  # fmt: skip
 
 
 if __name__ == "__main__":

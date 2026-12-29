@@ -143,6 +143,7 @@ def _graph(host, caller, scope):
                 if not held or held[0] != loads[area]:
                     held = new[area, ws] = (loads[area], *_read(host, area, ws, check))
                 parts.append(held)
+        check()
         if not new or _loads(host) == loads:
             _CACHE.update(new)
             return _Graph(parts, len(loads) < len(c.AREAS))

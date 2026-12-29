@@ -64,8 +64,11 @@ _URL = re.compile(r"https?://[^\s<>\"']+")
 
 def _link(m):
     """A link keeps its scheme, host and path only: never the part after ? or #, nor a login."""
-    u = urlsplit(m.group(0))
-    return f"{u.scheme}://{u.hostname or ''}{f':{u.port}' if u.port else ''}{u.path}"
+    try:
+        u = urlsplit(m.group(0))
+        return f"{u.scheme}://{u.hostname or ''}{f':{u.port}' if u.port else ''}{u.path}"
+    except ValueError:
+        return ""  # no real link
 
 
 def _ok(value, dates=False):
@@ -146,9 +149,10 @@ def _read_drive(readers, ident):
             lines.append(line)
     tables = []
     for name, tab in tabs.items():
-        if re.search(r"\bskills?\b", name, re.IGNORECASE) and "Term" in tab[0]:
-            tab[0] = ["Skill" if c == "Term" else c for c in tab[0]]  # a tab of skills lists them as terms
-            at = 0
+        terms = next((i for i, cells in enumerate(tab[:10]) if "Term" in cells), None)
+        if terms is not None and re.search(r"\bskills?\b", name, re.IGNORECASE):
+            at = terms  # a tab of skills lists them as terms
+            tab[at] = ["Skill" if c == "Term" else c for c in tab[at]]
         else:
             at = next((i for i, cells in enumerate(tab[:10]) if sum(_head(c) is not None for c in cells) >= 2), None)
         if at is None:
@@ -187,7 +191,7 @@ def _documents(readers, table):
 _HEADS = {
     "employer": "employer or client|employer|company|client|organization|organisation", "section": "section",
     "role": "role and level|role|title|titles|job title|position",
-    "dates": "dates|period|years", "scale": "scale|scope", "program": "programs delivered|program|engagement|project|achievement",
+    "dates": "dates|period|years", "from": "from year|from|start|start date", "to": "to year|to|end|end date", "scale": "scale|scope", "program": "programs delivered|program|engagement|project|achievement",
     "outcome": "outcomes|outcome|result|results", "proof": "source links|evidence|link|links|proof",
     "skills": "systems and tools|skills|tools|technologies", "skill": "skill", "status": "status", "on_resume": "on resume",
 }  # fmt: skip
@@ -198,6 +202,9 @@ _HEAD = {name: field for field, names in _HEADS.items() for name in names.split(
 _TENURE = re.compile(r"^(?P<employer>[^,]{2,80}), (?P<dates>(?:[A-Z][a-z]{2,8} )?(?:19|20)\d\d to (?:present|(?:[A-Z][a-z]{2,8} )?(?:19|20)\d\d))\b")
 
 
+_YEAR = re.compile(r"\b(?:19|20)\d\d\b")
+
+
 def _head(cell):
     return _HEAD.get(re.sub(r"\(.*?\)", "", str(cell)).strip().lower())
 
@@ -205,14 +212,21 @@ def _head(cell):
 def _columns(row):
     out = {}
     for head, value in row.items():
-        if (field := _head(head)) and field not in out:
+        if (field := _head(head)) and not out.get(field):
             out[field] = str(value or "").strip()
+    if not _YEAR.search(out.get("dates", "")):
+        out.pop("dates", None)  # "2.0 years" is a length, not a date
+    if _YEAR.search(out.get("from", "")) and "dates" not in out:
+        out["dates"] = f"{out['from']} to {out.get('to') or 'present'}"
     if "section" in out and "employer" not in out:
         found = _TENURE.match(out["section"])
-        name = re.sub(r"\s*\([^)]*\)$", "", found["employer"]) if found else ""
-        out |= {"employer": name, "dates": found["dates"] if found else ""}
-        if not found:
-            out["program"] = out["role"] = out["outcome"] = ""  # another kind of section is no job
+        if found:
+            out["employer"] = re.sub(r"\s*\([^)]*\)$", "", found["employer"])
+            out.setdefault("dates", found["dates"])
+        elif out["section"]:
+            out = {"employer": "n/a", "section": out["section"]}  # another kind of section is no job, and none borrows from it
+        else:
+            out["employer"] = ""  # below a merged section: takes the employer from above
     return out
 
 
@@ -247,7 +261,7 @@ def _facts(doc, table, n):
                    "program": _ok(c.get("program")), "dates": _ok(c.get("dates"), dates=True), "scale": _ok(c.get("scale")),
                    "outcomes": outcomes, "skills": _list(c.get("skills")), "proof": proof}  # fmt: skip
         elif "employer" not in heads:
-            for skill in _list(c.get("skill")):
+            for skill in filter(None, (_ok(v.strip()) for v in re.split(r"[;\n]+", c.get("skill") or ""))):
                 yield {"t": "skill", "doc": doc, "rank": n + 1, "skill": skill, "proof": proof}
 
 

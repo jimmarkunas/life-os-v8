@@ -61,7 +61,7 @@ Timezone: America/Chicago (CT). Owner: Jim, the single scheduling authority thro
 
 ## 4. Schedules and approvals
 
-Schedules stay exactly as they are. The list, with hosts, times and late limits, is [`scheduled_jobs.json`](https://github.com/jimmarkunas/life-os-v7/blob/main/lifeos/platform/scheduled_jobs.json). Also approved and not in that file: the Buzz gateway watch (Oracle, every 5 minutes).
+Schedules stay exactly as they are. The list, with hosts, times and late limits, is [`scheduled_jobs.json`](https://github.com/jimmarkunas/life-os-v7/blob/main/lifeos/platform/scheduled_jobs.json). Also approved and not in that file: the Edge Gateway watch (Oracle, every 5 minutes).
 
 **Rules**
 - **Approved work needs no second yes.** Agents continue it and hand it to each other on their own, and approved fixed jobs keep running. A new recurring AI session, new schedule, spending, wider access or any protected action not already approved needs Jim's yes.

@@ -81,7 +81,7 @@ PAGES = {
             {"id": "t1", "type": "table", "table": {}, "has_children": True},
             block("child_page", id="bbb"),
         ],
-    },  # fmt: skip
+    },
     "bbb": {
         "title": "Child",
         "edited": "2026-11-02T00:00:00Z",

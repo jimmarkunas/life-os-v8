@@ -133,10 +133,10 @@ class Text(unittest.TestCase):
             text.index(self.host)
         self.assertFalse([c for c in self.host.calls if GUIDE in str(c) and "blocks" in str(c)])
 
-    def test_without_load_rule_tickets_are_not_guessed_and_the_row_is_named(self):
-        with mock.patch("brain.sources.SOURCES_MARK", MARK), mock.patch.object(load, "workspaces", None, create=True):
+    def test_a_source_whose_workspaces_fail_is_named_and_not_guessed(self):
+        with mock.patch("brain.sources.SOURCES_MARK", MARK), mock.patch.object(load, "workspaces", side_effect=ValueError):
             got = text.index(self.host)
-        self.assertEqual(got["could_not_read"], ["source list row 4 (no workspace rule in load.py)"])
+        self.assertEqual(got["could_not_read"], ["source list row 4"])
 
     def test_search_skips_out_pages_and_v7_copies_of_what_v8_holds(self):
         got = text.brain_search(self.host, "pat", "how many people launch a kite in the wind")

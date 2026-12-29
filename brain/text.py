@@ -39,12 +39,8 @@ CREATE INDEX IF NOT EXISTS passage_ref ON passage (ref);
 """
 
 
-class _NoRule(Exception):
-    """load.py has no callable rule for the workspace of each item of this source yet."""
-
-
 def _now():
-    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")  # noqa: UP017 - runs on 3.10
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
 
 
 def _small(vector):
@@ -234,18 +230,18 @@ def _spaces(host, row, rules):
     """-> {item: workspace} from load.py for a source whose items can each be another workspace (a Jira project, a table
     load.py knows by its columns); None when the row's workspace holds for every item."""
     ref = row["ref"]
+    if ref.startswith("jira:") and row["ws"] == "Personal":
+        return None  # his own project: every ticket, except that one naming TGP is TGP
     if not ref.startswith("jira:") and not (ref.startswith("notiondb:") and load._kind(host, ref)):
         return None
-    rule = getattr(load, "workspaces", None)
-    if not callable(rule):
-        raise _NoRule
-    return {k if _TICKET.match(k) else k.replace("-", ""): ws for k, ws in rule(host, ref, rules).items() if ws in WORKSPACES}
+    return load.workspaces(host, ref, rules)
 
 
-def _tickets(host, project):
-    """Every open ticket of a project and every one changed in 90 days, a page at a time."""
+def _tickets(host, project, every=False):
+    """Every open ticket of a project and every one changed in 90 days, or simply `every` one, a page at a time."""
     found, token = [], None
-    jql = f"project = {project} AND (statusCategory != Done OR updated >= -90d) ORDER BY updated DESC"
+    recent = "" if every else " AND (statusCategory != Done OR updated >= -90d)"
+    jql = f"project = {project}{recent} ORDER BY updated DESC"
     for _ in range(PAGES):
         params = {"jql": jql, "maxResults": 100, "fields": "summary,description,comment,updated"}
         got = host.jira("/rest/api/3/search/jql", {**params, **({"nextPageToken": token} if token else {})})
@@ -274,9 +270,10 @@ def _source(host, db, row, out, rules):
             ws = row["ws"] if spaces is None else spaces.get(p["id"].replace("-", ""))
             held |= _tree(host, db, row, p["id"], out, DEPTH, p, ws) if ws else set()
         return held
-    for issue in _tickets(host, project):
+    for issue in _tickets(host, project, spaces is None):
         key, f = issue["key"], issue.get("fields", {})
-        ref, ws = f"jira:{key}", row["ws"] if spaces is None else spaces.get(key)
+        own = sources.workspace(None, f.get("summary"), default=row["ws"])
+        ref, ws = f"jira:{key}", own if spaces is None else spaces.get(key)
         if ws and not _fresh(db, ref, f.get("updated", ""), row["ref"], ws):
             notes = [f"{c.get('created', '')[:10]}: {_adf(c.get('body'))}" for c in (f.get("comment") or {}).get("comments", [])]
             body = [("", _adf(f.get("description")) or f.get("summary", ""))] + ([("Comments", "\n".join(notes))] if notes else [])
@@ -303,8 +300,8 @@ def index(host):
                 continue
             try:
                 held |= _source(host, db, row, out, rules)
-            except Exception as e:  # noqa: BLE001 - a source that fails keeps what it held and is named, with no value of it
-                failed.append(f"source list row {n}" + (" (no workspace rule in load.py)" if isinstance(e, _NoRule) else ""))
+            except Exception:  # noqa: BLE001 - a source that fails keeps what it held and is named, with no value of it
+                failed.append(f"source list row {n}")
                 held |= {r for (r,) in db.execute("SELECT ref FROM doc WHERE src = ?", (row["ref"],))}
         gone = [r for (r,) in db.execute("SELECT ref FROM doc") if r not in held or r in out]
         with db:

@@ -143,21 +143,45 @@ def _companies(rows, build, _rules=()):
                        search_tier=_text(row.get("search_tier"), 40), markets=_list(row.get("markets")))  # fmt: skip
 
 
-def _jira(rows, build, rules=()):
-    v7 = build.v7
-    own = [n.strip().lower() for r in rules for m in _OWN.findall(r) for n in m.split(",") if n.strip()]
-    if not own:
-        build.notes["own_rule_missing"] = 1  # the rule line is not there: every ticket stays TGP
+def _own_products(rules):
+    return [n.strip().lower() for r in rules for m in _OWN.findall(r) for n in m.split(",") if n.strip()]
+
+
+def _ticket_spaces(rows, rules):
+    """{ticket: workspace} of the active epics and the open tickets below them; no other ticket is in it."""
+    own = _own_products(rules)
     epics = {r["key"]: r for r in rows if r.get("type") == "Epic" and r.get("active") is True}
     base = {k: "Bytalos" if any(n in str(r.get("summary")).lower() for n in own) else "TGP" for k, r in epics.items()}
-    ws_of = {k: sources.workspace(None, r.get("summary"), default=base[k]) for k, r in epics.items()}
+    kept = [r for r in rows if r.get("type") != "Epic" and r.get("open") is True and r.get("epic") in epics]
+    return {r["key"]: sources.workspace(None, r.get("summary"), default=base[r["epic"] if r in kept else r["key"]])
+            for r in (*epics.values(), *kept)}  # fmt: skip
+
+
+def workspaces(readers, ref, rules):
+    """{Jira key or Notion page id without dashes: workspace} for text.py, by the same rules as the graph. What is not in it
+    is not indexed: a closed ticket, a retired epic, a meeting that is filed nowhere."""
+    name = _kind(readers, ref)
+    rows = _read(name, ref, readers)
+    if name == "jira":
+        return _ticket_spaces(rows, rules)
+    default = {"companies": "Personal", "decisions": "Bytalos"}.get(name)
+    found = {r["id"].replace("-", ""): sources.workspace(r.get("ws"), r["title"], r.get("text"), default=default) for r in rows}
+    return {k: ws for k, ws in found.items() if ws}
+
+
+def _jira(rows, build, rules=()):
+    v7 = build.v7
+    if not _own_products(rules):
+        build.notes["own_rule_missing"] = 1  # the rule line is not there: every ticket stays TGP
+    ws_of = _ticket_spaces(rows, rules)
+    epics = {r["key"]: r for r in rows if r["key"] in ws_of and r.get("type") == "Epic"}
     ids = {k: build.node("Project", ws_of[k], v7.id_key("project", k), name=_text(r.get("summary")),
                          status=_text(r.get("status"), 40), due=_day(r.get("due")), ticket=k)
            for k, r in epics.items()}  # fmt: skip
-    kept = [r for r in rows if r.get("type") != "Epic" and r.get("open") is True and r.get("epic") in epics]
+    kept = [r for r in rows if r["key"] in ws_of and r.get("type") != "Epic"]
     for r in kept:
         k = r["key"]
-        ws = sources.workspace(None, r.get("summary"), default=base[r["epic"]])
+        ws = ws_of[k]
         if r.get("type") in COMMITMENT_TYPES:
             ids[k] = build.node("Commitment", ws, v7.id_key("commitment", k), status="open", due=_day(r.get("due")),
                                 owed="unknown", due_basis="source", ticket=k)  # fmt: skip

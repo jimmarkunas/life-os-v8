@@ -48,7 +48,7 @@ _NEVER = re.compile(
     r"|\b[A-Z]{1,2}\d[A-Z\d]?\s?\d[A-Z]{2}\b|\b\d{5}-\d{4}\b"  # postcode
     r"|\b\d{3}-\d{2}-\d{4}\b|\b[A-Z]{2}\s?\d{2}\s?\d{2}\s?\d{2}\s?[A-D]\b|\b\d{9,}\b"  # identity numbers
     r"|\b(?:passport|ssn|nino|brp|national insurance)\b\W{0,4}(?:no\.?|number|#)?\W{0,3}(?=[A-Z0-9]*\d)[A-Z0-9]{6,}",
-    re.I,
+    re.IGNORECASE,
 )
 _STREET = re.compile(  # an address: a street line, or "City, ST 12345"
     r"\b\d{1,5}\s+(?:[A-Z][a-z]+\s){1,3}(?:Street|St|Road|Rd|Avenue|Ave|Lane|Ln|Drive|Dr|Boulevard|Blvd|Court|Ct|Way)\b"
@@ -147,7 +147,7 @@ def _documents(readers, table):
             continue
         try:
             doc = (_read_notion if kind == "notion" else _read_drive)(readers, ident)
-        except Exception:  # never a value in the error: the ref only
+        except Exception:  # noqa: BLE001  never a value in the error: the ref only
             failed.append(ref)
             continue
         day = str(doc.get("edited") or "")[:10]
@@ -196,7 +196,7 @@ def _facts(doc, table, n):
 def _says(text, name):
     """The exact name, 3 letters or more, stands in the text as a whole phrase."""
     return sum(c.isalpha() for c in name) >= 3 and bool(
-        re.search(rf"(?<![A-Za-z0-9]){re.escape(name)}(?![A-Za-z0-9])", text, re.I)
+        re.search(rf"(?<![A-Za-z0-9]){re.escape(name)}(?![A-Za-z0-9])", text, re.IGNORECASE)
     )
 
 

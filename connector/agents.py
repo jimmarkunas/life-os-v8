@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """The LIFE OS connector: name an agent, send it a task, read its answer. Standard library only; runs on the Mac as ~/.lifeos/bin/v8_agents.py.
 
-  agents.py list                              the open chats, one line each, in the form Buzz reads; a closed one that a task starts is "finished"
+  agents.py list                              the open chats, one line each, in the form the Edge Gateway reads; a closed one that a task starts is "finished"
   agents.py send NAME TASK TICKET < text      give one task; a task id is used once, and a ticket has one owner at a time
   agents.py reply TASK                        where the task stands, then its answer
   agents.py hook claude|codex                 called by the chat itself on its lifecycle events, never by hand
-  agents.py gateway                           answers the one command Buzz's key may run here (SSH_ORIGINAL_COMMAND); see `gateway`
+  agents.py gateway                           answers the one command the Edge Gateway's key may run here (SSH_ORIGINAL_COMMAND); see `gateway`
   agents.py layout < json                     APP-CC1 hands over the app's window layout it just read: {"on_screen": [local_... ids]}
   agents.py whoami PID,PID... [CHAT]          the name of the chat that runs one of these processes
   agents.py wait                              a Claude chat's own background hook (not in Orca): sleeps until a task comes, then wakes it
@@ -34,7 +34,7 @@ import time
 from pathlib import Path
 
 STATE = Path.home() / ".lifeos" / "v8"
-CONTRACT = "1"  # the version of what Buzz and this file say to each other; Buzz's half is CONTRACT in life-os-v7 lifeos/platform/agent_start.py
+CONTRACT = "1"  # the version of what the Edge Gateway and this file say to each other; the Edge Gateway's half is CONTRACT in life-os-v7 lifeos/platform/agent_start.py
 STEMS = {("vscode", "claude"): "vsc-cc", ("vscode", "codex"): "vsc-cx", ("orca", "claude"): "orca-cc", ("orca", "codex"): "orca-cx",
          ("claude-app", "claude"): "app-cc"}
 NAME = re.compile("(?:" + "|".join(STEMS.values()) + ")[1-9][0-9]?")
@@ -57,7 +57,7 @@ ROUND = 30  # looks of a waiting chat between two rounds that expire tasks
 TAKE_BY = 600  # seconds a chat has to take a task; later it is refused, so a chat opened again tomorrow never runs an old one
 TWICE = 3  # seconds in which a second hook for the same prompt is the same delivery
 DONE_BY = 7200  # seconds a taken task holds its chat and ticket
-TEXT_MAX = 9000  # Buzz sends at most 8,000, and `gateway` puts a line in front
+TEXT_MAX = 9000  # The Edge Gateway sends at most 8,000, and `gateway` puts a line in front
 KEEP = 7 * 86400  # seconds a finished task stays readable
 AWAKE_MAX = 4 * 60 * 60
 AWAKE_STOP = 5
@@ -185,7 +185,7 @@ _seen = None
 
 @contextmanager
 def snapshot():
-    """While one question is answered, each file and process is looked up once: Buzz waits under five seconds for an answer."""
+    """While one question is answered, each file and process is looked up once: the Edge Gateway waits under five seconds for an answer."""
     global _seen
     before, _seen = _seen, {} if _seen is None else _seen
     try:
@@ -371,7 +371,7 @@ def lock_soon(seconds=0.5):
 
 
 def all_tasks(lock=True, hurry=False):
-    """Every task, those past their time marked as stopped. `lock` False: the caller holds the lock. `hurry`: a question from Buzz
+    """Every task, those past their time marked as stopped. `lock` False: the caller holds the lock. `hurry`: a question from the Edge Gateway
     waits half a second at most; when another program keeps the lock, the answer is the same but nothing is written or sent."""
     tasks, now, stopped = [], time.time(), []
     held = lock_soon() if lock and hurry else locked() if lock else None
@@ -553,7 +553,7 @@ def name_app_session(session, wanted):
 
 
 def rename_app_chat(agent, wanted, pid=""):
-    """Buzz's agent_rename: `renamed <agent> <new> claude-app <id> <notice>`. The same request again within REPEAT seconds changes nothing."""
+    """The Edge Gateway's agent_rename: `renamed <agent> <new> claude-app <id> <notice>`. The same request again within REPEAT seconds changes nothing."""
     if wanted not in ("app-cc1", "app-cc2"):
         return "refused not_a_label", 2
     with locked():
@@ -1021,7 +1021,7 @@ def hook(kind, event, me):
 
 
 def rows():
-    """One line per agent, in the form Buzz reads: the open chats, then the closed ones that a task starts."""
+    """One line per agent, in the form the Edge Gateway reads: the open chats, then the closed ones that a task starts."""
     found, folders = {}, [folder.name.removesuffix("-v8") for folder in ORCA_FOLDERS.glob("orca-c*-v8")]
     jobs = open_tasks(hurry=True)
     for name in sorted({chat["name"] for chat in chats()} | {name for name in folders if NAME.fullmatch(name)}):
@@ -1046,7 +1046,7 @@ def whoami(pids, session=""):
 
 
 def cancel(name, *rest):
-    """Stop a chat. An app chat only with `jim_asked`, which Buzz adds only for CHAT-CL1 quoting Jim's own request, and never while it works."""
+    """Stop a chat. An app chat only with `jim_asked`, which the Edge Gateway adds only for CHAT-CL1 quoting Jim's own request, and never while it works."""
     chat, place = window(name), spot(name)[0]
     wanted, restart = next((one for one in rest if one.isdigit()), ""), "jim_asked" in rest
     if not live(chat) or wanted not in ("", str(chat["pid"])):
@@ -1064,7 +1064,7 @@ def cancel(name, *rest):
 
 
 def gateway(command, text):
-    """What Buzz may ask for. Everything else is refused, and the task text is data.
+    """What the Edge Gateway may ask for. Everything else is refused, and the task text is data.
 
     A request may begin with the version it speaks ("v1 list"); one without speaks version 1. A version that is not ours is refused:
     its text is dropped and nothing starts. Raise CONTRACT only when a request or an answer changes its form, and install this side first."""
@@ -1083,7 +1083,7 @@ def gateway(command, text):
     if verb == "rename" and len(words) in (2, 3) and (len(words) == 2 or words[2].isdigit()):
         return rename_app_chat(*words)
     if verb == "reset" and len(words) == 3 and words[2] == "jim_asked" and TICKET.fullmatch(words[0]) and TASK.fullmatch(words[1]):
-        said, code = reset(*words[:2])  # Buzz adds jim_asked only for CHAT-CL1 quoting Jim: the only time the screen may change
+        said, code = reset(*words[:2])  # The Edge Gateway adds jim_asked only for CHAT-CL1 quoting Jim: the only time the screen may change
         return (f"reset_sent app-cc1 {words[1]}", 0) if not code else (said, code)
     if verb == "natives" and not words:
         return "{}", 0
@@ -1149,7 +1149,7 @@ def wait(event, pause=1):
     looks = 0
     while mine and live(named(session)):
         # Every Claude chat runs this loop: it reads the few new files without the lock, and only now and then does the round
-        # that expires tasks. A full round each second in each chat held the lock so long that Buzz got no answer (Dec 28).
+        # that expires tasks. A full round each second in each chat held the lock so long that the Edge Gateway got no answer (Dec 28).
         for task in new_tasks():
             if task.get("session") == session and task.get("state") == "sent" and is_open(task) and take(task["task"], session):
                 return wording(task)
@@ -1191,7 +1191,7 @@ def _main(argv):
         said, code = whoami(argv[1].split(","), *argv[2:]), 0
     elif argv[:1] == ["send"] and len(argv) == 4:
         said, code = send(*argv[1:], sys.stdin.read(TEXT_MAX + 1))
-    elif argv == ["layout"]:  # run by APP-CC1 after it reads the layout with its own window tools; Buzz's key cannot reach it
+    elif argv == ["layout"]:  # run by APP-CC1 after it reads the layout with its own window tools; the Edge Gateway's key cannot reach it
         said, code = record_layout(sys.stdin.read(4000))
     elif argv[:1] == ["reply"] and len(argv) == 2:
         said, code = reply(argv[1])

@@ -6,7 +6,7 @@ description: Asks the LOS8 ticket check before any new Jira ticket. Use before c
 # New LOS8 ticket
 
 1. Reuse first. Search LOS8, open and Done, for the same step or result. If a ticket owns it, add a checklist step or a comment there and stop.
-2. Ask the check, through the Buzz gateway: `buzz_read`, operation `jira_ticket`, argument `proposed`, a JSON text with `type`, `summary`, `description`, `parent`, `components` (list) and `fix_versions` (list). Send no `ticket` argument.
+2. Ask the check, through the Edge Gateway: `buzz_read`, operation `jira_ticket`, argument `proposed`, a JSON text with `type`, `summary`, `description`, `parent`, `components` (list) and `fix_versions` (list). Send no `ticket` argument.
 3. Copy its answer. On `allow`, create exactly what you asked about and put the answer's `code` in your report. On a refusal, do not create: use the ticket in `reuse`, or fix what `say` names and ask again. Look at `similar` before you create.
 4. If the check cannot answer, do not create. Say that the check is unavailable.
 

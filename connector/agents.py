@@ -18,6 +18,7 @@ Names (Jim, Dec 24 2026). A VS Code window has one Claude and one Codex, and bot
 Orca has as many as the work needs: ORCA-CC1, ORCA-CC2, ORCA-CX1 ... The Claude Mac app has two: APP-CC1 and APP-CC2. A closed chat's number is used again,
 so names never pile up. In a full VS Code window the newest chat has the name. In the app a chat keeps its name until it closes, or until Jim uses another
 chat while this one was neither used nor on screen for 10 minutes. A chat that another chat started is a helper and never has a name (Jim, Dec 26 2026).
+When Jim types "You are APP-CC1" (or 2) and nothing else in an app chat, that chat has the name at once; the old one still finishes and answers its open task.
 A task for a closed Orca name goes to the newest finished chat in that name's own folder; only when there is none, or Orca refuses, a new chat opens there
 with the task as its first message. "codex" or "claude" is any idle chat, or a new one."""
 
@@ -50,6 +51,7 @@ ORCA_CHAT = re.compile(r"(?:orca_session_id:)?([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4})
 TASK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{5,99}")
 TICKET = re.compile(r"[A-Z][A-Z0-9]{1,9}-[0-9]{1,6}")
 GIVEN = re.compile(r"\(task (" + TASK.pattern + r"), ")
+CLAIM = re.compile(r"\s*you are (app-cc[12])\.?\s*", re.IGNORECASE)  # the whole message: a task, or another chat's message, has more around it
 START_BY = 20  # seconds the gateway has for its answer, less a margin
 REPLY_TO = re.compile(r"^Reply to: (" + NAME.pattern + r")[ .]*$", re.IGNORECASE | re.MULTILINE)
 MARK = re.compile(r"\*{0,2}\[done\b ?([^\]\n]*)\]\*{0,2}")
@@ -290,6 +292,39 @@ def named(session):
     return next((chat for chat in chats() if session and chat["session"] == session), {})
 
 
+def former(session):
+    """Where an app chat that lost its name to Jim's word is kept, so that its open task and the answers it waits for still find it."""
+    return STATE / "former" / f"{re.sub(r'[^A-Za-z0-9-]', '', session)}.json"
+
+
+def chat_of(session):
+    """The record of this chat, also after it lost its name; {} when there is none."""
+    return named(session) or (read(former(session)) if session else {})
+
+
+def record_of(chat):
+    return STATE / "windows" / f"{chat['name']}.json" if chat.get("name") else former(chat.get("session", ""))
+
+
+def relabel(session, name):
+    """The open tasks of an app chat follow its name, so new work for the old name is not held up. Call it with the lock held."""
+    for path in (STATE / "tasks").glob("*.json"):
+        task = read(path)
+        if task.get("session") == session and task.get("state") in ("sent", "taken") and not task.get("answer_to") and task["name"] != name:
+            write(path, dict(task, name=name))
+
+
+def claim(name, session):
+    """Jim gave this app name to `session`: the chat that has it steps aside. Call it with the lock held."""
+    old = window(name)
+    if old and old["session"] != session:
+        relabel(old["session"], f"{name}-former")
+        if live(old):
+            write(former(old["session"]), dict(old, name="", was=name))
+    (STATE / PENDING).unlink(missing_ok=True)  # his newest word counts
+    return name
+
+
 def unname(session, keep=""):
     name = named(session).get("name", keep)
     if name != keep:
@@ -304,9 +339,9 @@ def is_open(task):
     if task.get("state") == "taken" and time.time() - task.get("taken", 0) >= TAKEN_MAX:
         return False
     if (task.get("state") == "taken" and not task.get("answer_to") and task.get("pid")
-            and not live(task) and not live(named(task.get("session", "")))):
+            and not live(task) and not live(chat_of(task.get("session", "")))):
         return False
-    chat = named(task.get("session", "")) if task.get("state") == "taken" else {}
+    chat = chat_of(task.get("session", "")) if task.get("state") == "taken" else {}
     if chat.get("transcript") and not turning(chat) and time.time() - task.get("taken", 0) > WAKE_BY and used_at(chat) < task.get("taken", 0):
         return False  # the chat never woke for it
     if task.get("state") == "taken" and (turning(chat) or background_running(chat)):
@@ -379,7 +414,7 @@ def all_tasks(lock=True, hurry=False):
     with held or nullcontext(), snapshot():
         for path in sorted((STATE / "tasks").glob("*.json")):
             task = read(path)
-            chat = named(task.get("session", ""))
+            chat = chat_of(task.get("session", ""))
             idle_at = task.get("last_turn_at", task.get("taken", now))
             if task.get("state") == "taken" and (now - task.get("taken", now) >= TAKEN_MAX or
                     not turning(chat) and now - idle_at >= IDLE and not background_running(chat)):
@@ -423,7 +458,7 @@ def open_tasks(lock=True, hurry=False):
 def used_at(chat):
     """When this chat was last used: the later of its naming and the newest line of its transcript."""
     times = [0]
-    for path in (STATE / "windows" / f"{chat.get('name')}.json", Path(chat.get("transcript") or "/"), Path(chat.get("log") or "/")):
+    for path in (record_of(chat), Path(chat.get("transcript") or "/"), Path(chat.get("log") or "/")):
         try:
             times.append(path.stat().st_mtime if path.is_file() else 0)
         except OSError:
@@ -670,6 +705,9 @@ def no_name(session, by, what):
     if known or what != "UserPromptSubmit":
         return None
     said = "You have no agent name now. Do not use one you had before: another chat may have it."
+    if was := read(former(session)).get("was"):
+        said = (f"Jim gave the name {was.upper()} to another chat. You have no agent name now, so do not use it. "
+                "New work goes to that chat. If you still have an open task, finish it and end with its closing mark.")
     if by:
         said = f"You are a helper chat of {by} and have no agent name. Sign with {'' if by == 'another chat' else by + ' '}helper."
     return {"hookSpecificOutput": {"hookEventName": what, "additionalContext": said}}
@@ -801,7 +839,7 @@ def start(record):
 
 def send_back(task, said):
     """Give the agent that asked the answer, or the news that there is none."""
-    chat = named(task.get("reply_session", ""))  # that very chat, whatever its name is now: a name can pass to another chat
+    chat = chat_of(task.get("reply_session", ""))  # that very chat, whatever its name is now: a name can pass to another chat
     if not live(chat):
         return  # the answer stays readable with `reply`
     suffix = f"{task['state']}-{task.get('turns', 0)}" if task["state"] == "taken" else task["state"]
@@ -876,7 +914,7 @@ def reply(task):
         why = "24 hours" if found.get("stopped_at", 0) - found.get("taken", 0) >= TAKEN_MAX else "five idle minutes"
         return f"stopped {found['name']} {task} at={stamp}\nTask stopped after {why}. Last words:\n{found.get('last_words') or '(none)'}", 0
     if found["state"] == "taken" and found.get("last_words") is not None and is_open(found):
-        state = "working" if turning(named(found.get("session", ""))) else "ended"
+        state = "working" if turning(chat_of(found.get("session", ""))) else "ended"
         stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(found.get("last_turn_at") or time.time()))
         return f"{state} {found['name']} {task}\nTurn ended without the closing mark at={stamp}; last words:\n{found['last_words']}", 0
     late = {"sent": "never_taken", "taken": "no_answer", "stopped": "stopped", "given": "given"}[found["state"]]
@@ -913,9 +951,9 @@ def hook(kind, event, me):
     told = name_notice(session, what)
     if what in ("UserPromptSubmit", "Stop"):
         with locked():
-            if chat := named(session):
-                write(STATE / "windows" / f"{chat['name']}.json", dict(chat, turn=what == "UserPromptSubmit", last_turn_at=time.time(),
-                                                                       log=str(event.get("transcript_path") or chat.get("log", ""))))
+            if chat := chat_of(session):
+                write(record_of(chat), dict(chat, turn=what == "UserPromptSubmit", last_turn_at=time.time(),
+                                             log=str(event.get("transcript_path") or chat.get("log", ""))))
         if what == "UserPromptSubmit":
             with locked():
                 for path in (STATE / "tasks").glob("*.json"):
@@ -924,9 +962,16 @@ def hook(kind, event, me):
                         write(path, dict(task, asked_continue=False, last_turn_at=time.time(),
                                          prompted_by_task=False))
     by = starter(session) if app and what in ("SessionStart", "UserPromptSubmit") else ""
+    said = app and what == "UserPromptSubmit" and CLAIM.fullmatch(str(event.get("prompt") or ""))
+    for _ in range(20 if said else 0):  # the app may still be writing who started this chat
+        if by is not None:
+            break
+        time.sleep(0.1)
+        by = starter(session)
+    wanted = said.group(1).lower() if said and by == "" else ""
     # An app chat is a helper, lost its name or none was free; an Orca chat was handed a task after its program ended or was started again.
     nameless = app and (by or not named(session)) or given and os.environ.get("ORCA_AGENT_SESSION_ID") and not live(named(session))
-    if what == "SessionStart" or what == "UserPromptSubmit" and nameless:
+    if what == "SessionStart" or what == "UserPromptSubmit" and (nameless or wanted):
         chain = parents(me)
         programs = [(pid, os.path.basename(ps("comm", pid))) for pid, _ in chain]
         host = next((pid for pid, program in programs if program == kind), None)
@@ -939,20 +984,26 @@ def hook(kind, event, me):
         if host and (place, kind) in STEMS:
             with locked():  # two chats that open at once get two names
                 # When a chat opens, the app may not have written yet who started it: then it takes no other chat's name, and its first message asks again.
-                name = "" if by else pick(place, kind, session, host, Path(str(event.get("cwd") or "/")), by is not None or what != "SessionStart")
+                if wanted and place == "claude-app":
+                    name = claim(wanted, session)
+                else:
+                    wanted, name = "", "" if by else pick(place, kind, session, host, Path(str(event.get("cwd") or "/")), by is not None or what != "SessionStart")
                 if app:
                     told = no_name(session, by, "" if name else what)
                 if not name:
                     return told
                 previous = named(session)
                 unname(session, keep=name)  # Orca and VS Code can open the same Codex thread: it has only its newest name
-                write(STATE / "windows" / f"{name}.json", {**({"manual_name": True} if previous.get("manual_name") else {}),
+                write(STATE / "windows" / f"{name}.json", {**({"manual_name": True} if wanted or previous.get("manual_name") else {}),
                                                            "name": name, "kind": kind, "session": session, "pid": host,
                                                            "began": ps("lstart", host), "program": ps("comm", host),
                                                            "orca": orca.group(1) if place == "orca" else "",
                                                            "transcript": str(event.get("transcript_path") or "") if app else "",
                                                            "log": str(event.get("transcript_path") or ""),
                                                            "turn": what == "UserPromptSubmit"})
+                if app:
+                    relabel(session, name)
+                    former(session).unlink(missing_ok=True)
                 if name == "app-cc1":  # the chat that `reset` opens again when the app closed it
                     write(STATE / "app-cc1-last.json", {"session": session, "cwd": str(event.get("cwd") or "")})
             told = {"hookSpecificOutput": {"hookEventName": what, "additionalContext": f"You are {name.upper()}."}}
@@ -979,7 +1030,7 @@ def hook(kind, event, me):
                 if ended:
                     new.update(state="answered", answer=ended[2][:TEXT_MAX], last_words=None)
                 elif (not task.get("asked_continue") and task.get("prompted_by_task")
-                      and not background_running(named(session), me) and not (app and starter(session) in (None, ""))):
+                      and not background_running(chat_of(session), me) and not (app and starter(session) in (None, ""))):
                     new["asked_continue"] = True
                     block.append(task["task"])
                 write(path, new)
@@ -988,15 +1039,15 @@ def hook(kind, event, me):
                               f"{task['name'].upper()} ended its turn on your task {task['task']} without finishing it. "
                               f"If it finishes later, you get the answer. Its last words:\n\n{turn_words or '(none)'}")
                     notices.append((new, notice))
-            if block and (chat := named(session)):
-                write(STATE / "windows" / f"{chat['name']}.json", dict(chat, turn=True, last_turn_at=time.time()))
+            if block and (chat := chat_of(session)):
+                write(record_of(chat), dict(chat, turn=True, last_turn_at=time.time()))
         for task, notice in notices:
             send_back(task, notice)
         if block:
             return {"decision": "block", "reason": "Continue the open task, or close it with its [done TASK] mark: " + ", ".join(block)}
         with locked():
             reconcile_app_names()
-    elif what == "SessionEnd" and named(session).get("pid") in [pid for pid, _ in parents(me)]:  # the same thread may be open elsewhere by now
+    elif what == "SessionEnd" and chat_of(session).get("pid") in [pid for pid, _ in parents(me)]:  # the same thread may be open elsewhere by now
         stopped = []
         with locked():
             for path in sorted((STATE / "tasks").glob("*.json")):
@@ -1017,6 +1068,7 @@ def hook(kind, event, me):
                 reconcile_app_names()
         else:
             unname(session)
+        former(session).unlink(missing_ok=True)
     return told
 
 
@@ -1137,17 +1189,17 @@ def gateway(command, text):
 
 
 def wait(event, pause=1):
-    """A Claude chat's background hook: one per chat. -> the task to wake it with, or None once the chat closed or lost its name."""
+    """A Claude chat's background hook: one per chat. -> the task to wake it with, or None once the chat closed or lost its name (not when Jim gave the name away)."""
     if os.environ.get("ORCA_AGENT_SESSION_ID"):  # Orca hands its chats their tasks, and there this hook would hold up the first turn
         return None
     session = str(event.get("session_id") or "")
     mine = locked(f"wait-{re.sub(r'[^A-Za-z0-9-]', '', session)}", wait=False)
     for _ in range(10):  # the hook that takes the name runs beside this one
-        if named(session):
+        if chat_of(session):
             break
         time.sleep(pause)
     looks = 0
-    while mine and live(named(session)):
+    while mine and live(chat_of(session)):
         # Every Claude chat runs this loop: it reads the few new files without the lock, and only now and then does the round
         # that expires tasks. A full round each second in each chat held the lock so long that the Edge Gateway got no answer (Dec 28).
         for task in new_tasks():

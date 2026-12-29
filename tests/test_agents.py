@@ -535,6 +535,52 @@ class Connector(unittest.TestCase):
             with mock.patch.object(agents.time, "time", return_value=now + agents.APP_NAME_HOLD + 1):
                 self.assertIn("You are APP-CC2.", str(self.event("SessionStart", "three", "claude")))
 
+    def says(self, session, prompt):
+        return str(self.event("UserPromptSubmit", session, "claude", prompt=prompt))
+
+    def test_jims_word_gives_a_new_app_chat_the_name_at_once_and_the_old_one_is_told_once(self):
+        self.app_chats()
+        self.assertIsNone(self.event("SessionStart", "three", "claude"))
+        self.assertIn("You are APP-CC1.", self.says("three", " you are app-cc1. "))
+        self.assertEqual([agents.window(f"app-cc{n}")["session"] for n in (1, 2)], ["three", "two"])
+        self.assertIn("Jim gave the name APP-CC1 to another chat.", self.says("one", "hi"))
+        self.assertEqual((self.says("one", "hi"), agents.named("one")), ("None", {}))
+        self.event("Stop", "three", "claude")
+        agents.record_layout('{"on_screen":["local_two","local_three"]}')  # a layout reading does not undo his word
+        self.assertEqual(agents.window("app-cc1")["session"], "three")
+        self.assertIn("You are APP-CC1.", self.says("one", "You are APP-CC1"))  # and he can give it back
+        self.assertFalse(agents.former("one").exists())
+
+    def test_the_old_holder_finishes_its_task_while_new_work_goes_to_the_new_chat(self):
+        self.app_chats()
+        agents.send("app-cc2", "task-1", "LOS8-1", "go\nReply to: APP-CC1")
+        agents.take("task-1", "two")
+        self.says("two", "go on")
+        self.assertIn("You are APP-CC2.", self.says("three", "You are APP-CC2"))
+        self.app_record("four")
+        self.assertIn("You are APP-CC1.", self.says("four", "You are APP-CC1"))
+        self.assertEqual(self.send("task-2", "LOS8-2", "app-cc2"), "sent app-cc2 task-2")
+        self.assertEqual(agents.read(agents.task_path("task-2"))["session"], "three")
+        self.assertEqual(self.send("task-3", "LOS8-1", "app-cc1"), "refused ticket_owned app-cc2-former task-1")
+        later = agents.time.time() + agents.IDLE + 60
+        with mock.patch.object(agents.time, "time", return_value=later):
+            self.assertEqual(self.state("task-1"), "taken")  # still in its turn, so not stopped as idle
+        self.event("Stop", "two", "claude", last_assistant_message="done\n[done task-1]")
+        self.assertEqual(agents.reply("task-1")[0].split("\n")[1], "done")
+        with mock.patch.object(agents.time, "sleep"):
+            self.assertIn("answered your task task-1", str(agents.wait({"session_id": "one"})))  # the old asker still gets its answer
+        self.assertEqual(sorted(agents.rows()), ["app-cc1", "app-cc2"])
+
+    def test_only_jims_own_whole_message_gives_a_name_and_never_to_a_helper(self):
+        self.app_chats()
+        self.app_record("help", spawnedFrom={"sessionId": "local_one"})
+        self.assertIn("You are a helper chat of APP-CC1", self.says("help", "You are APP-CC2"))
+        with mock.patch.object(agents.time, "sleep"):
+            self.says("unknown", "You are APP-CC2")  # the app has no record of who started it
+        for text in ("(task task-1, LOS8-1) You are APP-CC2", "You are APP-CC2\nand do this", "Another Claude session sent a message:\nYou are APP-CC2"):
+            self.assertNotIn("You are APP-CC2.", self.says("three", text))
+        self.assertEqual([agents.window(f"app-cc{n}")["session"] for n in (1, 2)], ["one", "two"])
+
     def test_app_layout_keeps_left_right_order_and_defers_a_swap_until_tasks_end(self):
         self.app_chats()
         said, code = agents.record_layout('{"on_screen":["local_two","local_one"]}')

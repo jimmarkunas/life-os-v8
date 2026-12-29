@@ -233,6 +233,30 @@ class Graph(unittest.TestCase):
                 self.assertEqual(self.refused(json.dumps(ask)).reason, "TIMEOUT")
             self.assertEqual(self.ask(kind="Task")["total"], 4)
 
+    def test_the_seconds_cover_the_analysis_and_not_the_read(self):
+        now, read, net, hubs = [0], Host.aura, graph._Net, json.dumps({"kind": "Task", "analyze": "hubs"})
+
+        def late(run):
+            def wrapped(*a, **p):
+                now[0] += 60
+                return run(*a, **p)
+
+            return wrapped
+
+        with mock.patch.object(graph.time, "monotonic", lambda: now[0]), mock.patch.object(Host, "aura", late(read)):
+            self.assertEqual(self.ask(kind="Task", analyze="hubs")["status"], "ok")
+            with mock.patch.object(graph, "_Net", late(net)):
+                self.assertEqual(self.refused(hubs).reason, "TIMEOUT")
+
+    def test_a_held_graph_is_served_while_the_lock_is_taken(self):
+        self.ask(kind="Task")
+        with graph._READING, mock.patch.object(graph, "WAIT", 0):
+            self.assertEqual(self.ask(kind="Task")["total"], 4)
+
+    def test_a_call_that_waits_too_long_for_the_lock_gives_up(self):
+        with graph._READING, mock.patch.object(graph, "WAIT", 0):
+            self.assertEqual(self.refused(json.dumps({"kind": "Task"})).reason, "TIMEOUT")
+
     def test_a_record_with_too_many_links_says_so(self):
         tasks = [rec(P, "Task", f"t{n:03}", "A made-up task " * 5, due="2027-01-10") for n in range(200)]
         links = [link("PART_OF", t["id"], SAIL) for t in tasks]

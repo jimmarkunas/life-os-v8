@@ -434,12 +434,15 @@ def index(host):
 
 
 # ---------------------------------------------------------------------------------------------- brain_search
-def _v7(host, query, n):
+def _v7(host, query, allowed, n):
     held = _held(host)
     with _v7db(host) as db:
         parents, rows, marked = _v7_rows(host, db)
         shown = {}
         rows = [r for r in rows if shown.setdefault(r[1], _owner(parents, marked, r[1], held))[0] == "v7"]
+        named = "SELECT p.page FROM words w JOIN passage p ON p.id = w.rowid WHERE words MATCH 'tgp'"  # as brain_read decides
+        tgp = {page for (page,) in db.execute(named)}
+        rows = [r for r in rows if ("TGP" if r[1] in tgp else V7_WS) in allowed]  # before the best are picked
         found, seen = [], set()
         for score, (ident, page, _) in _best(rows, query, n, 2):
             words = db.execute("SELECT title, heading FROM words WHERE rowid = ?", (ident,)).fetchone()
@@ -453,8 +456,7 @@ def _v7(host, query, n):
             at = next(k for k, (i, _) in enumerate(pieces) if i == ident)
             edited = (db.execute("SELECT edited FROM page WHERE id = ?", (page,)).fetchone() or ("",))[0]
             shown_text = _window([t for _, t in pieces], at)
-            said = db.execute("SELECT w.heading, w.text FROM passage p JOIN words w ON w.rowid = p.id WHERE p.page = ?", (page,))
-            ws = sources.workspace(None, words[0], *(x for row in said for x in row), default=V7_WS)  # as brain_read decides
+            ws = "TGP" if page in tgp else V7_WS
             found.append(_passage(f"notion:{page}", "notion", ws, words[0], words[1], shown_text, edited, score))
     return found
 
@@ -478,12 +480,13 @@ def _v8(host, query, allowed, n):
     return found
 
 
-def _memory(host, caller, question, query, n):
+def _memory(host, caller, question, query, allowed, n):
     score = _ranker(query)
+    held = [m for m in host.memory(caller, question) if sources.workspace(None, m["text"], default=V7_WS) in allowed]
     return [
         _passage(f"memory:{question}", "memory", sources.workspace(None, m["text"], default=V7_WS), m.get("source", ""), "", _window(_pieces(m["text"]) or [""], 0),
                  m.get("day", ""), score(_small(host.embed(m["text"], False))))
-        for m in host.memory(caller, question)[: min(n, 5)]
+        for m in held[: min(n, 5)]
     ]  # fmt: skip
 
 
@@ -495,9 +498,9 @@ def brain_search(host, caller, question, workspace=None, limit=None):
     except Exception:  # noqa: BLE001
         return {"status": "partial", "passages": [], "could_not_read": ["embedding"], "as_of": _now()}
     reads = (
-        ("notion sections", lambda: _v7(host, query, n) if V7_WS in allowed else []),
+        ("notion sections", lambda: _v7(host, query, allowed, n) if V7_WS in allowed else []),
         ("v8 index", lambda: _v8(host, query, allowed, n)),
-        ("memory", lambda: _memory(host, caller, question, query, n) if V7_WS in allowed else []),
+        ("memory", lambda: _memory(host, caller, question, query, allowed, n) if V7_WS in allowed else []),
     )
     for name, read in reads:
         try:

@@ -11,7 +11,6 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-
 SOURCE = Path(__file__).resolve().parents[1] / "connector" / "agents.py"
 
 

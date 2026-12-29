@@ -1,8 +1,8 @@
 import os
-from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
 from scripts.scan import allowed_email, rules
 

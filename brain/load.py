@@ -101,7 +101,7 @@ def check_record(rec):
             raise ValueError("FIELD_NOT_ALLOWED")
         if not listed and not isinstance(value, str):
             raise ValueError("FIELD_NOT_ALLOWED")
-        if name in ("due", "day", "decided") and not _DAY.match(value):
+        if name in ("due", "day", "decided", "connected_on") and not _DAY.match(value):
             raise ValueError("FIELD_NOT_ALLOWED")
 
 
@@ -542,6 +542,24 @@ def _store(login, v7):
     return Store(*login)
 
 
+def _people(collected, readers, table, driver, v7):
+    """The LinkedIn export as one more source; a failure of any kind keeps the rows last loaded for it."""
+    from brain import people
+
+    done, failed, notes, _ = collected
+    try:
+        export = people.export(readers, table)
+        if export is None:
+            return
+        found = people.records(*export, v7, people.held(driver, v7) if driver else None, notes)
+        done[people.SOURCE] = (_checked(found, notes), {})
+        if not done[people.SOURCE][0]:
+            raise ValueError("EMPTY_SOURCE")
+    except Exception:  # noqa: BLE001
+        done.pop(people.SOURCE, None)
+        failed[people.SOURCE] = "SOURCE_UNAVAILABLE"
+
+
 def refresh(readers, career, login=None, day=None, v7=None):
     """The refresh job's call. Reads the source list once, gives its rows to career.rows(readers, rows) and builds the rows
     of this file; written when `login` = (uri, user, password) is given.
@@ -549,14 +567,17 @@ def refresh(readers, career, login=None, day=None, v7=None):
     v7 = v7 or _v7()
     listing = sources.read(readers)
     collected = _collect(readers, v7, day or readers.today(), listing, career.rows(readers, listing[0]))
+    driver = _store(login, v7) if login else None
+    _people(collected, readers, listing[0], driver, v7)
     done, failed, notes, _ = collected
     counts = {"sources": {k: [len(r), len(e)] for k, (r, e) in done.items()}}
-    if login:
-        counts["load"] = load(_store(login, v7), collected, v7)
+    if driver:
+        counts["load"] = load(driver, collected, v7)
     records, links = _merge(done, None, notes)
     claimed = {i for i, r in records.items() if r.get("claimed") == "yes"}
     shown = {e["dst"] for e in links.values() if e["type"] == "DEMONSTRATES"}
     counts["claimed skills"] = {"all": len(claimed), "no experience": len(claimed - shown)}
+    counts["people"] = {f: sum(f in r for r in records.values() if r["kind"] == "Person") for f in FIELDS["Person"]}
     for key, name in (("kind", "kinds"), ("ws", "workspaces")):
         counts[name] = {
             k: sum(r[key] == k for r in records.values()) for k in sorted({r[key] for r in records.values()})

@@ -256,7 +256,7 @@ def _page(host, ident, meta, row_of_table):
 # ---------------------------------------------------------------------------------------------- what is held
 def _shut(listed, kids):
     """The refs that are out, and every page below one by the stored list of what is below each page."""
-    shut = {r for r, (_, use) in listed.items() if use == "out"}
+    shut = {r for r, (_, use) in listed.items() if use in ("out", "people")}
     todo = list(shut)
     while todo:
         for kid, _ in kids.get(todo.pop(), ()):

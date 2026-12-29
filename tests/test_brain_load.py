@@ -231,6 +231,7 @@ class LoadTest(unittest.TestCase):
         v7 = Fake()
         career = types.SimpleNamespace(rows=lambda readers, table: ([], [], ["drive:cv"]))
         counts = load.refresh(Readers(), career, v7=v7)
+        self.assertEqual(counts["people"], {"job_title": 0, "connected_on": 0})  # the list names no export
         self.assertEqual(counts["failed"], {"drive:cv": "SOURCE_UNAVAILABLE", "notiondb:z": "UNKNOWN_REF"})
         self.assertEqual((counts["workspaces"]["TGP"] > 0, counts["notes"]["meetings_left_out"]), (True, 1))
         self.assertNotIn("load", counts)

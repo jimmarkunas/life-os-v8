@@ -10,7 +10,7 @@ import re
 from brain.contract import SOURCES_MARK, SOURCES_TITLE, Refused
 
 COLUMNS = ("ref", "what", "workspace", "use")
-USES = ("load", "text", "meta", "out")
+USES = ("load", "text", "meta", "people", "out")
 _TEXT = ("paragraph", "bulleted_list_item", "numbered_list_item", "callout")
 
 

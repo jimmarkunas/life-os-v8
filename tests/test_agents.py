@@ -732,7 +732,7 @@ class Connector(unittest.TestCase):
 
     def test_an_app_chat_is_on_screen_only_by_a_layout_reading_and_a_new_app_chat_never_lands_in_an_old_one(self):
         self.app_chats()
-        state = lambda name: agents.rows()[name].split("state=")[1].split()[0]  # noqa: E731
+        state = lambda name: agents.rows()[name].split("state=")[1].split()[0]
         self.assertEqual((state("app-cc1"), state("app-cc2")), ("unknown", "unknown"))  # a running process is not a chat Jim sees
         self.assertEqual(agents.record_layout('{"on_screen": ["local_one"]}'), ("layout 1", 0))
         self.assertEqual((state("app-cc1"), state("app-cc2")), ("on_screen", "hidden"))

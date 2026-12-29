@@ -3,8 +3,8 @@ import pytest
 pytest.importorskip("brain.graph")
 pytest.importorskip("brain.text")
 
-from brain import server  # noqa: E402
-from brain.contract import Refused  # noqa: E402
+from brain import server
+from brain.contract import Refused
 
 
 def test_long_answers_say_they_are_cut():

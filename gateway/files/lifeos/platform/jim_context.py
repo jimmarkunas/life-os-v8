@@ -639,9 +639,10 @@ def run(op, args, state):
         got = {name: future.result() for name, future in done.items()}
     if signals:
         started = time.monotonic()
-        got["signals"] = signals(
-            args["_client"], now.astimezone(CT).date(), (got["projects"].get("projects") or [])
-        )
+        listed_tickets = list(got["projects"].get("projects") or [])
+        jira_owed = got.get("jira_owed") or {}
+        listed_tickets.extend((jira_owed.get("owed_by_jim") or {}).get("items") or [])
+        got["signals"] = signals(args["_client"], now.astimezone(CT).date(), listed_tickets)
         timing["signals"] = round(time.monotonic() - started, 2)
     vision, text = got["goals"]
     commitments = {"todoist": got["todoist"], "followup": got["followup"]}

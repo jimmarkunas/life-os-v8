@@ -129,6 +129,15 @@ class ProactiveOverlay(unittest.TestCase):
         found = proactive.detect([person, company, meeting], [inferred, employment], [WS], TODAY)
         self.assertEqual(found, [])
 
+    def test_dated_ticket_in_jira_owed_by_jim_is_skipped(self):
+        repeated = signal("risk:owed-ticket", source="jira:jfm", ref="JFM-203", repeats=True, score=12)
+        next_best = signal("neglected:after-owed-ticket", score=8)
+        jira_owed = {"owed_by_jim": {"items": [{"key": "JFM-203", "text": "Synthetic ticket", "due": "2027-01-02"}]}}
+
+        found = proactive.pick([repeated, next_best], TODAY, jira_owed["owed_by_jim"]["items"])
+        self.assertEqual([row["key"] for row in found], ["neglected:after-owed-ticket"])
+        self.assertEqual(proactive.pick([repeated], TODAY, jira_owed["owed_by_jim"]["items"]), [])
+
     def test_dated_ticket_already_listed_is_skipped_for_the_next_signal(self):
         repeated = signal("risk:dated-ticket", source="jira:jfm", ref="JFM-202", repeats=True, score=12)
         next_best = signal("neglected:next-best", score=8)

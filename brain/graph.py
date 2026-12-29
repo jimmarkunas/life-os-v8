@@ -3,6 +3,7 @@ copy of the caller's workspaces held in memory. What the graph does not hold is 
 
 import json
 import re
+import threading
 import time
 from collections import Counter
 from datetime import date, timedelta
@@ -21,6 +22,7 @@ VALUED = ("status", "search_tier", "visa_route", "markets", "owed", "due_basis",
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 _TODAY = re.compile(r"today([+-]\d{1,4})?")
 _CACHE = {}  # (area, workspace) -> (load number, records, links)
+_READING = threading.Lock()  # one read of the graph at a time: a second call waits and finds it held
 
 
 def _joins(text):
@@ -174,23 +176,24 @@ class _Graph:
 
 def _graph(host, caller, scope):
     check = lambda: _scope(host, caller, scope)
-    for _ in range(2):  # a load may start or end while we read; then read once more
-        check()
-        loads = _loads(host)
-        if not loads:
-            raise c.Refused("NOT_LOADED")
-        parts, new = [], {}
-        for ws in sorted(scope):
-            for area in (a for a in c.AREAS if a in loads):
-                check()  # a held copy too is used only while the right lasts
-                held = _CACHE.get((area, ws))
-                if not held or held[0] != loads[area]:
-                    held = new[area, ws] = (loads[area], *_read(host, area, ws, check))
-                parts.append(held)
-        check()
-        if not new or _loads(host) == loads:
-            _CACHE.update(new)
-            return _Graph(parts, len(loads) < len(c.AREAS))
+    with _READING:
+        for _ in range(2):  # a load may start or end while we read; then read once more
+            check()
+            loads = _loads(host)
+            if not loads:
+                raise c.Refused("NOT_LOADED")
+            parts, new = [], {}
+            for ws in sorted(scope):
+                for area in (a for a in c.AREAS if a in loads):
+                    check()  # a held copy too is used only while the right lasts
+                    held = _CACHE.get((area, ws))
+                    if not held or held[0] != loads[area]:
+                        held = new[area, ws] = (loads[area], *_read(host, area, ws, check))
+                    parts.append(held)
+            check()
+            if not new or _loads(host) == loads:
+                _CACHE.update(new)
+                return _Graph(parts, len(loads) < len(c.AREAS))
     raise c.Refused("SOURCE_UNAVAILABLE")
 
 
@@ -596,13 +599,12 @@ def _clock():
 
 
 def brain_find(host, caller, query):
-    tick = _clock()
     scope = _scope(host, caller)
     today = host.today()
     ask = _parse(query, today)
     graph, notes = _graph(host, caller, scope), []
-    if ask["analyze"]:  # the graph that was read stays held, so asking again after a TIMEOUT is faster
-        tick()
+    if ask["analyze"]:
+        tick = _clock()  # the seconds are for the analysis, not for the read before it
         rows = _analyze(graph, ask, today, notes, tick)
         answer = {"status": "ok" if rows else "empty", "total": len(rows), "rows": rows[: ask.get("limit")]}
         answer = _finish(host, caller, scope, graph, today, notes, answer)

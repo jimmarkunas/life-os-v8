@@ -124,7 +124,8 @@ MAX_DEPTH, MAX_ROWS = 5, 100
 # ROW  = the record without ns and suppressed, plus "via": [{"link", "dir", "basis", "source", "seen_on", "record": ROW}]
 # With "analyze": hubs: ROW plus "links" (how many), "by_link" {type: count} and "inferred" {type: count}. bridges: ROW plus "cut_off"
 # (records that lose the largest group without it), "group_count" and "groups" [{"records": size, and one link into it as in "via"}].
-# path: one ROW, the chain in its "via". alone: ROW. After 5 seconds: TIMEOUT, never a part of the answer.
+# path: one ROW, the chain in its "via". alone: ROW. An analysis of more than 5 seconds, the read of the graph
+# not counted: TIMEOUT, never a part of the answer.
 # "not_recorded" names what the graph cannot know for these rows ("3 of 9 have no due date", "no company for 4 people").
 
 # brain_search answer: {"status": "ok" | "empty" | "partial", "passages": [PASSAGE], "could_not_read": [source], "as_of"}

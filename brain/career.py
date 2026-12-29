@@ -315,7 +315,7 @@ _WIDE = {"product", "program", "project", "business", "data", "change", "stakeho
 _FIXED = {w: words.split()[0] for words in (
     "marketing marketer", "programming programmer", "accounting accountant", "networking", "banking", "leadership leader",
     "engineering engineer engineered", "strategy strategic strategist", "analysis analyst analytic analytical analyze analyse",
-    "consulting consultant consultancy consult",
+    "consulting consultant consultancy consult", "architecture architect architectural", "founder founding",
 ) for w in words.split()}  # fmt: skip
 _ENDINGS = (("ship", ""), ("ment", ""), ("ation", "at"), ("ing", ""), ("er", ""), ("or", ""), ("ed", ""), ("at", ""), ("e", ""))
 
@@ -343,7 +343,7 @@ def _stem(word):
 
 
 def _words(text):
-    return re.findall(r"[^\W_]+[+#]*", text)
+    return re.findall(r"[^\W_]+[+#]*", re.sub(r"[’']s\b", "", text))
 
 
 def _names(name):

@@ -446,9 +446,10 @@ class ClaimedSkills(unittest.TestCase):
     def test_names_match_by_part_spacing_and_ending_but_not_by_a_wide_or_other_word(self):
         same = [("Boat Management", "Boat Manager"), ("Kites & Ropes", "moved to a rope"), ("Kite Net", "KiteNet"),
                 ("Team & Boat Management", "Team Manager, North"), ("Boat Strategy", "boat strategies"), ("QX & Robots", "QX pilots"),
-                ("Harbour Automation", "saw harbour automated")]  # fmt: skip
+                ("Harbour Automation", "saw harbour automated"),
+                ("Rope & QXR’s", "a QXR plan"), ("Harbour Architecture", "Harbour Architect"), ("Founder", "co-founder")]  # fmt: skip
         other = [("Sales Engineering", "Solutions Engineer"), ("Team & Boat Management", "a team"), ("Marketing", "new markets"),
-                 ("Boat Management", "Boat Marketing Manager"), ("Boat Sales", "a boat. Sales grew"), ("QX & Robots", "qx")]  # fmt: skip
+                 ("Boat Management", "Boat Marketing Manager"), ("Boat Sales", "a boat. Sales grew"), ("QX & Robots", "qx"), ("Founder", "found a boat")]  # fmt: skip
         for expected, pairs in ((True, same), (False, other)):
             for name, text in pairs:
                 self.assertEqual(career._named(career._names(name), False, text), expected, (name, text))

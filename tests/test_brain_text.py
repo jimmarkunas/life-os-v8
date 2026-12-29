@@ -195,6 +195,14 @@ class Text(unittest.TestCase):
         got = text.brain_read(self.host, "pat", f"notion:{MAP}")
         self.assertEqual((got["text"], got["title"], got["edited"]), ("", "Kite guide", "2027-03-01"))
 
+    def test_no_tool_opens_the_file_of_a_people_row(self):
+        self.host.list([*self.host.cells, ["drive:people1", "kite people", "Personal", "people"]])
+        with mock.patch("brain.sources.SOURCES_MARK", MARK), mock.patch.object(load, "workspaces", rule, create=True):
+            text.index(self.host)
+        self.assertNotIn("drive:people1", self.held())
+        with self.assertRaisesRegex(Refused, "UNKNOWN_REF"):
+            text.brain_read(self.host, "pat", "drive:people1")
+
     def test_a_page_below_a_newly_out_page_is_deleted_also_when_its_source_fails(self):
         self.host.list([*self.host.cells, [f"notion:{KID}", "knots", "Personal", "out"]])
         self.host.broken = {GUIDE}

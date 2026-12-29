@@ -542,13 +542,16 @@ def _store(login, v7):
     return Store(*login)
 
 
-def _people(collected, driver, v7, export):
+def _people(collected, readers, table, driver, v7):
     """The LinkedIn export as one more source; a failure of any kind keeps the rows last loaded for it."""
     from brain import people
 
     done, failed, notes, _ = collected
     try:
-        found = people.records((export or people.export)(), v7, people.held(driver, v7) if driver else None, notes)
+        export = people.export(readers, table)
+        if export is None:
+            return
+        found = people.records(*export, v7, people.held(driver, v7) if driver else None, notes)
         done[people.SOURCE] = (_checked(found, notes), {})
         if not done[people.SOURCE][0]:
             raise ValueError("EMPTY_SOURCE")
@@ -557,7 +560,7 @@ def _people(collected, driver, v7, export):
         failed[people.SOURCE] = "SOURCE_UNAVAILABLE"
 
 
-def refresh(readers, career, login=None, day=None, v7=None, export=None):
+def refresh(readers, career, login=None, day=None, v7=None):
     """The refresh job's call. Reads the source list once, gives its rows to career.rows(readers, rows) and builds the rows
     of this file; written when `login` = (uri, user, password) is given.
     -> counts per source, kind and workspace, and the load's own counts when written. Nothing else leaves it."""
@@ -565,7 +568,7 @@ def refresh(readers, career, login=None, day=None, v7=None, export=None):
     listing = sources.read(readers)
     collected = _collect(readers, v7, day or readers.today(), listing, career.rows(readers, listing[0]))
     driver = _store(login, v7) if login else None
-    _people(collected, driver, v7, export)
+    _people(collected, readers, listing[0], driver, v7)
     done, failed, notes, _ = collected
     counts = {"sources": {k: [len(r), len(e)] for k, (r, e) in done.items()}}
     if driver:

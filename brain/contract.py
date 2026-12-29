@@ -142,8 +142,8 @@ REFS = {
 # ---------------------------------------------------------------------------------------------- the source list
 # What V8 indexes and loads besides V7's sources is ONE Notion table Jim can edit. Columns: Ref, What, Workspace, Use.
 # Ref: notion:<page id> (with the pages below it), notiondb:<data source id> (its rows), drive:<file id>, jira:project <KEY>.
-# Use: "load" (into the graph and the text index), "text" (index only), "meta" (title, date and people only), "out" (never
-# read, and removed when it was held). Below the table are rules for single sources; follow them. It is found by its title below
+# Use: "load" (into the graph and the text index), "text" (index only), "meta" (title, date and people only), "people" (the
+# LinkedIn export: people.py takes two facts from it and no tool opens it), "out" (never read, and removed when it was held). Below the table are rules for single sources; follow them. It is found by its title below
 # the V8 master page and proven by its mark: the first 16 characters of the sha256 of its id without dashes.
 SOURCES_TITLE = "V8 brain source list"
 SOURCES_MARK = "2bfa3873294e968c"

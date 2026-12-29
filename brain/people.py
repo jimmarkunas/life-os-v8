@@ -1,54 +1,61 @@
-"""What the LinkedIn export says of a person the graph already holds: the job title and the day they connected with Jim.
+"""What the LinkedIn connections export says of a person the graph already holds: the job title and the day they connected.
 
-V7's hourly job keeps the export in the network store and makes the people records from it, without these two facts. The store
-is read here as V7 reads it, with the login the refresh job already holds, one SELECT. A record of this source has no name:
-it only adds to a person of V7's area, and graph.py never shows it alone, so nobody V7 leaves out comes back. Two people who
-cannot be told apart by name get nothing. Emails and profile links are never read."""
+V7 makes the people records without these two facts. The source list names the export with Use `people`: a CSV in Jim's Personal
+Drive, read by the refresh job with the Drive login it already has, whole or not at all. Use `people` shuts the file for
+brain_search and brain_read, as it also holds email addresses and profile links; only the columns of COLUMNS are taken from it.
+A record of this source has no name: it only adds to a person of V7's area, and graph.py never shows it alone, so nobody V7
+leaves out comes back. When two rows could be one person, or one row two people, nobody of them gets anything."""
 
-import os
+import csv
+import io
 import re
-import threading
+import urllib.parse
+from datetime import datetime
 
 from brain import career
 from brain.contract import AREA_V7
 
-SOURCE, SECONDS = "linkedin:export", 120  # a store that does not answer in time must not cost the other sources their load
-READ = (
-    "SELECT p.person_key, p.display_name, p.connected_on, p.last_observed, s.title, s.company_name, "
-    "(SELECT COUNT(*) FROM v7_network_batches WHERE status<>'COMPLETE' AND id > "
-    "(SELECT COALESCE(MAX(id), 0) FROM v7_network_batches WHERE status='COMPLETE')) "
-    "FROM v7_network_people p LEFT JOIN v7_network_positions s ON s.person_id=p.id AND s.position_state='CURRENT' "
-    "WHERE p.status='ACTIVE' ORDER BY p.id"
-)
+SOURCE, MAX_BYTES = "linkedin:export", 8_000_000
+COLUMNS = ("first name", "last name", "company", "position", "connected on")
 _CLOSED = re.compile(r"https?:|www\.|\.com/|\bTGP\b", re.IGNORECASE)
 
 
-def _connect():
-    from lifeos.platform import db
-    from lifeos.platform.graph.graph_people_sources import HOSTINGER_NAMES
-    from tools.graph_index_sync import load_secrets
+def _file(readers, ident):
+    """-> (every byte of the file, its last day of change). `readers.drive` is not used: it cuts a long file."""
+    from lifeos.platform import drive_text, google_read
 
-    return db.connect({**os.environ, **load_secrets({}, optional=HOSTINGER_NAMES)})
+    google, url = readers._client(), f"{google_read.DRIVE}/{urllib.parse.quote(ident, safe='')}"
+    meta = google._get("personal", "drive", f"{url}?fields=name,mimeType,modifiedTime,size")
+    if drive_text.barred(meta["name"]) or meta["mimeType"] != "text/csv":
+        raise ValueError("FILE_NOT_ALLOWED")
+    data = google._get("personal", "drive", f"{url}?alt=media", raw=True, limit=MAX_BYTES, binary=True)
+    if len(data) != int(meta["size"]):
+        raise ValueError("FILE_CUT")
+    return bytes(data), meta["modifiedTime"][:10]
 
 
-def export(connect=_connect, seconds=SECONDS):
-    """-> the rows of READ; raises when the store fails, is late, is empty or holds a half-finished import."""
-    got = []
+def _day(text):
+    try:
+        return datetime.strptime(text.strip(), "%d %b %Y").date().isoformat()
+    except ValueError:
+        return ""
 
-    def read():
-        try:
-            with connect() as store, store.cursor() as cursor:
-                cursor.execute(READ)
-                got.extend(cursor.fetchall())
-        except Exception:  # noqa: BLE001  its text may hold a value: no rows is the answer
-            got.clear()
 
-    reader = threading.Thread(target=read, daemon=True)
-    reader.start()
-    reader.join(seconds)
-    if reader.is_alive() or not got or got[0][6]:
-        raise ValueError("SOURCE_UNAVAILABLE")
-    return got
+def export(readers, table):
+    """-> ([(name, title, company, day connected)], the file's day), or None when the list names no export."""
+    refs = [r["ref"].strip("` ") for r in table if r["use"] == "people"]
+    if not refs:
+        return None
+    if len(refs) > 1 or not refs[0].startswith("drive:"):
+        raise ValueError("ONE_FILE_ONLY")
+    data, day = _file(readers, refs[0].removeprefix("drive:"))
+    lines = csv.reader(io.StringIO(data.decode("utf-8-sig"), newline=""))
+    head = next(h for h in ([c.strip().lower() for c in cells] for cells in lines) if set(COLUMNS) <= set(h))  # a note comes first
+    first, last, company, title, connected = (head.index(c) for c in COLUMNS)
+    rows = [cells for cells in lines if any(c.strip() for c in cells)]
+    if any(len(cells) != len(head) for cells in rows):
+        raise ValueError("FILE_SHAPE")
+    return [(f"{r[first]} {r[last]}", r[title], r[company], _day(r[connected])) for r in rows], day
 
 
 def _name(text):
@@ -74,22 +81,22 @@ def held(driver, v7):
     return out
 
 
-def records(rows, v7, known, notes):
+def records(rows, day, v7, known, notes):
     """-> {id: record}. `known` is held(), or None in a dry run without the graph: then each name counts as held."""
-    found = {}
-    for person, name, connected, seen, title, company, _ in rows:
-        name = _name(name)
-        ids = {"Personal/Person:" + v7.key("person", name)} if known is None else known.get(name, ())
-        if len(ids) != 1:
-            notes["linkedin:" + ("name_not_clear" if ids else "not_in_graph")] += 1
+    meant = {}  # id -> [(how many people the row could be, its facts)]
+    for name, title, company, connected in rows:
+        if not (name := _name(name)):
+            notes["linkedin:no_name"] += 1
             continue
-        rec = {"job_title": _title(title, company), "connected_on": str(connected or "")[:10]}
-        found.setdefault(next(iter(ids)), {})[person] = (str(seen)[:10], {k: v for k, v in rec.items() if v})
+        ids = {"Personal/Person:" + v7.key("person", name)} if known is None else known.get(name, ())
+        notes["linkedin:not_in_graph"] += not ids
+        facts = {k: v for k, v in (("job_title", _title(title, company)), ("connected_on", connected)) if v}
+        for rid in ids:
+            meant.setdefault(rid, []).append((len(ids), facts))
     out = {}
-    for rid, people in found.items():
-        (seen, facts), *others = people.values()
-        if others:
-            notes["linkedin:name_not_clear"] += len(people)
-        elif facts:
-            out[rid] = {"kind": "Person", "ws": "Personal", "key": rid.split(":", 1)[1], "source": SOURCE, "source_version": seen, **facts}
+    for rid, found in meant.items():
+        if len(found) > 1 or found[0][0] > 1:
+            notes["linkedin:people_not_clear"] += 1
+        elif facts := found[0][1]:
+            out[rid] = {"kind": "Person", "ws": "Personal", "key": rid.split(":", 1)[1], "source": SOURCE, "source_version": day, **facts}
     return out

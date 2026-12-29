@@ -248,6 +248,15 @@ class Graph(unittest.TestCase):
             with mock.patch.object(graph, "_Net", late(net)):
                 self.assertEqual(self.refused(hubs).reason, "TIMEOUT")
 
+    def test_a_held_graph_is_served_while_the_lock_is_taken(self):
+        self.ask(kind="Task")
+        with graph._READING, mock.patch.object(graph, "WAIT", 0):
+            self.assertEqual(self.ask(kind="Task")["total"], 4)
+
+    def test_a_call_that_waits_too_long_for_the_lock_gives_up(self):
+        with graph._READING, mock.patch.object(graph, "WAIT", 0):
+            self.assertEqual(self.refused(json.dumps({"kind": "Task"})).reason, "TIMEOUT")
+
     def test_a_record_with_too_many_links_says_so(self):
         tasks = [rec(P, "Task", f"t{n:03}", "A made-up task " * 5, due="2027-01-10") for n in range(200)]
         links = [link("PART_OF", t["id"], SAIL) for t in tasks]

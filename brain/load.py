@@ -128,7 +128,7 @@ def _companies(rows, build, _rules=()):
         name = _text(row.get("name"))
         if name:
             routes = [r for r in _list(row.get("visa_route")) if r.lower() != NO_ROUTE]
-            build.node("Company", "Personal", v7.key("company", name), name=name, visa_route=routes,
+            build.node("Company", "Personal", v7.key("co", name), name=name, visa_route=routes,
                        search_tier=_text(row.get("search_tier"), 40), markets=_list(row.get("markets")))  # fmt: skip
 
 
@@ -306,9 +306,12 @@ def _collect(readers, v7, day, extra=None):
     records, links, bad = extra or ((), (), ())
     for ref in bad:
         failed[ref] = "SOURCE_UNAVAILABLE"
+    dated = lambda v: v if _DAY.match(str(v)) else day  # a row with no date of its own gets the day of the run
     for rec in records:
+        rec = {**{k: v for k, v in rec.items() if k != "id"}, "source_version": dated(rec.get("source_version"))}
         done.setdefault(rec["source"], ({}, {}))[0][v7.gw.record_id(rec)] = rec
     for link in links:
+        link = {**link, "source_version": dated(link.get("source_version"))}
         done.setdefault(link["source"], ({}, {}))[1][v7.gw.link_id(link)] = link
     return done, failed, left
 

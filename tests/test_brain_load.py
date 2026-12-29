@@ -232,11 +232,12 @@ class LoadTest(unittest.TestCase):
         self.assertEqual((counts["workspaces"]["TGP"] > 0, counts["meetings_left_out"]), (True, 1))
         self.assertNotIn("load", counts)
         cv = {
+            "id": "x",
             "kind": "Skill",
             "ws": "Personal",
             "key": _h("k"),
             "source": "drive:cv",
-            "source_version": "2026-12-29",
+            "source_version": "unknown",
             "name": "Go",
         }
         mine = types.SimpleNamespace(rows=lambda readers: ([cv], [], []))

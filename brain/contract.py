@@ -42,7 +42,7 @@ FIELDS = {
     "Goal": ("quarter",),
     "Commitment": ("status", "due", "owed", "due_basis", "ticket"),
     "Meeting": ("day",),
-    "Decision": ("decided",),
+    "Decision": ("decided", "status"),
     "Skill": ("claimed",),  # "yes" when Jim's own Skills & Tools page lists it
     "Experience": ("dates", "scale"),
     "Evidence": ("ref",),  # what brain_read opens
@@ -177,6 +177,7 @@ class Host(Protocol):
     def aura(self, statement: str, **params) -> list: ...  # rows as dicts; only STATEMENTS
     def embed(self, text: str, query: bool) -> list: ...  # 768 numbers, made on Oracle; raises when it is down
     def sections(self) -> str: ...  # path of V7's Notion section file (SQLite; open it read-only); see text.py
+    # Notion paths start after /v1, as "/pages/<id>"; events carry Chicago times as "YYYY-MM-DD HH:MM", whole days a date only.
     def notion(self, path: str, body: dict | None = None) -> dict: ...  # GET, or POST for search and database query
     def drive(self, file_id: str) -> dict: ...  # {"title", "edited", "text"}; a sheet comes one row a line, see DRIVE_ROWS
     def jira(self, path: str, params: dict) -> dict: ...  # GET /rest/api/3/...

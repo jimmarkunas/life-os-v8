@@ -224,5 +224,145 @@ class CareerTest(unittest.TestCase):
         self.assertEqual(career._id_key("evidence", "AB-cd"), v7.id_key("evidence", "AB-cd"))
 
 
+class Small:
+    """Made-up readers: one Notion page per name, one sheet per file, all under one listing."""
+
+    def __init__(self, blocks=None, sheets=None, pages=None):
+        self.blocks, self.sheets, self.pages, self.calls = blocks or {}, sheets or {}, pages or {}, []
+
+    def today(self):
+        return "2026-12-29"
+
+    def notion(self, path, body=None):
+        self.calls.append(path)
+        kind, _, rest = path.partition("/")
+        ident = rest.split("/")[0].split("?")[0]
+        if kind == "pages":
+            title = [{"plain_text": self.pages.get(ident, "Page")}]
+            return {"last_edited_time": "2026-12-01", "properties": {"Name": {"type": "title", "title": title}}}
+        out = self.blocks[ident]
+        return out(path) if callable(out) else {"results": out, "has_more": False}
+
+    def drive(self, file_id):
+        return {"title": "Sheet", "edited": "2026-12-20", "text": self.sheets[file_id]}
+
+
+def listing(*refs):
+    return [{"ref": r, "what": "x", "workspace": "Personal", "use": "load"} for r in refs]
+
+
+def grid(kind, head, *rows):
+    out = [{"id": "t", "type": "table", "table": {}, "has_children": True}]
+    return out, {"t": [table_row(head)] + [table_row(r) for r in rows]}
+
+
+class Tables(Small):
+    def __init__(self, head, *rows, prose="", **more):
+        blocks, tabs = grid("job", head, *rows)
+        super().__init__(blocks={"p": blocks + ([block("paragraph", prose)] if prose else []), **tabs}, **more)
+
+
+def run(readers, *refs):
+    recs, links, failed = career.rows(readers, listing(*refs))
+    by = {}
+    for r in recs:
+        by.setdefault(r["kind"], []).append(r)
+    return by, links, failed
+
+
+class FixTest(unittest.TestCase):
+    def test_placeholders_are_empty_and_links_keep_scheme_host_path(self):
+        by, _, _ = run(
+            Tables(
+                ["Employer", "Role", "Dates", "Outcome", "Skills"],
+                ["N/A", "Lead", "2019", "Won", "Go Lang"],
+                ["Acme Co", "Various", "TBD", "Self-employed", "Confidential, Tools"],
+            ),
+            "notion:p",
+        )
+        self.assertEqual([r["name"] for r in by["Company"]], ["Acme Co"])  # a placeholder employer is no job
+        exp = by["Experience"][0]
+        self.assertNotIn("dates", exp)
+        self.assertEqual([r["name"] for r in by.get("Outcome", [])], [])
+        self.assertEqual([r["name"] for r in by["Skill"]], ["Tools"])
+        url = career._ok("see https://user:pw@Example.org:8080/a/b?token=1#frag ok")
+        self.assertEqual(url, "see https://example.org:8080/a/b ok")
+
+    def test_a_table_needs_an_employer_and_a_job_column_and_blank_employer_takes_the_row_above(self):
+        clients = Tables(["Client", "Employer"], ["x", "Acme Co"], ["y", "Beta Co"])
+        self.assertEqual(run(clients, "notion:p")[0].get("Experience"), None)
+        only = Tables(["Employer", "Outcome"], ["Acme Co", "Won"])
+        self.assertEqual(run(only, "notion:p")[0].get("Experience"), None)
+        by, _, _ = run(
+            Tables(
+                ["Employer", "Role", "Program", "Skills"],
+                ["Acme Co", "Lead", "A", "Go"],
+                ["", "", "B", ""],
+                ["", "", "", ""],
+            ),
+            "notion:p",
+        )
+        self.assertEqual(sorted(r["name"] for r in by["Experience"]), ["A", "B"])
+        self.assertEqual([r["name"] for r in by["Company"]], ["Acme Co"])
+
+    def test_prose_supports_an_outcome_by_its_own_text_and_an_experience_by_employer_and_role(self):
+        head = ["Employer", "Role", "Outcome"]
+        rows = [
+            ["Acme Co", "Lead", "Cut cost by half"],
+            ["Beta Co", "Analyst", "Grew sales"],
+            ["Gamma Co", "Chief", "x"],
+        ]
+        prose = "Lead at Acme Co. Also cut cost by half. beta co lowercase. Analyst role. Gamma Co only."
+        readers = Tables(head, *rows)
+        readers.blocks["q"] = [block("paragraph", prose)]
+        by, links, _ = run(readers, "notion:p", "notion:q")
+        ids = {f"Personal/{r['kind']}:{r['key']}": r for r in sum(by.values(), [])}
+        seen = {
+            ids[x["src"]]["name"] for x in links if x["type"] == "SUPPORTED_BY" and ids[x["dst"]]["ref"] == "notion:q"
+        }
+        self.assertEqual(
+            seen, {"Lead", "Cut cost by half"}
+        )  # Beta: employer not case-exact; Gamma: no role; Grew sales not
+
+    def test_a_sheet_with_a_title_line_and_a_tab_without_a_header(self):
+        sheets = {
+            "s": "[T, row 1] My jobs\n[T, row 2] Employer | Role | Dates\n[T, row 3] Acme Co | Lead | 2019\n"
+            "[U, row 1] notes about Acme Co\n[U, row 2] more notes | here",
+            "n": "[T, row 1] just words about Acme Co\n[T, row 2] more",
+        }
+        by, _, failed = run(Small(sheets=sheets), "drive:s", "drive:n")
+        self.assertEqual([r["name"] for r in by["Company"]], ["Acme Co"])
+        self.assertEqual(failed, [])
+        self.assertEqual(sorted(r["ref"] for r in by["Evidence"]), ["drive:n", "drive:s"])
+
+    def test_a_listing_with_more_pages_but_no_cursor_or_too_many_pages_or_deep_nesting_fails(self):
+        def stuck(path):
+            return {"results": [block("paragraph", "x")], "has_more": True}
+
+        def endless(path):
+            return {"results": [block("paragraph", "x")], "has_more": True, "next_cursor": "c"}
+
+        deep = {"id": "e", "type": "toggle", "toggle": {"rich_text": []}, "has_children": True}
+        nest = Small(blocks={"a": stuck, "b": endless, "c": [deep], "e": [deep]})
+        _, _, failed = run(nest, "notion:a", "notion:b", "notion:c")
+        self.assertEqual(sorted(failed), ["notion:a", "notion:b", "notion:c"])
+        self.assertEqual(len([c for c in nest.calls if c.startswith("blocks/b")]), 50)
+
+    def test_each_name_is_tested_once_per_text(self):
+        rows = [["Acme Co", "Lead"], ["Acme Co", "Lead"], ["Acme Co", "Lead", "x"][:2]]
+        readers = Tables(["Employer", "Role"], *rows)
+        readers.blocks["q"] = [block("paragraph", "Lead at Acme Co.")]
+        calls = []
+        real = career._says
+        career._says = lambda text, name, exact=False: calls.append((name, exact)) or real(text, name, exact)
+        try:
+            by, links, _ = run(readers, "notion:p", "notion:q")
+        finally:
+            career._says = real
+        self.assertEqual(len(by["Experience"]), 1)
+        self.assertTrue(calls)
+        self.assertEqual(len(calls), len(set(calls)))
+
+
 if __name__ == "__main__":
     unittest.main()

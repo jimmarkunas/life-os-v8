@@ -874,6 +874,7 @@ def main(argv=None, env=None, stdout=None) -> int:
     args = parser.parse_args(argv)
     if args.state:
         env["NOTION_FIXER_STATE"] = os.path.expanduser(args.state)
+        os.makedirs(os.path.dirname(env["NOTION_FIXER_STATE"]) or ".", mode=0o700, exist_ok=True)
     report = [] if args.report else None
     if args.report and os.path.exists(os.path.expanduser(args.report)):
         out.write(json.dumps({"mode": "refused", "reason": "report_exists"}) + "\n")

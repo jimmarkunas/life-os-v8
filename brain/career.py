@@ -145,8 +145,12 @@ def _read_drive(readers, ident):
         else:
             lines.append(line)
     tables = []
-    for tab in tabs.values():
-        at = next((i for i, cells in enumerate(tab[:10]) if sum(_head(c) is not None for c in cells) >= 2), None)
+    for name, tab in tabs.items():
+        if re.search(r"\bskills?\b", name, re.IGNORECASE) and "Term" in tab[0]:
+            tab[0] = ["Skill" if c == "Term" else c for c in tab[0]]  # a tab of skills lists them as terms
+            at = 0
+        else:
+            at = next((i for i, cells in enumerate(tab[:10]) if sum(_head(c) is not None for c in cells) >= 2), None)
         if at is None:
             lines += [" ".join(c for c in cells if c) for cells in tab]
         elif tab[at + 1 :]:
@@ -181,12 +185,17 @@ def _documents(readers, table):
 
 
 _HEADS = {
-    "employer": "employer or client|employer|company|client|organization|organisation", "role": "role and level|role|title|job title|position",
-    "dates": "dates|period|years", "scale": "scale", "program": "programs delivered|program|project|achievement",
+    "employer": "employer or client|employer|company|client|organization|organisation", "section": "section",
+    "role": "role and level|role|title|titles|job title|position",
+    "dates": "dates|period|years", "scale": "scale|scope", "program": "programs delivered|program|engagement|project|achievement",
     "outcome": "outcomes|outcome|result|results", "proof": "source links|evidence|link|links|proof",
     "skills": "systems and tools|skills|tools|technologies", "skill": "skill", "status": "status", "on_resume": "on resume",
 }  # fmt: skip
 _HEAD = {name: field for field, names in _HEADS.items() for name in names.split("|")}
+
+
+# A section heading that is an employer says so with its dates: "Made-up Ltd (MUL), March 2020 to present (a note)".
+_TENURE = re.compile(r"^(?P<employer>[^,]{2,80}), (?P<dates>(?:[A-Z][a-z]{2,8} )?(?:19|20)\d\d to (?:present|(?:[A-Z][a-z]{2,8} )?(?:19|20)\d\d))\b")
 
 
 def _head(cell):
@@ -198,6 +207,12 @@ def _columns(row):
     for head, value in row.items():
         if (field := _head(head)) and field not in out:
             out[field] = str(value or "").strip()
+    if "section" in out and "employer" not in out:
+        found = _TENURE.match(out["section"])
+        name = re.sub(r"\s*\([^)]*\)$", "", found["employer"]) if found else ""
+        out |= {"employer": name, "dates": found["dates"] if found else ""}
+        if not found:
+            out["program"] = out["role"] = out["outcome"] = ""  # another kind of section is no job
     return out
 
 
@@ -227,10 +242,10 @@ def _facts(doc, table, n):
                 above = {}  # a placeholder employer is empty: it is no job, and nothing below borrows from it
                 continue
             above = {"employer": c["employer"], "role": c.get("role", "")}
-            outcome = _ok(c.get("outcome"))
+            outcomes = [o for o in (_ok(part.strip(" .")) for part in str(c.get("outcome") or "").split(";")) if o]
             yield {"t": "job", "doc": doc, "rank": 0 if career else n + 1, "employer": _ok(c["employer"]), "role": _ok(c.get("role")),
                    "program": _ok(c.get("program")), "dates": _ok(c.get("dates"), dates=True), "scale": _ok(c.get("scale")),
-                   "outcomes": [outcome] if outcome else [], "skills": _list(c.get("skills")), "proof": proof}  # fmt: skip
+                   "outcomes": outcomes, "skills": _list(c.get("skills")), "proof": proof}  # fmt: skip
         elif "employer" not in heads:
             for skill in _list(c.get("skill")):
                 yield {"t": "skill", "doc": doc, "rank": n + 1, "skill": skill, "proof": proof}

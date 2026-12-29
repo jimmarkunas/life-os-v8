@@ -55,9 +55,10 @@ def _loads(host):
     return {r["ns"]: r["load"] for r in _aura(host, c.READ_LOAD, ns=list(c.AREAS)) if r["ns"] in c.AREAS}
 
 
-def _pages(host, statement, area, ws):
+def _pages(host, statement, area, ws, check):
     after = ""
     while True:
+        check()  # a right that ended meanwhile stops the next page
         rows = _aura(host, statement, ns=area, ws=ws, after=after, limit=PAGE)
         yield from rows
         if len(rows) < PAGE:
@@ -77,14 +78,14 @@ def _clean(props):
     return row
 
 
-def _read(host, area, ws):
+def _read(host, area, ws, check):
     records = {}
-    for row in _pages(host, c.READ_RECORDS, area, ws):
+    for row in _pages(host, c.READ_RECORDS, area, ws, check):
         record = _clean(row["p"])
         if record.get("ws") == ws and record.get("kind") in c.KINDS and record["id"].startswith(ws + "/"):
             records[record["id"]] = record
     links = {}
-    for row in _pages(host, c.READ_LINKS, area, ws):
+    for row in _pages(host, c.READ_LINKS, area, ws, check):
         link = _clean(row["p"])
         if link.get("ws") == ws and row["type"] in JOINS:
             links[row["type"], row["src"], row["dst"], link.get("true_from"), link.get("source")] = link
@@ -128,17 +129,19 @@ class _Graph:
 
 
 def _graph(host, caller, scope):
+    check = lambda: _scope(host, caller, scope)
     for _ in range(2):  # a load may start or end while we read; then read once more
+        check()
         loads = _loads(host)
         if not loads:
             raise c.Refused("NOT_LOADED")
         parts, new = [], {}
         for ws in sorted(scope):
             for area in (a for a in c.AREAS if a in loads):
-                _scope(host, caller, scope)  # a right that ended meanwhile stops the next read, a held copy included
+                check()  # a held copy too is used only while the right lasts
                 held = _CACHE.get((area, ws))
                 if not held or held[0] != loads[area]:
-                    held = new[area, ws] = (loads[area], *_read(host, area, ws))
+                    held = new[area, ws] = (loads[area], *_read(host, area, ws, check))
                 parts.append(held)
         if not new or _loads(host) == loads:
             _CACHE.update(new)

@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 
 from brain import career, contract
 
@@ -362,6 +363,23 @@ class FixTest(unittest.TestCase):
         self.assertEqual(len(by["Experience"]), 1)
         self.assertTrue(calls)
         self.assertEqual(len(calls), len(set(calls)))
+
+
+class RealSheetShapes(unittest.TestCase):
+    def test_a_section_with_dates_is_an_employer_and_any_other_section_is_no_job(self):
+        text = "\n".join((
+            "[Work, header] Section | Engagement | Titles (T) | Scope (S) | Outcomes (O)",
+            "[Work, row 2] Made Up Group (MUG), March 2023 to present | Kite | Lead | 13 teams | $10M; from 180 to 120 days",
+            "[Work, row 3] Sail Shop, June 2016 to Sept 2018",
+            "[Work, row 4] Other work | Boat",
+            "[Skills List, header] Category | Term",
+            "[Skills List, row 2] Tools | Knots",
+        ))  # fmt: skip
+        readers = mock.Mock(drive=lambda _: {"title": "T", "edited": "2026-12-27", "text": text}, today=lambda: "2026-12-29")
+        got = career.rows(readers, [{"ref": "drive:abc", "workspace": "Personal", "use": "load", "what": ""}])[0]
+        names = sorted((r["kind"], r.get("name", "")) for r in got if r["kind"] != "Evidence")
+        self.assertEqual(names, [("Company", "Made Up Group"), ("Company", "Sail Shop"), ("Experience", ""), ("Experience", "Kite"),
+                                 ("Outcome", "from 180 to 120 days"), ("Skill", "Knots")])  # fmt: skip
 
 
 if __name__ == "__main__":

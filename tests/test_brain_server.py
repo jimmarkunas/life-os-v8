@@ -1,6 +1,8 @@
 import importlib.util
+import json
 import pathlib
 import sys
+import types
 import unittest
 from unittest import mock
 
@@ -43,3 +45,54 @@ class Server(unittest.TestCase):
                              ("ask_sources", {"_client": "unknown"}), ("ask_sources", {"_client": "holder", "out": long})):  # fmt: skip
                 self.assertIs(ask(op, args, {}), args.get("out", old))
             self.assertIs(host.pointing(lambda *_: old, {})("ask_sources", {"_client": "holder"}, {}), old)  # no brain running
+
+    def test_memory_history_never_returns_a_revoked_version(self):
+        path = pathlib.Path(__file__).parents[1] / "gateway/files/lifeos/platform/brain_host.py"
+        spec = importlib.util.spec_from_file_location("made_up_history_host", path)
+        host_module = importlib.util.module_from_spec(spec)
+        names = ("", ".platform", ".platform.clock", ".platform.gate", ".platform.graph")
+        names += (".platform.notion", ".platform.notion.notion_adapter")
+        with mock.patch.dict(sys.modules, {f"lifeos{name}": mock.MagicMock() for name in names}):
+            with mock.patch.object(pathlib.Path, "read_text", return_value='{"operations": []}'):
+                spec.loader.exec_module(host_module)
+
+        tombstone = {"lifeos_memory": 1, "kind": "tombstone", "of": "old-id", "why": "revoked"}
+        quarantine = {
+            "lifeos_memory": 1,
+            "kind": "quarantined",
+            "of": "old-id",
+            "fact": {"text": "Synthetic revoked memory", "source": "fixture", "ct": "2026-12-28T12:00:00-06:00"},
+        }
+
+        class Honcho:
+            def listing(self, workspace, peer="lifeos-memory"):
+                row = quarantine if peer == "lifeos-memory-quarantine" else tombstone
+                return [{"content": json.dumps(row)}]
+
+        def envelope(row):
+            return json.loads(row["content"])
+
+        def dead(rows):
+            return {
+                row["of"]: {"why": row.get("why")}
+                for item in rows
+                if (row := envelope(item)).get("kind") == "tombstone"
+            }
+
+        host_module.memory_honcho = types.SimpleNamespace(
+            WORKSPACES={"Personal": "personal"},
+            QUARANTINE="life-os-memory-quarantine",
+            run=lambda *args: {
+                "items": [{"id": "new-id", "status": "active", "text": "Synthetic current memory", "supersedes": "old-id", "stored_at_ct": "2026-12-29T12:00:00-06:00"}]
+            },
+            _dead=dead,
+            _envelope=envelope,
+        )
+        host = object.__new__(host_module.Host)
+        host._honcho = Honcho()
+        host.scope = lambda caller: frozenset({"Personal"})
+        got = host.memory_history("fixture-caller", "fixture topic")
+        joined = str(got)
+        self.assertIn("Synthetic current memory", joined)
+        self.assertIn("missing", joined)
+        self.assertNotIn("Synthetic revoked memory", joined)

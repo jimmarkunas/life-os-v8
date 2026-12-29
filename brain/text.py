@@ -624,6 +624,26 @@ def _original(host, caller, kind, ident, allowed, meta):
         return _jira(host, ident)
     if kind == "calendar":
         return _calendar(host, ident, allowed)
+    if kind == "history":
+        lines, missing = [], False
+        for version in host.memory_history(caller, ident):
+            if version.get("missing"):
+                missing = True
+            elif version.get("status") in ("in force", "replaced"):
+                value = version.get("text") or ""
+                if sources.workspace(None, value, default=V7_WS) not in allowed:
+                    missing = True
+                    continue
+                lines.append(
+                    f"{version['status']} — {version.get('day') or 'unknown date'} "
+                    f"({version.get('source') or 'unknown source'}): {value}"
+                )
+            else:
+                missing = True  # unknown status (including revoked) never carries text out
+        if missing:
+            lines.append("A prior version is missing.")
+        return {"source": "memory", "title": ident, "edited": host.today(),
+                "text": "\n\n".join(lines) or "Nothing stored answers this."}
     lines = [f"{m.get('day', '')} ({m.get('source', '')}): {m['text']}" for m in host.memory(caller, ident)
              if sources.workspace(None, m["text"], default=V7_WS) in allowed]
     return {"source": "memory", "title": ident, "edited": host.today(), "text": "\n".join(lines) or "Nothing stored answers this."}
@@ -639,9 +659,9 @@ def brain_read(host, caller, ref, part=None):
             raise Refused("UNKNOWN_REF")
         ref = row[0]
         kind, _, ident = ref.partition(":")
-    if kind not in ("notion", "drive", "jira", "calendar", "memory"):
+    if kind not in ("notion", "drive", "jira", "calendar", "memory", "history"):
         raise Refused("UNKNOWN_REF")
-    ws, meta = (None, False) if kind == "calendar" else (V7_WS, False) if kind == "memory" else _where(host, ref)
+    ws, meta = (None, False) if kind == "calendar" else (V7_WS, False) if kind in ("memory", "history") else _where(host, ref)
     if ws is not None and ws not in allowed:
         raise Refused("UNKNOWN_REF")  # another workspace's ref is as unknown as a hidden one
     try:

@@ -228,6 +228,71 @@ class Host(Readers):
             for m in memory_honcho.live_texts(self._honcho, what)
         ]
 
+    def memory_history(self, caller, what):
+        """Current memories and their superseded versions; a revoked/missing version contributes no text."""
+        def day(value):
+            return str(value).split("T", 1)[0] if value else None
+
+        if "Personal" not in self.scope(caller) or self._honcho is None:
+            return []
+        ws = memory_honcho.WORKSPACES["Personal"]
+        recalled = memory_honcho.run(
+            "memory_recall",
+            {"workspace": "Personal", "query": what, "top_k": 10, "_client": caller},
+            {"client": self._honcho},
+        )
+        current = [row for row in recalled["items"] if row.get("status") == "active"]
+        if not current:
+            self.scope(caller)
+            return []
+
+        dead = memory_honcho._dead(self._honcho.listing(ws))
+        current = [row for row in current if row.get("id") not in dead]
+        if not current:
+            self.scope(caller)
+            return [{"missing": True}]
+        quarantined = {}
+        for row in self._honcho.listing(ws, memory_honcho.QUARANTINE):
+            envelope = memory_honcho._envelope(row)
+            if not envelope or envelope.get("kind") != "quarantined":
+                continue
+            old = envelope.get("of")
+            if isinstance(old, str) and dead.get(old, {}).get("why") == "superseded":
+                quarantined[old] = envelope.get("fact")
+
+        result = []
+        for row in current:
+            result.append({"id": row["id"], "status": "in force", "text": row["text"],
+                           "source": row.get("source"), "day": day(row.get("stored_at_ct"))})
+            old = row.get("supersedes")
+            seen = {row.get("id")}
+            while old:
+                if old in seen:
+                    result.append({"missing": True})
+                    break
+                seen.add(old)
+                tombstone = dead.get(old)
+                fact = quarantined.get(old)
+                if not tombstone or tombstone.get("why") != "superseded" or not isinstance(fact, dict):
+                    result.append({"missing": True})
+                    break
+                result.append({"id": old, "status": "replaced", "text": fact.get("text", ""),
+                               "source": fact.get("source"), "day": day(fact.get("ct"))})
+                old = fact.get("supersedes")
+        latest = memory_honcho._dead(self._honcho.listing(ws))
+        safe, missing = [], False
+        for version in result:
+            if version.get("missing"):
+                missing = True
+            elif version["id"] in latest and latest[version["id"]].get("why") in ("revoked", "superseded"):
+                missing = True
+            else:
+                safe.append({k: v for k, v in version.items() if k != "id"})
+        if missing:
+            safe.append({"missing": True})
+        self.scope(caller)
+        return safe
+
 
 def jira_login(base, email, token):
     pair = f"{(email or '').strip()}:{(token or '').strip()}"

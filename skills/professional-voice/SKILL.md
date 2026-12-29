@@ -13,17 +13,17 @@ Format, subject or goal, reader, source facts, limits. For a comment, also the a
 
 ## 2. Read the current sources
 
-Find each Notion page by its exact title and read it now, not from memory or an earlier chat:
+Find each page with a Notion search by its role and read it now, not from memory or an earlier chat. Open a result to confirm it is the current page for that role; a search hit is not a read.
 
-1. `M4 — Jim Voice Engine v0.1 — draft-only prototype`: the workflow and each format's shape.
-2. `M2 — Jim Voice DNA v0.1 (owner calibration draft)`: all of it. It is long, so read every part.
-3. `Understanding Jim v1.0`: identity and positioning.
-4. The channel rules that M4 names for this format. For LinkedIn, start at `LinkedIn Voice System`.
-5. `M3 — Jim Voice Engine training library v0.1`: pick 3 to 6 examples that fit, approved and corrected ones. Never load the whole library, and never treat a rejected draft as a good example. For a comment, use the comment corpus that M4 names.
+1. The voice engine page: the current draft workflow and each format's shape.
+2. The voice profile page: all of it. It may be long, so read every part.
+3. The personal-model page: identity and positioning. The shared assistant memory page points to it; follow that pointer rather than a search guess.
+4. The channel rules the engine page names for this format.
+5. The training library: pick 3 to 6 examples that fit, approved and corrected ones. Never load the whole library, and never treat a rejected draft as a good example. For a comment, use the comment corpus the engine page names.
 
 Where pages disagree, the newest correction by the owner wins; say which one you followed. Factual accuracy is never relaxed for style.
 
-If 1, 2 or a page needed for this format cannot be read completely, say UNKNOWN and name it. You may still offer a plain draft, marked as not in his voice. Never use an older copy.
+If any page above cannot be read completely, say UNKNOWN and name it. You may still offer a plain draft, marked as not in his voice. Never use an older copy.
 
 ## 3. Draft
 

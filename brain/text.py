@@ -53,6 +53,13 @@ def _hide(text):
     return "".join(x if n % 2 else _NUMBER.sub("[hidden]", x) for n, x in enumerate(parts))
 
 
+def _clean(title, heading, text):
+    """A section as it may be held. A label in the heading ("API key:") with its value below hides the whole text."""
+    heading, text = _hide(heading), _hide(text)
+    whole = f"{_hide(title)}\n{heading}\n{text}"
+    return heading, text if _hide(whole) == whole else "[hidden]"
+
+
 def _now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
 
@@ -305,7 +312,7 @@ def _fresh(db, ref, edited, src, ws):
 def _put(host, db, src, ws, ref, title, edited, sections, kids=()):
     """Embeds a document in pieces, then replaces what was held of it in one step. Text that names TGP makes it TGP."""
     given, ws = ws, sources.workspace(None, title, *(f"{h}\n{t}" for h, t in sections), default=ws)
-    title, sections = _hide(title), [(_hide(h), _hide(t)) for h, t in sections]
+    title, sections = _hide(title), [_clean(title, h, t) for h, t in sections]
     rows = [
         (ref, ws, title, heading, piece, edited, _small(host.embed(f"{title}\n{heading}\n{piece}", False)), s, p)
         for s, (heading, text) in enumerate(sections)

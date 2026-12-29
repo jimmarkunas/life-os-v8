@@ -231,6 +231,8 @@ class Text(unittest.TestCase):
         dash, name = "-" * 5, "PRIVATE" + " KEY"
         said = text._hide(f"see https://a.example/jobs/3791234567 or 1234567890\n{dash}BEGIN {name}{dash}\nabc\n{dash}END {name}{dash}\nend")
         self.assertEqual(said, "see https://a.example/jobs/3791234567 or [hidden]\n[hidden]\nend")
+        self.assertEqual(text._clean("Kite", "Pass" + "word:", "blue-kite-7"), ("Pass" + "word:", "[hidden]"))
+        self.assertEqual(text._clean("Kite", "Wind", "from behind"), ("Wind", "from behind"))
 
     def test_long_sections_go_in_pieces_shown_around_the_hit_and_ids_and_jira_text_keep_their_shape(self):
         long = "\n".join(f"line {n} " + "x" * 90 for n in range(80))

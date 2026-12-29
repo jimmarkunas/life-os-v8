@@ -55,7 +55,7 @@ ROWS = {
     "c": [page("1", Company=prop("title", text("Acme Labs")),
                 **{"Visa Route": prop("multi_select", [{"name": "Sponsor"}, {"name": "Other / Unknown"}]),
                    "Search Tier": sel("1"), "Markets": prop("multi_select", [{"name": "UK"}, {"name": "DE"}])})],
-    "d": [page("d1", Decision=prop("title", text("Pick a vendor")), Category=sel("Ops"),
+    "d": [page("d1", Decision=prop("title", text("Pick a vendor")), Category=sel("Ops"), Status=sel("Approved"),
                **{"Decision Date": prop("date", {"start": "2026-12-01"})}),
           page("d2", Decision=prop("title", text("Pick a supplier")), Rationale=prop("rich_text", text("for TGP work"))),
           page("d3", Decision=prop("title", text("Pick a partner")), Category=sel("Client")),
@@ -184,6 +184,7 @@ class LoadTest(unittest.TestCase):
             {r["name"]: r["ws"] for r in by("Decision")},
             {"Pick a vendor": "Bytalos", "Pick a supplier": "TGP", "Pick a partner": "TGP"},
         )
+        self.assertEqual([r.get("status") for r in by("Decision") if r["name"] == "Pick a vendor"], ["Approved"])
         self.assertEqual({r["name"]: r["ws"] for r in by("Meeting")}, {"Review": "TGP", "Sync TGP": "Personal"})
         self.assertEqual(by("Meeting")[0].get("people"), None)
 

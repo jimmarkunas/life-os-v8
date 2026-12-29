@@ -164,7 +164,7 @@ def _decisions(rows, build, _rules=()):
             continue
         tgp = _TGP.search(str(r.get("text"))) or str(r.get("category")).strip().lower() == "client"
         build.node("Decision", "TGP" if tgp else "Bytalos", build.v7.id_key("decision", r["id"]),
-                   name=_text(r.get("title")), decided=_day(r.get("day")))  # fmt: skip
+                   name=_text(r.get("title")), decided=_day(r.get("day")), status=_text(r.get("status"), 40))  # fmt: skip
 
 
 def _meetings(rows, build, _rules=()):
@@ -268,7 +268,7 @@ def _read(name, ref, readers):
             r.update(name=r["title"], visa_route=p.get("Visa Route", ""), search_tier=p.get("Search Tier", ""),
                      markets=p.get("Markets", ""))  # fmt: skip
         elif name == "decisions":
-            r.update(day=p.get("Decision Date", ""), category=p.get("Category", ""),
+            r.update(day=p.get("Decision Date", ""), category=p.get("Category", ""), status=p.get("Status", ""),
                      text=" ".join(flat(p.get(c, "")) for c in ("Decision", "Rationale", "Implications")))  # fmt: skip
         else:
             r.update(

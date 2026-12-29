@@ -1,0 +1,43 @@
+---
+name: professional-voice
+description: Drafts or rewrites professional text in the owner's voice, on the owner's behalf. Use for a LinkedIn post or comment, blog or article, client email, internal message, recruiter reply or executive note that goes out under his name. Not for an assistant's own replies, summaries or plans.
+---
+
+# Professional voice
+
+Draft only: never send, post, schedule or promise anything. The voice rules and examples stay in Notion; this file holds none, and none may be copied here or into any repository.
+
+## 1. Know the brief
+
+Format, subject or goal, reader, source facts, limits. For a comment, also the actual post and its author's first name; for a reply, the original message. Ask only when a missing item would change the draft.
+
+## 2. Read the current sources
+
+Find each Notion page by its exact title and read it now, not from memory or an earlier chat:
+
+1. `M4 — Jim Voice Engine v0.1 — draft-only prototype`: the workflow and each format's shape.
+2. `M2 — Jim Voice DNA v0.1 (owner calibration draft)`: all of it. It is long, so read every part.
+3. `Understanding Jim v1.0`: identity and positioning.
+4. The channel rules that M4 names for this format. For LinkedIn, start at `LinkedIn Voice System`.
+5. `M3 — Jim Voice Engine training library v0.1`: pick 3 to 6 examples that fit, approved and corrected ones. Never load the whole library, and never treat a rejected draft as a good example. For a comment, use the comment corpus that M4 names.
+
+Where pages disagree, the newest correction by the owner wins; say which one you followed. Factual accuracy is never relaxed for style.
+
+If 1, 2 or a page needed for this format cannot be read completely, say UNKNOWN and name it. You may still offer a plain draft, marked as not in his voice. Never use an older copy.
+
+## 3. Draft
+
+- Settle the point before the wording. When the premise is not settled for a long public piece, offer premises and stop.
+- Posts and articles: three hook choices and one body. Comments and messages: one draft.
+- Never invent a story, number, client fact, quote, availability or commitment. Mark what is unverified, hypothetical or a forecast.
+- Keep private and client details out of anything a wider audience will read.
+
+## 4. Check, then deliver
+
+Check the format's limits, banned words and retired lines, and every fact. For a comment, check that this post has not been commented on already; if the history is incomplete, say it is not cleared to post.
+
+Give the text ready to copy. Under it, briefly: the pages read with their dates, the examples used and any fact flags. Do not grade your own writing.
+
+## 5. Corrections
+
+When he corrects a draft, apply it. Keep his exact words and propose where they belong in Notion; do not change a rule page without his yes.

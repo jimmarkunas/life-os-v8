@@ -212,12 +212,12 @@ def _head(cell):
 def _columns(row):
     out = {}
     for head, value in row.items():
-        if (field := _head(head)) and not out.get(field):
-            out[field] = str(value or "").strip()
-    if not _YEAR.search(out.get("dates", "")):
-        out.pop("dates", None)  # "2.0 years" is a length, not a date
+        value = str(value or "").strip()
+        if (field := _head(head)) and not out.get(field) and (field != "dates" or _YEAR.search(value)):
+            out[field] = value  # "2.0 years" is a length, not a date
     if _YEAR.search(out.get("from", "")) and "dates" not in out:
-        out["dates"] = f"{out['from']} to {out.get('to') or 'present'}"
+        to = _ok(out.get("to"), dates=True)
+        out["dates"] = f"{out['from']} to {to}" if to else out["from"]
     if "section" in out and "employer" not in out:
         found = _TENURE.match(out["section"])
         if found:
@@ -273,10 +273,17 @@ def _says(text, name, exact=False):
     )
 
 
+def _when(a, b):
+    """The same dates: the same words, or the same years when one side names no months ("2019-2021", "2019 to 2021")."""
+    (x, months), (y, others) = ((re.findall(r"(?:19|20)\d\d|present", t), re.search(r"[a-z]{3}", t.replace("present", "")))
+                                for t in (a.casefold(), b.casefold()))  # fmt: skip
+    return _norm(a) == _norm(b) or x == y and not (months and others)
+
+
 def _same(a, b):
     """The same job: dates and program agree, or one side leaves one empty."""
-    return all(
-        not x or not y or _norm(x) == _norm(y) for x, y in ((a["program"], b["program"]), (a["dates"], b["dates"]))
+    return (not a["program"] or not b["program"] or _norm(a["program"]) == _norm(b["program"])) and (
+        not a["dates"] or not b["dates"] or _when(a["dates"], b["dates"])
     )
 
 

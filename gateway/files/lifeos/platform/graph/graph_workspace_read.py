@@ -178,7 +178,10 @@ class Reader:
         access = self._access()
         who = mcp_access.principal_id(mcp_access.identify(access, *self._who), "personal")
         return any(
-            (g.principal, g.tool, g.revoked) == (who, tool, False) and g.expires > self._now() for g in access.grants
+            (g.principal, g.tool, g.revoked) == (who, tool, False)
+            and "read" in g.actions
+            and g.expires > self._now()
+            for g in access.grants
         )
 
     def per_workspace(self, step):

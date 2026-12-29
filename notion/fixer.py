@@ -616,14 +616,13 @@ def _quiet(client: Client, method: str, path: str, body: dict) -> bool:
 
 
 def _split_apply(client: Client, plan: dict) -> str:
-    pid, made, gone = plan["pages"][0], [], []
-    lost = {"title": None, "since": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M")}  # Notion keeps minutes
+    pid, made, gone, lost = plan["pages"][0], [], [], []
     try:
         for part in plan["parts"]:
-            lost["title"] = part["title"]  # until the reply comes, a page with this title may have been made
+            lost.append(part["title"])  # until the reply comes, a page may have been made; it is never searched for
             child = client.call("POST", "/pages", {"parent": {"page_id": pid}, "properties": {"title": {"title": [{"type": "text", "text": {"content": part["title"]}}]}}}, tries=1)
             made.append(child["id"])
-            lost["title"] = None
+            lost.pop()
             _append(client, child["id"], part["trees"])
             if not _same(part["trees"], read_tree(client, child["id"])):
                 raise NotionError("copy_differs")
@@ -644,27 +643,19 @@ def _split_apply(client: Client, plan: dict) -> str:
         return _put_back(client, plan, made, gone, lost)
 
 
-def _put_back(client: Client, plan: dict, made: list, gone: list, lost: dict, changed: bool = False) -> str:
-    pid, ok, unclear = plan["pages"][0], True, False
+def _put_back(client: Client, plan: dict, made: list, gone: list, lost: list, changed: bool = False) -> str:
+    """Only pages whose id this run got back from its own create call are trashed."""
+    ok = True
     for block in gone:
         ok = _quiet(client, "PATCH", f"/blocks/{_id(block)}", {"in_trash": False}) and ok
-    if lost["title"]:  # a create got no reply: only a page with that title, made since the split began, is ours
-        try:
-            fits = [t["block"]["id"] for t in read_tree(client, pid) if t["block"].get("type") == "child_page"
-                    and _id(t["block"]["id"]) not in {_id(i) for i in made}
-                    and (t["block"].get("child_page") or {}).get("title") == lost["title"]
-                    and str(t["block"].get("created_time") or "")[:16] >= lost["since"]]
-        except (NotionError, Skip):
-            fits, ok = [], False
-        unclear = len(fits) > 1  # someone else's page may be among them: none is trashed
-        made = made + fits if len(fits) == 1 else made
     for child in made:
         ok = _quiet(client, "PATCH", f"/pages/{_id(child)}", {"in_trash": True}) and ok
-    if unclear:
-        return "lost_subpage_unclear"
     if changed:
         return "page_changed_while_staging" if ok else "put_back_unverified"
-    return "put_back" if ok and _restore_order(client, plan) else "put_back_unverified"
+    back = ok and _restore_order(client, plan)
+    if lost:  # a create got no reply: a leftover subpage may be there; the report names the page to check
+        return "lost_subpage_check"
+    return "put_back" if back else "put_back_unverified"
 
 
 def _restore_order(client: Client, plan: dict) -> bool:

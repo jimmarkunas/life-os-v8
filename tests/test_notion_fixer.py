@@ -1,5 +1,4 @@
 import copy
-from datetime import datetime, timezone
 import fcntl
 import json
 import os
@@ -12,7 +11,6 @@ from unittest import mock
 from notion import fixer
 
 EDITED = "2026-12-01T00:00:00.000Z"
-NOW = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:00.000Z")
 
 
 def ident(n):
@@ -75,8 +73,7 @@ class FakeNotion:
             child = ident(self.next)
             title = body["properties"]["title"]["title"][0]["text"]["content"]
             self.kids.setdefault(body["parent"]["page_id"], []).append(
-                {"id": child, "type": "child_page", "has_children": True, "child_page": {"title": title},
-                 "created_time": NOW})
+                {"id": child, "type": "child_page", "has_children": True, "child_page": {"title": title}})
             hook, self.hook = self.hook, None
             if hook:
                 hook(self)
@@ -234,17 +231,17 @@ class FixerTests(unittest.TestCase):
                     self.assertEqual(opened.call_count, sent)
 
 
-    def test_a_lost_create_reply_trashes_only_its_own_page_and_none_when_unclear(self):
+    def test_a_lost_create_reply_trashes_only_pages_the_run_got_an_id_for_and_is_reported(self):
         on = {fixer.SWITCH: "on", "NOTION_FIXER_BACKUP_DIR": self.backups}
-        jims = {"id": ident(30), "type": "child_page", "has_children": True, "child_page": {"title": "Two"},
-                "created_time": NOW}
-        for extra, outcome, left in (([], "put_back", []), ([jims], "lost_subpage_unclear", ["Two", "Two"])):
-            manifest, policy, fake = world()
-            fake.hook = lambda f, extra=extra: f.kids[ident(2)].extend(copy.deepcopy(extra))
-            fake.drop = ("POST", 2)
-            summary = self.run_fixer(fake, manifest, policy, True, **on, NOTION_FIXER_STATE=os.path.join(self.dir, outcome))
-            self.assertEqual(summary["changed"].get(outcome), 1)
-            self.assertEqual([b["child_page"]["title"] for b in fake.kids[ident(2)] if b["type"] == "child_page"], left)
+        manifest, policy, fake = world()
+        fake.hook = lambda f: f.kids[ident(2)].append(  # someone else's page, made during the split
+            {"id": ident(30), "type": "child_page", "has_children": True, "child_page": {"title": "Two"}})
+        fake.drop = ("POST", 2)
+        summary = self.run_fixer(fake, manifest, policy, True, **on)
+        self.assertEqual(summary["changed"].get("lost_subpage_check"), 1)
+        kept = fake.kids[ident(2)]
+        self.assertEqual([fixer._text(b) for b in kept if b["type"] != "child_page"], ["One", "first", "Two", "second"])
+        self.assertEqual([b["child_page"]["title"] for b in kept if b["type"] == "child_page"], ["Two", "Two"])
 
 
 if __name__ == "__main__":

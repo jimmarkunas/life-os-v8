@@ -17,6 +17,8 @@ RULES FOR ALL
   refresh job on Oracle, where the lifeos package is installed; only those two may import it, inside functions.)
 """
 
+from __future__ import annotations
+
 from typing import Protocol
 
 WORKSPACES = ("Personal", "Bytalos", "TGP")

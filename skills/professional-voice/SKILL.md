@@ -16,14 +16,14 @@ Format, subject or goal, reader, source facts, limits. For a comment, also the a
 Find each page with a Notion search by its role and read it now, not from memory or an earlier chat. Open a result to confirm it is the current page for that role; a search hit is not a read.
 
 1. The voice engine page: the current draft workflow and each format's shape.
-2. The voice profile page: all of it. It may be long, so read every part.
+2. The voice profile page: read the short main page in full, then only the pages it names for this format. Never load its research pages for a draft.
 3. The personal-model page: identity and positioning. The shared assistant memory page points to it; follow that pointer rather than a search guess.
 4. The channel rules the engine page names for this format.
-5. The training library: pick 3 to 6 examples that fit, approved and corrected ones. Never load the whole library, and never treat a rejected draft as a good example. For a comment, use the comment corpus the engine page names.
+5. The training library: pick 3 to 6 examples that fit, approved and corrected ones. Never load the whole library, and never treat a rejected draft as a good example. For a comment, use the comment corpus the engine page names. For a recruiter reply, use the graded recruiter replies in the training library.
 
 Where pages disagree, the newest correction by the owner wins; say which one you followed. Factual accuracy is never relaxed for style.
 
-If any page above cannot be read completely, say UNKNOWN and name it. You may still offer a plain draft, marked as not in his voice. Never use an older copy.
+If any page needed for this format cannot be read completely, say UNKNOWN and name it. You may still offer a plain draft, marked as not in his voice. Never use an older copy.
 
 ## 3. Draft
 

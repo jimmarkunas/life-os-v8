@@ -92,7 +92,8 @@ TOOLS = {
     ),
     "brain_find": (
         ("Exact answers from Jim's graph of people, companies, goals, tasks, promises, meetings, skills, experience and "
-        "projects: filters, several links in a row, records that have NO such link, sorting and counting. `query` is JSON; "
+        "projects: filters, several links in a row, records that have NO such link, sorting and counting. Also the shape of the "
+        "graph: the most linked records, those that join groups, the shortest chain between two, those with no link. `query` is JSON; "
         "brain_map shows the form."),
         {"query": ("str", True)},
     ),
@@ -111,6 +112,8 @@ TOOLS = {
 # brain_find: query = NODE, where
 # NODE = {"kind": "Person", "where": [[field, op, value], ...], "links": [LINK, ...],
 #         "sort": [field or "links", "asc" | "desc"], "limit": 1-100 (25), "count": true, "by": field}      <- the last four: top only
+# Or, in place of sort, count and by: "analyze": "hubs" (most links) | "bridges" (join groups that nothing else joins) | "alone" (no link).
+# The shortest chain is a query of its own: {"analyze": "path", "from": id, "to": id}, at most MAX_DEPTH links.
 # LINK = {"link": "WORKS_AT", "dir": "out" | "in", "to": NODE, "none": true}   "none": there is NO such link
 # All conditions of a NODE must hold. "id" names one record. At most 5 links deep.
 OPS = ("is", "not", "contains", "has", "before", "after", "exists", "missing")
@@ -119,6 +122,9 @@ OPS = ("is", "not", "contains", "has", "before", "after", "exists", "missing")
 MAX_DEPTH, MAX_ROWS = 5, 100
 # Answer: {"status": "ok" | "empty", "total": int, "rows": [ROW], "groups"?: {value: count}, "not_recorded": [text], "as_of"}
 # ROW  = the record without ns and suppressed, plus "via": [{"link", "dir", "basis", "source", "seen_on", "record": ROW}]
+# With "analyze": hubs: ROW plus "links" (how many), "by_link" {type: count} and "inferred" {type: count}. bridges: ROW plus "cut_off"
+# (records that lose the largest group without it), "group_count" and "groups" [{"records": size, and one link into it as in "via"}].
+# path: one ROW, the chain in its "via". alone: ROW. After 5 seconds: TIMEOUT, never a part of the answer.
 # "not_recorded" names what the graph cannot know for these rows ("3 of 9 have no due date", "no company for 4 people").
 
 # brain_search answer: {"status": "ok" | "empty" | "partial", "passages": [PASSAGE], "could_not_read": [source], "as_of"}

@@ -121,6 +121,7 @@ class Text(unittest.TestCase):
                              "CREATE VIRTUAL TABLE words USING fts5 (title, heading, text);")  # fmt: skip
             nodes = [(free, "", 0), (gone, "", 1), (BELOW, "page_id:" + OLD, 0), (OLD, "", 0), (GUIDE, "", 0)]
             db.executemany("INSERT INTO node VALUES (?, 'page', ?, ?, '')", nodes)
+            db.executemany("INSERT INTO page VALUES (?, '2027-02-01', 1)", [(free,), (gone,), (BELOW,), (GUIDE,)])
             lines = [(free, "A kite needs wind."), (free, "Wind from behind."), (gone, "A kite needs a storm."),
                      (BELOW, "Test answer: a kite needs rain."), (GUIDE, "Old copy: a kite needs wind.")]  # fmt: skip
             for n, (page, s) in enumerate(lines, 1):
@@ -167,7 +168,7 @@ class Text(unittest.TestCase):
                 text.brain_read(self.host, "pat", ref)
             self.assertEqual(no.exception.reason, "UNKNOWN_REF")
         got = text.brain_read(self.host, "bea", "jira:KITE-1")
-        self.assertEqual([c["ref"] for c in got["children"]], ["jira:KITE-3"])  # the parent and KITE-2 are not held
+        self.assertEqual([c["ref"] for c in got["children"]], ["jira:KITE-0", "jira:KITE-3", "jira:KITE-2"])  # finished ones too
         day = text.brain_read(self.host, "pat", "calendar:today..today+2")
         self.assertEqual((self.host.calls[-1], "(today+1)" in day["text"], "Hidden" in day["text"]), (("2027-03-10", "2027-03-12"), True, False))
         page = text.brain_read(self.host, "pat", f"notion:{GUIDE}")
@@ -175,6 +176,9 @@ class Text(unittest.TestCase):
 
     def test_hidden_and_unknown_look_the_same_and_a_v7_page_opens_only_with_page_and_passage_rows(self):
         free = "a" * 32
+        with sqlite3.connect(self.host.sections()) as db:
+            db.execute("DELETE FROM page WHERE id = ?", (free,))
+        self.assertNotIn("needs wind", str(text.brain_search(self.host, "pat", "a kite needs wind")))
         for ref in (f"notion:{free}", f"notion:{'f' * 32}", "jira:KITE-4"):  # node only; unknown; TGP by its comment
             with self.assertRaises(Refused) as no:
                 text.brain_read(self.host, "bea", ref)
@@ -210,6 +214,23 @@ class Text(unittest.TestCase):
         with sqlite3.connect(self.host.sections()) as db:
             db.execute("UPDATE node SET out = 1 WHERE id = ?", ("a" * 32,))
         self.assertNotIn("A kite needs wind.", str(text.brain_search(self.host, "pat", ask)))
+
+    def test_a_live_text_or_title_that_names_tgp_is_tgp_and_a_changed_row_gives_its_new_workspace(self):
+        self.host.blocks[KID] = [para("TGP pays late.")]
+        self.host.blocks[GUIDE].append({"id": "c" * 32, "type": "child_page", "child_page": {"title": "TGP contract"}})
+        with self.assertRaises(Refused):
+            text.brain_read(self.host, "pat", f"notion:{KID}")
+        self.assertNotIn("contract", str(text.brain_read(self.host, "pat", f"notion:{GUIDE}")["children"]))
+        self.host.list([[*r[:2], "Bytalos", r[3]] if r[0] == f"notion:{GUIDE}" else r for r in self.host.cells])
+        with mock.patch("brain.sources.SOURCES_MARK", MARK), mock.patch.object(load, "workspaces", rule, create=True):
+            text.index(self.host)
+        self.assertEqual(text._where(self.host, f"notion:{GUIDE}")[0], "Bytalos")
+
+    def test_a_number_that_is_no_account_stays_and_a_secret_is_hidden_with_all_of_its_text(self):
+        self.assertEqual(text._adf({"type": "date", "attrs": {"timestamp": "1804896000000"}}), "2027-03-13")
+        dash, name = "-" * 5, "PRIVATE" + " KEY"
+        said = text._hide(f"see https://a.example/jobs/3791234567 or 1234567890\n{dash}BEGIN {name}{dash}\nabc\n{dash}END {name}{dash}\nend")
+        self.assertEqual(said, "see https://a.example/jobs/3791234567 or [hidden]\n[hidden]\nend")
 
     def test_long_sections_go_in_pieces_shown_around_the_hit_and_ids_and_jira_text_keep_their_shape(self):
         long = "\n".join(f"line {n} " + "x" * 90 for n in range(80))

@@ -26,23 +26,31 @@ from brain.contract import WORKSPACES, Refused
 V7_WS = "Personal"  # V7's section file has no workspace column; what V8 does not own there is what V7 gives Personal
 SHOWN, READ, LIMIT, MOST = 2500, 12000, 8, 20  # characters shown of a passage and of a read part; passages given, at most
 PIECE, DEPTH, NEST, SHORT, DAYS, PAGES = 2000, 3, 8, 192, 92, 100
-# A section that holds a secret, key or account number is never indexed, and it is hidden when an original is read.
-SECRET = re.compile(
-    r"-----BEGIN [A-Z ]*PRIVATE KEY|\b(?:sk|rk)-[A-Za-z0-9_-]{16,}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bAKIA[0-9A-Z]{16}\b"
+# A secret, key or account number is replaced by [hidden] before a text is indexed or given.
+_KEY = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)|\b(?:sk|rk)-[A-Za-z0-9_-]{16,}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bAKIA[0-9A-Z]{16}\b"
     r"|\bxox[abprs]-[A-Za-z0-9-]{10,}|(?i:\b(?:api[ _-]?key|secret|password|passwd|token)\b\s*[:=]\s*\S{6,})"
-    r"|(?i:\b(?:account|acct|routing|iban)\s*(?:number|no\.?|#)?\s*[:#]?\s*\d[\d -]{5,})"
+)
+_NUMBER = re.compile(
+    r"(?i:\b(?:account|acct|routing|iban)\s*(?:number|no\.?|#)?\s*[:#]?\s*\d[\d -]{5,})"
     r"|\b\d{4}(?:[ -]\d{4}){2,4}\b|\b\d{9,19}\b"
 )
+_LINK = re.compile(r"(https?://\S+)")  # the digits of a web address are no account number
 _DAY = re.compile(r"^(?:\d{4}-\d{2}-\d{2}|today(?:[+-]\d{1,3})?)$")
 _TICKET, _PROJECT = re.compile(r"^[A-Z][A-Z0-9]+-\d+$"), re.compile(r"^[A-Z][A-Z0-9]+$")
 _V7 = {}  # (workspace, path, file and -wal times and sizes) -> ({id: parent id}, [(passage id, page, vector)])
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS listed (ref TEXT PRIMARY KEY, ws TEXT, use TEXT, what TEXT);
-CREATE TABLE IF NOT EXISTS doc (ref TEXT PRIMARY KEY, src TEXT, ws TEXT, title TEXT, edited TEXT, kids TEXT);
+CREATE TABLE IF NOT EXISTS doc (ref TEXT PRIMARY KEY, src TEXT, ws TEXT, title TEXT, edited TEXT, kids TEXT, given TEXT);
 CREATE TABLE IF NOT EXISTS passage (id INTEGER PRIMARY KEY, ref TEXT, ws TEXT, title TEXT, heading TEXT, text TEXT,
   edited TEXT, vector BLOB, section INTEGER, part INTEGER);
 CREATE INDEX IF NOT EXISTS passage_ref ON passage (ref);
 """
+
+
+def _hide(text):
+    parts = _LINK.split(_KEY.sub("[hidden]", text))
+    return "".join(x if n % 2 else _NUMBER.sub("[hidden]", x) for n, x in enumerate(parts))
 
 
 def _now():
@@ -119,8 +127,11 @@ def _adf(node):
         return node.get("text", "")
     if kind == "hardBreak":
         return "\n"
-    if kind in ("mention", "emoji", "inlineCard", "date"):
-        return str(attrs.get("text") or attrs.get("shortName") or attrs.get("url") or attrs.get("timestamp") or "")
+    if kind == "date":
+        ms = str(attrs.get("timestamp") or "")
+        return datetime.datetime.fromtimestamp(int(ms) / 1000, datetime.timezone.utc).date().isoformat() if ms.isdigit() else ms
+    if kind in ("mention", "emoji", "inlineCard"):
+        return str(attrs.get("text") or attrs.get("shortName") or attrs.get("url") or "")
     inline = kind in ("paragraph", "heading")
     return ("" if inline else "\n").join(_adf(c) for c in node.get("content", []))
 
@@ -262,7 +273,8 @@ def _v7_rows(host, db):
     if (V7_WS, path, stamp) not in _V7:
         parents = {i: (p or "").partition(":")[2].replace("-", "") for i, p in db.execute("SELECT id, parent FROM node")}
         _V7.clear()
-        _V7[(V7_WS, path, stamp)] = (parents, db.execute("SELECT id, page, vector FROM passage WHERE vector IS NOT NULL").fetchall())
+        served = "SELECT id, page, vector FROM passage WHERE vector IS NOT NULL AND page IN (SELECT id FROM page)"
+        _V7[(V7_WS, path, stamp)] = (parents, db.execute(served).fetchall())
     return (*_V7[(V7_WS, path, stamp)], {i for (i,) in db.execute("SELECT id FROM node WHERE out")})
 
 
@@ -285,17 +297,19 @@ def _owner(parents, marked, page, held):
 
 # ---------------------------------------------------------------------------------------------- the index
 def _fresh(db, ref, edited, src, ws):
-    old = db.execute("SELECT edited, ws, src, kids FROM doc WHERE ref = ?", (ref,)).fetchone()
-    return old if old and old[0] == edited and old[2] == src and old[1] in (ws, "TGP") else None
+    """What is held of a document that did not change: not its text, its row, nor the workspace it was given."""
+    old = db.execute("SELECT edited, given, src, kids FROM doc WHERE ref = ?", (ref,)).fetchone()
+    return old if old and old[:3] == (edited, ws, src) else None
 
 
 def _put(host, db, src, ws, ref, title, edited, sections, kids=()):
     """Embeds a document in pieces, then replaces what was held of it in one step. Text that names TGP makes it TGP."""
-    ws = sources.workspace(None, title, *(f"{h}\n{t}" for h, t in sections), default=ws)
+    given, ws = ws, sources.workspace(None, title, *(f"{h}\n{t}" for h, t in sections), default=ws)
+    title, sections = _hide(title), [(_hide(h), _hide(t)) for h, t in sections]
     rows = [
         (ref, ws, title, heading, piece, edited, _small(host.embed(f"{title}\n{heading}\n{piece}", False)), s, p)
         for s, (heading, text) in enumerate(sections)
-        if text.strip() and not SECRET.search(f"{title}\n{heading}\n{text}")
+        if text.strip()
         for p, piece in enumerate(_pieces(text))
     ]
     with db:
@@ -303,7 +317,7 @@ def _put(host, db, src, ws, ref, title, edited, sections, kids=()):
         db.executemany(
             "INSERT INTO passage (ref, ws, title, heading, text, edited, vector, section, part) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows
         )
-        db.execute("INSERT OR REPLACE INTO doc VALUES (?, ?, ?, ?, ?, ?)", (ref, src, ws, title, edited, json.dumps(kids)))
+        db.execute("INSERT OR REPLACE INTO doc VALUES (?, ?, ?, ?, ?, ?, ?)", (ref, src, ws, title, edited, json.dumps(kids), given))
 
 
 def _tree(host, db, row, ident, listed, depth, meta=None, ws=None, top=True):
@@ -495,10 +509,10 @@ def _day(text, today):
     return base + datetime.timedelta(days=int(text[5:] or 0) if text.startswith("today") else 0)
 
 
-def _where(host, ref):
+def _where(host, ref, held=None):
     """-> (workspace, meta) of a ref, from what is held, before anything of it is read. Hidden or unknown: UNKNOWN_REF."""
     kind, _, ident = ref.partition(":")
-    held = _held(host)
+    held = held or _held(host)
     project = held.listed.get(f"jira:project {ident.rpartition('-')[0]}", ("", "")) if kind == "jira" else ("", "")
     if ref in held.shut or project[1] == "out":
         raise Refused("UNKNOWN_REF")
@@ -519,15 +533,19 @@ def _where(host, ref):
     raise Refused("UNKNOWN_REF")
 
 
-def _seen(host, children, allowed):
-    """Only the parents and children whose workspace the caller holds."""
-    def held(ref):
+def _seen(host, ws, ref, children, allowed):
+    """Only the parents and children whose workspace the caller holds. A ticket that is not held, as a finished one, has the
+    workspace of the ticket that names it when both are of one project; a title that names TGP makes any of them TGP."""
+    held, out = _held(host), []
+    for c in children:
         try:
-            return _where(host, ref)[0] in allowed
+            space = _where(host, c["ref"], held)[0]
         except Refused:
-            return False
-
-    return [c for c in children if held(c["ref"])]
+            sister = c["ref"].startswith("jira:") and c["ref"].rpartition("-")[0] == ref.rpartition("-")[0]
+            space = ws if sister and c["ref"] not in held.shut else None
+        if space and sources.workspace(None, c["title"], default=space) in allowed:
+            out.append({**c, "title": _hide(c["title"])})
+    return out
 
 
 def _jira(host, key):
@@ -605,12 +623,14 @@ def brain_read(host, caller, ref, part=None):
         got = _original(host, caller, kind, ident, allowed, meta)
     except Exception as e:  # noqa: BLE001
         raise e if isinstance(e, Refused) else Refused("SOURCE_UNAVAILABLE") from None
+    if kind in ("notion", "drive", "jira"):  # what it says now decides too: a text that names TGP is TGP
+        ws = sources.workspace(None, got["title"], got["text"], default=ws)
     spaces = got.pop("spaces", {ws} if ws else set())
     if not spaces <= _allowed(host, caller):  # again before the answer leaves
         raise Refused("UNKNOWN_REF")
     if "children" in got:
-        got["children"] = _seen(host, got["children"], allowed)
-    text = SECRET.sub("[hidden]", got.pop("text"))
+        got["children"] = _seen(host, ws, ref, got["children"], allowed)
+    got["title"], text = _hide(got["title"]), _hide(got.pop("text"))
     parts = max(1, math.ceil(len(text) / READ))
     if part > parts:
         raise Refused("BAD_QUERY")

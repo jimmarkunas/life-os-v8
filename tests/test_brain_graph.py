@@ -1,0 +1,188 @@
+import json
+import unittest
+from unittest import mock
+
+from brain import contract as c
+from brain import graph
+
+TODAY = "2026-12-29"
+
+
+def rec(ws, kind, key, name, area=c.AREA_V7, **fields):
+    row = {"ns": area, "id": f"{ws}/{kind}:{key}", "kind": kind, "ws": ws, "key": key, "name": name}
+    return {**row, "source": "fixture:made-up", "source_version": "2026-12-20", "suppressed": False, **fields}
+
+
+def link(kind, src, dst, area=c.AREA_V7, **fields):
+    ws, rid = src.split("/")[0], f"{src.split('/')[0]}/{kind}|{src}|{dst}|{area}"
+    row = {"ns": area, "id": rid, "ws": ws, "source": "fixture:made-up", "seen_on": "2026-12-21", "true_until": "unknown"}
+    return {"type": kind, "src": src, "dst": dst, "p": {**row, "basis": "confirmed", "suppressed": False, **fields}}
+
+
+P, B, T, V8 = "Personal", "Bytalos", "TGP", c.AREA_V8
+RECORDS = [
+    rec(P, "Person", "ann", "Ann Example"), rec(P, "Person", "bo", "Bo Sample"), rec(P, "Person", "cy", "Cy Nobody"),
+    rec(P, "Company", "acme", "Acme Boats", visa_route="Skilled, Startup", search_tier="Tier 1"),
+    rec(P, "Company", "acme", "Acme Boats", V8, search_tier="Tier 2", markets=["North"]),
+    rec(P, "Company", "zed", "Zed Kites", search_tier="unknown"), rec(P, "Industry", "fin", "Fintech"),
+    rec(P, "Goal", "sail", "Learn to Sail", quarter="2027-Q1"),
+    rec(P, "Task", "knots", "Tie knots", due="2027-01-10"), rec(P, "Task", "boat", "Rent a boat", due="2027-01-05"),
+    rec(P, "Task", "hat", "Buy a hat"), rec(P, "Skill", "tie", "Tying", claimed="yes"),
+    rec(B, "Task", "plan", "Write the plan", due="2027-01-01"), rec(T, "Person", "sec", "Secret Client", V8),
+]  # fmt: skip
+ACME, ZED, SAIL = f"{P}/Company:acme", f"{P}/Company:zed", f"{P}/Goal:sail"
+LINKS = [
+    link("WORKS_AT", f"{P}/Person:ann", ACME, basis="inferred"), link("WORKS_AT", f"{P}/Person:bo", ZED, V8),
+    link("IN_INDUSTRY", ACME, f"{P}/Industry:fin", V8),
+    *(link("PART_OF", f"{P}/Task:{k}", SAIL) for k in ("knots", "boat", "hat")),
+]  # fmt: skip
+RECORDS += [rec(P, "Person", "bo", "Bo Sample", V8), rec(P, "Company", "zed", "Zed Kites", V8)]
+RECORDS += [rec(P, "Industry", "fin", "Fintech", V8)]
+
+
+class Host:
+    def __init__(self, *scope):
+        self.scopes, self.load, self.reads = [scope], 1, []
+
+    def scope(self, caller):
+        return frozenset(self.scopes.pop(0) if len(self.scopes) > 1 else self.scopes[0])
+
+    def today(self):
+        return TODAY
+
+    def aura(self, statement, **p):
+        assert statement in c.STATEMENTS
+        self.reads.append((statement, p.get("ws")))
+        if statement == c.READ_LOAD:
+            return [{"ns": area, "load": self.load} for area in p["ns"]]
+        rows = [{"p": r} for r in RECORDS] if statement == c.READ_RECORDS else LINKS
+        rows = [r for r in rows if (r["p"]["ns"], r["p"]["ws"]) == (p["ns"], p["ws"]) and r["p"]["id"] > p["after"]]
+        return sorted(rows, key=lambda r: r["p"]["id"])[: p["limit"]]
+
+
+class Graph(unittest.TestCase):
+    def setUp(self):
+        graph._CACHE.clear()
+        self.addCleanup(setattr, graph, "PAGE", graph.PAGE)
+        graph.PAGE = 2  # every read takes several pages
+
+    def ask(self, host=None, **query):
+        return graph.brain_find(host or Host(P, B), "caller", json.dumps(query))
+
+    def names(self, **query):
+        return [r["name"] for r in self.ask(**query)["rows"]]
+
+    def test_another_workspace_leaves_no_trace(self):
+        host = Host(P, B, T)
+        self.assertEqual(self.ask(host, kind="Person")["total"], 4)
+        host.scopes = [(P,)]  # the cache now holds TGP, this caller may not see it
+        answers = [self.ask(host, kind="Person"), graph.brain_map(host, "caller")]
+        answers.append(self.ask(host, kind="Person", where=[["ws", "is", T]]))
+        self.assertEqual((answers[0]["total"], answers[2]["total"], answers[2]["not_recorded"]), (3, 0, []))
+        self.assertFalse([w for w in ("Secret", T, B) if w in json.dumps(answers)])
+        self.assertEqual({ws for _, ws in host.reads[-3:]}, {None})  # only the load number was read again
+        for scopes in ([()], [(P, B), (P,)]):  # no right, and a right that ends while the answer is made
+            host.scopes = scopes
+            with self.assertRaises(c.Refused) as no:
+                self.ask(host, kind="Task")
+            self.assertEqual(no.exception.reason, "NOT_ALLOWED")
+
+    def test_cache_is_renewed_by_a_new_load_and_errors_say_nothing(self):
+        host = Host(P)
+        self.ask(host, kind="Task")
+        count = len(host.reads)
+        self.ask(host, kind="Task")
+        self.assertEqual(len(host.reads), count + 1)
+        host.load = 2
+        self.ask(host, kind="Task")
+        self.assertGreater(len(host.reads), count + 5)
+        for error, reason in ((RuntimeError("Secret"), "SOURCE_UNAVAILABLE"), (TimeoutError("Secret"), "TIMEOUT")):
+            host.aura = mock.Mock(side_effect=error)
+            with self.assertRaises(c.Refused) as no:
+                self.ask(host, kind="Task")
+            self.assertEqual((no.exception.reason, "Secret" in str(vars(no.exception))), (reason, False))
+        host.aura = lambda *a, **k: []
+        with self.assertRaises(c.Refused) as no:
+            self.ask(host, kind="Task")
+        self.assertEqual(no.exception.reason, "NOT_LOADED")
+
+    def test_two_areas_are_one_and_links_are_followed(self):
+        answer = self.ask(
+            kind="Person",
+            links=[{"link": "WORKS_AT", "dir": "out", "to": {
+                "kind": "Company", "where": [["visa_route", "has", "startup"], ["search_tier", "is", ["tier 2"]]],
+                "links": [{"link": "IN_INDUSTRY", "dir": "out", "to": {"kind": "Industry"}}]}}],
+        )  # fmt: skip
+        via = answer["rows"][0]["via"][0]
+        self.assertEqual((answer["total"], via["basis"], via["record"]["markets"]), (1, "inferred", ["North"]))
+        self.assertEqual(via["record"]["via"][0]["record"]["name"], "Fintech")
+        self.assertIn("1 other Company records have no search_tier, so they could not be judged", answer["not_recorded"])
+        works = {"link": "WORKS_AT", "dir": "in", "to": {"kind": "Person", "where": [["name", "contains", "bo "]]}}
+        self.assertEqual(self.names(kind="Company", links=[works]), ["Zed Kites"])
+        self.assertEqual(self.names(kind="Company", links=[{**works, "none": True}]), ["Acme Boats"])
+        self.assertIn("no company for 1 of 3 people", self.ask(kind="Person")["not_recorded"])
+
+    def test_filters_sort_count_and_what_is_missing(self):
+        answer = self.ask(kind="Task", sort=["due", "desc"], limit=2)
+        self.assertEqual([r["name"] for r in answer["rows"]], ["Tie knots", "Rent a boat"])
+        self.assertEqual((answer["total"], answer["as_of"]), (4, "2026-12-21"))
+        self.assertIn("1 of 4 Task records have no due", answer["not_recorded"])
+        for op, value, expected in (
+            ("before", "2027-01-05", ["Rent a boat", "Write the plan"]), ("after", "today+12", ["Tie knots"]),
+            ("missing", None, ["Buy a hat"]), ("not", "2027-01-10", ["Rent a boat", "Write the plan"]),
+        ):  # fmt: skip
+            self.assertEqual(self.names(kind="Task", where=[["due", op, value]]), expected)
+        counted = self.ask(kind="Task", count=True, by="ws")
+        self.assertEqual((counted["rows"], counted["groups"]), ([], {P: 3, B: 1}))
+        self.assertEqual(self.ask(kind="Place")["status"], "empty")
+
+    def test_a_record_with_too_many_links_says_so(self):
+        tasks = [rec(P, "Task", f"t{n:03}", "A made-up task " * 5, due="2027-01-10") for n in range(200)]
+        links = [link("PART_OF", t["id"], SAIL) for t in tasks]
+        with mock.patch.dict(globals(), RECORDS=[*RECORDS, *tasks], LINKS=links):
+            step = {"link": "PART_OF", "dir": "in", "to": {"kind": "Task"}}
+            answer = self.ask(kind="Goal", links=[step])
+        self.assertEqual(len(answer["rows"][0]["via"]), graph.SHOWN)
+        self.assertIn("50 links are left out for length: ask for fewer records", answer["not_recorded"])
+        self.assertLess(len(json.dumps(answer)), 60000)  # server.MAX_REPLY: above it, the only row would be dropped
+
+    def test_only_the_exact_form_is_accepted(self):
+        deep = {"kind": "Person"}
+        for _ in range(c.MAX_DEPTH + 1):
+            deep = {"kind": "Person", "links": [{"link": "KNOWS", "dir": "out", "to": deep}]}
+        works = {"link": "WORKS_AT", "dir": "out", "to": {"kind": "Company"}}
+        for code, query in (
+            ("UNKNOWN_KIND", {"kind": "Robot"}), ("UNKNOWN_FIELD", {"kind": "Task", "where": [["Hidden", "is", "x"]]}),
+            ("UNKNOWN_FIELD", {"kind": "Task", "by": "day"}), ("TOO_DEEP", deep),
+            ("UNKNOWN_LINK", {"kind": "Task", "links": [{**works, "link": "MAY_RELATE_TO"}]}),
+            ("BAD_QUERY", {"kind": "Person", "links": [{**works, "dir": "in"}]}),  # no such link can exist
+            ("BAD_QUERY", {"kind": "Person", "links": [{**works, "to": {"kind": "Company", "limit": 1}}]}),
+            ("BAD_QUERY", {"kind": "Task", "limit": True}), ("BAD_QUERY", {"kind": "Task", "limit": 101}),
+            ("BAD_QUERY", {"kind": "Task", "where": [["due", "before", "Hidden"]]}), ("BAD_QUERY", ["Task"]),
+            ("BAD_QUERY", {"kind": "Task", "where": [["name", "has", "x"]]}), ("BAD_QUERY", {"kind": "Task", "x": 1}),
+        ):  # fmt: skip
+            host = Host(P)
+            with self.subTest(query), self.assertRaises(c.Refused) as no:
+                graph.brain_find(host, "caller", json.dumps(query))
+            self.assertEqual((no.exception.reason, host.reads), (code, []))
+            self.assertNotIn("Hidden", str(no.exception.detail))
+        self.assertIn("ticket", self.refused('{"kind": "Task", "sort": ["x", "asc"]}').detail["allowed"])
+        for text in ("who do I know", '{"kind": "Task", "kind": "Goal"}', "[" * 9999):
+            self.assertEqual(self.refused(text).reason, "BAD_QUERY")
+
+    def refused(self, text):
+        with self.assertRaises(c.Refused) as no:
+            graph.brain_find(Host(P), "caller", text)
+        return no.exception
+
+    def test_map(self):
+        shown = graph.brain_map(Host(P, B), "caller")
+        self.assertEqual(shown["kinds"]["Task"]["count"], {P: 3, B: 1})
+        self.assertEqual(shown["kinds"]["Company"]["fields"]["search_tier"], {"recorded": 1, "values": ["Tier 2"]})
+        self.assertEqual((shown["links"]["PART_OF"]["count"], shown["refs"]), (3, c.REFS))
+        totals = [graph.brain_find(Host(P), "caller", q)["total"] for q in shown["how_to_ask"]["examples"].values()]
+        self.assertEqual(totals, [0, 2, 1])
+
+
+if __name__ == "__main__":
+    unittest.main()

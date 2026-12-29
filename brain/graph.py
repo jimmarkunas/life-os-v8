@@ -1,0 +1,431 @@
+"""brain_map and brain_find: exact answers from the graph. A query is checked in full before anything is read, then run on a
+copy of the caller's workspaces held in memory. What the graph does not hold is counted and said in `not_recorded`."""
+
+import json
+import re
+from collections import Counter
+from datetime import date, timedelta
+
+from brain import contract as c
+
+PAGE = 1000  # rows of one read
+SHOWN = 150  # linked records in one answer, shared by its rows: one row with all of them must fit server.MAX_REPLY
+MAX_QUERY = 20000  # characters
+COMMON = ("id", "kind", "ws", "key", "name", "source", "source_version")
+DATES = ("due", "day", "decided")
+LISTS = frozenset(f[:-2] for fields in c.FIELDS.values() for f in fields if f.endswith("[]"))
+VALUED = ("status", "search_tier", "visa_route", "markets", "owed", "due_basis", "quarter", "claimed")  # listed in the map
+_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+_TODAY = re.compile(r"today([+-]\d{1,4})?")
+_CACHE = {}  # (area, workspace) -> (load number, records, links)
+
+
+def _joins(text):
+    """ "A, B > C; D > E" -> {(A, C), (B, C), (D, E)}"""
+    parts = [[side.split(",") for side in part.split(">")] for part in text.split(";")]
+    return {(a.strip(), b.strip()) for left, right in parts for a in left for b in right}
+
+
+JOINS = {link: _joins(text) for link, text in c.LINKS.items()}
+
+
+def _fields(kind):
+    return [f.removesuffix("[]") for f in c.FIELDS.get(kind, ())]
+
+
+# ---- reading
+
+
+def _scope(host, caller, need=frozenset()):
+    """The caller's workspaces now; `need`: those already read, whose right may have ended while the answer was made."""
+    scope = frozenset(host.scope(caller)) & frozenset(c.WORKSPACES)
+    if not scope or not need <= scope:
+        raise c.Refused("NOT_ALLOWED")
+    return scope
+
+
+def _aura(host, statement, **params):
+    try:
+        return host.aura(statement, **params)
+    except Exception as error:  # noqa: BLE001  the provider's words may hold a value, so they go no further
+        raise c.Refused("TIMEOUT" if isinstance(error, TimeoutError) else "SOURCE_UNAVAILABLE") from None
+
+
+def _loads(host):
+    return {r["ns"]: r["load"] for r in _aura(host, c.READ_LOAD, ns=list(c.AREAS)) if r["ns"] in c.AREAS}
+
+
+def _pages(host, statement, area, ws, check):
+    after = ""
+    while True:
+        check()  # a right that ended meanwhile stops the next page
+        rows = _aura(host, statement, ns=area, ws=ws, after=after, limit=PAGE)
+        yield from rows
+        if len(rows) < PAGE:
+            return
+        after = rows[-1]["p"]["id"]
+
+
+def _clean(props):
+    """Only what is known: V7 writes "unknown" for a gap, and a list as text with commas."""
+    row = {}
+    for name, value in props.items():
+        if name in LISTS:
+            items = value if isinstance(value, (list, tuple)) else re.split(r"[,;]", str(value or ""))
+            value = [str(i).strip() for i in items if str(i).strip().lower() not in ("", "unknown")]
+        if name not in ("ns", "suppressed") and value not in (None, "", [], "unknown"):
+            row[name] = value
+    return row
+
+
+def _read(host, area, ws, check):
+    records = {}
+    for row in _pages(host, c.READ_RECORDS, area, ws, check):
+        record = _clean(row["p"])
+        if record.get("ws") == ws and record.get("kind") in c.KINDS and record["id"].startswith(ws + "/"):
+            records[record["id"]] = record
+    links = {}
+    for row in _pages(host, c.READ_LINKS, area, ws, check):
+        link = _clean(row["p"])
+        if link.get("ws") == ws and row["type"] in JOINS:
+            links[row["type"], row["src"], row["dst"], link.get("true_from"), link.get("source")] = link
+    return records, links
+
+
+class _Graph:
+    """The caller's workspaces, both areas made one: a record held twice keeps all its fields, and V8's value wins."""
+
+    def __init__(self, parts, missing):
+        self.records, self.links, self.near, self.missing = {}, {}, {}, missing
+        for _, records, links in parts:  # V7's area first, so V8's goes on top
+            for mine, theirs in ((self.records, records), (self.links, links)):
+                for key, row in theirs.items():
+                    mine[key] = {**mine.get(key, {}), **row}
+        self.kinds = {kind: [] for kind in c.KINDS}
+        for record in self.records.values():
+            self.kinds[record["kind"]].append(record)
+        self.links = {k: v for k, v in self.links.items() if k[1] in self.records and k[2] in self.records}
+        for (name, src, dst, *_), link in self.links.items():
+            self.near.setdefault((name, "out", src), []).append((dst, link))
+            self.near.setdefault((name, "in", dst), []).append((src, link))
+
+    def around(self, step, rid):
+        """-> [(id at the other end, link)] of the kind the step asks for"""
+        near = self.near.get((step["link"], step["dir"], rid), ())
+        return [(other, link) for other, link in near if self.records[other]["kind"] == step["to"]["kind"]]
+
+    def fresh(self, today):
+        found = {}  # workspace -> {source: newest date seen}
+        for row in (*self.records.values(), *self.links.values()):
+            for value in (row.get("seen_on"), row.get("source_version")):
+                day = _DAY.match(str(value or ""))
+                if day and day.group() <= today and row.get("source"):
+                    held = found.setdefault(row["ws"], {})
+                    held[row["source"]] = max(held.get(row["source"], ""), day.group())
+        return found
+
+    def as_of(self, today):
+        return max((day for held in self.fresh(today).values() for day in held.values()), default="unknown")
+
+
+def _graph(host, caller, scope):
+    check = lambda: _scope(host, caller, scope)
+    for _ in range(2):  # a load may start or end while we read; then read once more
+        check()
+        loads = _loads(host)
+        if not loads:
+            raise c.Refused("NOT_LOADED")
+        parts, new = [], {}
+        for ws in sorted(scope):
+            for area in (a for a in c.AREAS if a in loads):
+                check()  # a held copy too is used only while the right lasts
+                held = _CACHE.get((area, ws))
+                if not held or held[0] != loads[area]:
+                    held = new[area, ws] = (loads[area], *_read(host, area, ws, check))
+                parts.append(held)
+        check()
+        if not new or _loads(host) == loads:
+            _CACHE.update(new)
+            return _Graph(parts, len(loads) < len(c.AREAS))
+    raise c.Refused("SOURCE_UNAVAILABLE")
+
+
+# ---- the query
+
+
+def _bad(at, allowed=(), code="BAD_QUERY"):
+    raise c.Refused(code, at=at, allowed=list(allowed))
+
+
+def _object(pairs):
+    if len({k for k, _ in pairs}) != len(pairs):
+        _bad("a name is given twice")
+    return dict(pairs)
+
+
+def _keys(value, at, needed, optional):
+    if not isinstance(value, dict) or set(value) - {*needed, *optional} or set(needed) - set(value):
+        _bad(at, (*needed, *optional))
+
+
+def _one_of(value, allowed, at, code="BAD_QUERY", kind=str):
+    if type(value) is not kind or value not in allowed:
+        _bad(at, allowed, code)
+    return value
+
+
+def _day(value, today, at):
+    shift = _TODAY.fullmatch(value)
+    try:
+        if shift or _DAY.fullmatch(value):
+            days = int(shift.group(1) or 0) if shift else 0
+            return (date.fromisoformat(today if shift else value) + timedelta(days=days)).isoformat()
+    except (ValueError, OverflowError):
+        pass
+    return _bad(at, ("YYYY-MM-DD", "today", "today+30", "today-90"))
+
+
+def _list(value):
+    return value if isinstance(value, list) else [value]
+
+
+def _fold(value):
+    return " ".join(str(value).casefold().split())
+
+
+def _condition(raw, kind, today, at):
+    if not isinstance(raw, list) or len(raw) not in (2, 3):
+        _bad(at, ("[field, op, value]",))
+    field = _one_of(raw[0], (*COMMON, *_fields(kind)), at, "UNKNOWN_FIELD")
+    op = _one_of(raw[1], c.OPS, at)
+    value = raw[2] if len(raw) == 3 else None
+    if op in ("exists", "missing"):
+        return (field, op, None) if value in (None, True) else _bad(at, ("[field, op]",))
+    values = _list(value) if op in ("is", "not") else [value]
+    if not values or not all(isinstance(v, str) and v.strip() for v in values):
+        _bad(at, ("a text", "for is and not also a list of texts"))
+    fit = {"has": LISTS, "before": DATES, "after": DATES}.get(op)
+    if fit and field not in fit:
+        _bad(at, [f for f in _fields(kind) if f in fit])
+    if field in DATES and op != "contains":
+        values = [_day(v, today, at) for v in values]
+    return field, op, [_fold(v) for v in values]
+
+
+def _node(raw, today, at="query", depth=0):
+    _keys(raw, at, ("kind",), ("where", "links", *(() if depth else ("sort", "limit", "count", "by"))))
+    kind = _one_of(raw["kind"], c.KINDS, at + ".kind", "UNKNOWN_KIND")
+    where, links = raw.get("where", []), raw.get("links", [])
+    if not isinstance(where, list) or not isinstance(links, list):
+        _bad(at, ("where and links are lists",))
+    if links and depth == c.MAX_DEPTH:
+        _bad(at, (c.MAX_DEPTH,), "TOO_DEEP")
+    where = [_condition(w, kind, today, f"{at}.where[{i}]") for i, w in enumerate(where)]
+    node = {"kind": kind, "where": where, "links": []}
+    for i, step in enumerate(links):
+        here = f"{at}.links[{i}]"
+        if isinstance(step, dict) and "link" in step:
+            _one_of(step["link"], c.LINKS, here, "UNKNOWN_LINK")
+        _keys(step, here, ("link", "dir", "to"), ("none",))
+        _one_of(step["dir"], ("out", "in"), here)
+        _one_of(step.get("none", False), (True, False), here, kind=bool)
+        to = _node(step["to"], today, here + ".to", depth + 1)
+        ends = (kind, to["kind"]) if step["dir"] == "out" else (to["kind"], kind)
+        if ends not in JOINS[step["link"]]:  # such a link cannot exist: "none" would be true of every record
+            _bad(here, (c.LINKS[step["link"]],))
+        node["links"].append({"link": step["link"], "dir": step["dir"], "none": step.get("none", False), "to": to})
+    return node
+
+
+def _parse(text, today):
+    try:
+        raw = json.loads(text[:MAX_QUERY], object_pairs_hook=_object)  # a longer one is cut, so it is no JSON any more
+        node = _node(raw, today)
+    except (json.JSONDecodeError, RecursionError, TypeError):
+        _bad("query", ("a JSON text",))
+    fields = (*COMMON, *_fields(node["kind"]))
+    sort = raw.get("sort", ["name", "asc"])
+    if not isinstance(sort, list) or len(sort) != 2:
+        _bad("query.sort", ("[field, asc or desc]",))
+    _one_of(sort[0], fields, "query.sort", "UNKNOWN_FIELD")
+    _one_of(sort[1], ("asc", "desc"), "query.sort")
+    if "by" in raw:
+        _one_of(raw["by"], fields, "query.by", "UNKNOWN_FIELD")
+    limit, count = raw.get("limit", 25), raw.get("count", False)
+    if type(limit) is not int or not 1 <= limit <= c.MAX_ROWS:
+        _bad("query.limit", (f"1 to {c.MAX_ROWS}",))
+    _one_of(count, (True, False), "query.count", kind=bool)
+    return {**node, "sort": sort, "limit": limit, "count": count, "by": raw.get("by")}
+
+
+# ---- the answer
+
+
+def _holds(record, condition):
+    """True, False, or None: the graph does not know."""
+    field, op, wanted = condition
+    if op in ("exists", "missing"):
+        return (field in record) == (op == "exists")
+    if field not in record:
+        return None  # also for "not": what is not known is no proof of the opposite
+    held = [_fold(v) for v in _list(record[field])]
+    if op == "contains":
+        return any(wanted[0] in v for v in held)
+    if op in ("before", "after"):
+        return held[0][:10] == wanted[0] or (held[0] < wanted[0]) == (op == "before")
+    return any(v in wanted for v in held) != (op == "not")
+
+
+def _match(graph, node, notes):
+    """-> the ids that meet every condition of the node; kept on it for the rows"""
+    steps = [(step, _match(graph, step["to"], notes)) for step in node["links"]]
+    found, gaps = set(), Counter()
+    for record in graph.kinds[node["kind"]]:
+        state, unknown = True, []
+        for condition in node["where"]:
+            holds = _holds(record, condition)
+            state = state and holds is not False
+            if holds is None:
+                unknown.append(condition[0])
+        for step, targets in steps if state else ():
+            near = graph.around(step, record["id"])
+            hit = any(other in targets for other, _ in near)
+            state = state and (hit != step["none"] or not (near or step["none"]))
+            if not near and not step["none"]:
+                unknown.append(f"{step['link']} link ({step['dir']}, {step['to']['kind']})")
+        if state and not unknown:
+            found.add(record["id"])
+        elif state:
+            gaps.update(set(unknown))
+    notes += [f"{n} other {node['kind']} records have no {what}, so they could not be judged" for what, n in gaps.items()]
+    if any(step["none"] for step in node["links"]):
+        notes.append("none: no such link is recorded; that is not proof that there is none")
+    node["ids"] = found
+    return found
+
+
+def _gaps(graph, node, ids, today, notes):
+    """Say what is not known about the records of the answer, the linked ones included."""
+    kind, total = node["kind"], len(ids)
+    lacking = Counter(field for i in ids for field in _fields(kind) if field not in graph.records[i])
+    notes += [f"{lacking[f]} of {total} {kind} records have no {f}" for f in _fields(kind) if lacking[f]]
+    alone = sum(not any((name, "out", i) in graph.near for name in ("WORKS_AT", "CO_FOUNDER_OF")) for i in ids)
+    if kind == "Person" and alone:
+        notes.append(f"no company for {alone} of {total} people")
+    for step in (step for step in node["links"] if not step["none"]):
+        used = [(o, link) for i in ids for o, link in graph.around(step, i) if o in step["to"]["ids"]]
+        ended = sum(link.get("true_until", today) < today for _, link in used)
+        notes += [f"{ended} of {len(used)} {step['link']} links have ended"] * bool(ended)
+        _gaps(graph, step["to"], {o for o, _ in used}, today, notes)
+
+
+def _row(graph, node, rid, today, room):
+    """The record and its links; `room` is [linked records that still fit, links left out]."""
+    record = graph.records[rid]
+    steps = [step for step in node["links"] if not step["none"]]
+    row = {**record, "via": []} if steps else dict(record)
+    for step in steps:
+        best = {}  # several sources may give one link: show a current, confirmed and recent one
+        for other, link in sorted(graph.around(step, rid), key=lambda pair: pair[1].get("seen_on", "")):
+            rank = (link.get("true_until", today) >= today, link.get("basis") == "confirmed")
+            if other in step["to"]["ids"] and (other not in best or rank >= best[other][0]):
+                best[other] = (rank, link)
+        for other in sorted(best, key=lambda o: _order(graph.records[o])):
+            room[room[0] < 1] += 1 if room[0] < 1 else -1
+            if room[1]:
+                continue
+            link = best[other][1]
+            known = {"basis": "inferred", "source": "unknown", "seen_on": "unknown", **link}
+            via = {"link": step["link"], "dir": step["dir"], **{k: known[k] for k in ("basis", "source", "seen_on")}}
+            row["via"].append({**via, "record": _row(graph, step["to"], other, today, room)})
+    return row
+
+
+def _order(record):  # by date when it has one, then by name
+    return next((record[f] for f in DATES if f in record), "~"), _fold(record.get("name", "~")), record["id"]
+
+
+def brain_find(host, caller, query):
+    scope = _scope(host, caller)
+    today = host.today()
+    ask = _parse(query, today)
+    graph, notes = _graph(host, caller, scope), []
+    ids = _match(graph, ask, notes)
+    _gaps(graph, ask, ids, today, notes)
+    field, way = ask["sort"]
+    found = sorted((graph.records[i] for i in ids), key=_order)
+    known = sorted((r for r in found if field in r), key=lambda r: _fold(r[field]), reverse=way == "desc")
+    found = known + [r for r in found if field not in r]  # without the field: last, both ways
+    answer = {"status": "ok" if found else "empty", "total": len(found), "rows": []}
+    if found and not ask["count"]:
+        shown = found[: ask["limit"]]
+        rooms = [[max(5, SHOWN // len(shown)), 0] for _ in shown]
+        answer["rows"] = [_row(graph, ask, r["id"], today, room) for r, room in zip(shown, rooms)]
+        if any(cut for _, cut in rooms):
+            notes.append(f"{sum(cut for _, cut in rooms)} links are left out for length: ask for fewer records")
+    if ask["by"]:
+        label = {}  # one spelling for values that differ in case only
+        groups = Counter(label.setdefault(_fold(v), v) for r in found for v in _list(r.get(ask["by"], [])))
+        answer["groups"] = dict(groups.most_common(c.MAX_ROWS))
+        if len(groups) > c.MAX_ROWS:
+            notes.append(f"only the {c.MAX_ROWS} largest of {len(groups)} groups are shown")
+    notes += ["a part of the graph is not loaded yet"] * graph.missing
+    answer |= {"not_recorded": list(dict.fromkeys(notes)), "as_of": graph.as_of(today)}
+    _scope(host, caller, scope)
+    return answer
+
+
+# Made-up names. The test runs all three.
+EXAMPLES = {
+    "Who do I know at tier 1 companies in fintech, and how": '{"kind": "Person", "links": [{"link": "WORKS_AT", "dir": '
+    '"out", "to": {"kind": "Company", "where": [["search_tier", "is", "Tier 1"]], "links": [{"link": "IN_INDUSTRY", '
+    '"dir": "out", "to": {"kind": "Industry", "where": [["name", "contains", "fintech"]]}}]}}]}',
+    "Tasks of the goal Learn to Sail due in the next 30 days, first due first": '{"kind": "Task", "where": [["due", '
+    '"after", "today"], ["due", "before", "today+30"]], "links": [{"link": "PART_OF", "dir": "out", "to": {"kind": '
+    '"Goal", "where": [["name", "is", "Learn to Sail"]]}}], "sort": ["due", "asc"]}',
+    "How many skills have no experience that shows them, by claimed": '{"kind": "Skill", "links": [{"link": '
+    '"DEMONSTRATES", "dir": "in", "none": true, "to": {"kind": "Experience"}}], "count": true, "by": "claimed"}',
+}
+FORM = {
+    "node": '{"kind", "where": [[field, op, value]], "links": [LINK]}; at the top also "sort": [field, "asc" or "desc"], '
+    f'"limit": 1 to {c.MAX_ROWS} (25), "count": true for numbers only, "by": field to count per value',
+    "link": '{"link", "dir": "out" or "in", "to": a node, "none": true when there must be no such link}; '
+    f"up to {c.MAX_DEPTH} links deep",
+    "ops": "is, not (a text or a list of texts), contains (part of the text), has (a list field holds it), before, after "
+    "(that day included; today, today+30), exists, missing",
+    "every_kind_has": list(COMMON),
+    "good_to_know": "All conditions must hold. The same person or company may be one record in each workspace. An inferred "
+    "link is a likely one: say so. Read not_recorded before you say that nothing is there.",
+}
+
+
+def _kind(records, kind):
+    fields = {}
+    for field in _fields(kind):
+        held = [r[field] for r in records if field in r]
+        fields[field] = {"recorded": len(held)}
+        if field in VALUED:
+            fields[field]["values"] = [v for v, _ in Counter(v for h in held for v in _list(h)).most_common(12)]
+    return {"count": dict(Counter(r["ws"] for r in records)), "fields": fields}
+
+
+def brain_map(host, caller):
+    scope = _scope(host, caller)
+    today = host.today()
+    graph = _graph(host, caller, scope)
+    fresh = {"as_of": graph.as_of(today), "newest_by_source": graph.fresh(today), "part_not_loaded": graph.missing}
+    answer = {
+        "status": "ok",
+        "read_first": 'Before you rank, choose or advise, open brain_read "saturn" (his judgment rules) and "goals" '
+        '(his vision and this quarter). "memory:<what>" holds his corrections.',
+        "workspaces": sorted(scope),
+        "kinds": {kind: _kind(records, kind) for kind, records in graph.kinds.items()},
+        "links": {
+            name: {"joins": text, "count": sum(key[0] == name for key in graph.links)} for name, text in c.LINKS.items()
+        },
+        "freshness": fresh,
+        "how_to_ask": {**FORM, "examples": EXAMPLES},
+        "refs": dict(c.REFS),
+    }
+    _scope(host, caller, scope)
+    return answer

@@ -6,6 +6,20 @@ from datetime import date
 from pathlib import Path
 
 
+_MODULES = (
+    "lifeos",
+    "lifeos.platform",
+    "lifeos.platform.gate",
+    "lifeos.platform.gate.mcp_access",
+    "lifeos.platform.graph",
+    "lifeos.platform.graph.graph_index",
+    "lifeos.platform.graph.graph_life_key",
+    "lifeos.platform.graph.graph_workspace",
+    "lifeos.platform.graph.graph_workspace_read",
+)
+_PREVIOUS = {name: sys.modules.get(name) for name in _MODULES}
+
+
 def module(name, **values):
     found = types.ModuleType(name)
     found.__dict__.update(values)
@@ -40,6 +54,11 @@ SOURCE = Path(__file__).parents[1] / "gateway/files/lifeos/platform/graph/graph_
 spec = importlib.util.spec_from_file_location("proactive_overlay", SOURCE)
 proactive = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(proactive)
+for name, previous in _PREVIOUS.items():
+    if previous is None:
+        sys.modules.pop(name, None)
+    else:
+        sys.modules[name] = previous
 
 TODAY = date(2026, 12, 29)
 WS = "Personal"

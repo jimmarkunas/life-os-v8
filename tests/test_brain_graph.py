@@ -199,6 +199,17 @@ class Graph(unittest.TestCase):
         self.assertEqual([(r["key"], r["group_count"], r["groups"][0]["basis"]) for r in bridge], [("kl", 2, "inferred")])
         self.assertEqual({r["key"]: r["links"] for r in people}, {"p": 2, "q": 1, "r": 2, "s": 1})
 
+    def test_a_path_from_a_company_that_is_only_likely_the_same_is_inferred(self):
+        likely, sure, fin = f"{P}/Company:k", f"{P}/Company:kl", f"{P}/Industry:fin"
+        rows = [rec(P, "Company", "kl", "Kitely Analytics Limited", V8, markets=["North"]), rec(P, "Company", "k", "Kitely"), rec(P, "Industry", "fin", "Fintech", V8)]
+        with mock.patch(f"{__name__}.RECORDS", rows), mock.patch(f"{__name__}.LINKS", [link("IN_INDUSTRY", sure, fin, V8)]):
+            for start, end, basis, unsure in ((likely, fin, "inferred", "from"), (fin, likely, "inferred", "to"), (sure, fin, "confirmed", None)):
+                got = self.ask(analyze="path", **{"from": start, "to": end})
+                self.assertEqual(got["rows"][0]["via"][0]["basis"], basis)
+                note = f"the company given as {unsure} is only likely the same as the one shown"
+                self.assertEqual([n for n in got["not_recorded"] if "only likely" in n], [note] * bool(unsure))
+            self.assertIn("both ids are likely the same company under two names", self.ask(analyze="path", **{"from": likely, "to": sure})["not_recorded"])
+
     def test_a_hidden_workspace_changes_no_number_and_no_path(self):
         ann, sec = f"{P}/Person:ann", f"{T}/Person:sec"
         asks = [{"kind": k, "analyze": a} for a in ("hubs", "bridges", "alone") for k in ("Person", "Company", "Goal")]

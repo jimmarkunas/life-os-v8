@@ -506,16 +506,21 @@ def _path(net, ask, notes):
     if lost:
         notes.append(f"no record has the id given as {' and '.join(lost)}: take ids from another brain_find answer")
         return []
-    (start, _), (end, _) = net.one(ask["from"]), net.one(ask["to"])
+    (start, sure), (end, certain) = net.one(ask["from"]), net.one(ask["to"])
+    likely = [name for name, known in (("from", sure), ("to", certain)) if not known]
+    notes += [f"the company given as {name} is only likely the same as the one shown" for name in likely]
     ids, ways = net.chain(start, end) if start != end else ([start], 1)
     if start == end:
-        notes.append("both ids are the same company under two names")
+        notes.append(f"both ids are {'likely ' * bool(likely)}the same company under two names")
     elif not ids:
         notes.append(f"no chain of at most {c.MAX_DEPTH} links is recorded; that is not proof that there is none")
         if net.records[start]["ws"] != net.records[end]["ws"]:
             notes.append("the two records are in different workspaces, and no link joins two workspaces")
         return []
     links = [net.best(here, [there])[1:] for here, there in zip(ids, ids[1:])]
+    for name in likely if links else ():
+        at = 0 if name == "from" else -1
+        links[at] = (*links[at][:2], {**links[at][2], "basis": "inferred"})
     row = dict(net.records[ids[-1]])
     for rid, (name, way, link) in zip(ids[-2::-1], links[::-1]):
         row = {**net.records[rid], "via": [{**_via(name, way, link), "record": row}]}

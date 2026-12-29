@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -138,7 +139,7 @@ class Client:
                 if not again or attempt == tries - 1:
                     raise NotionError(f"http_{error.code}") from None
                 time.sleep(min(30.0, float(error.headers.get("Retry-After") or 2 ** attempt)))
-            except (urllib.error.URLError, TimeoutError, ValueError):
+            except (http.client.HTTPException, OSError, ValueError):  # dropped, reset, cut short, timed out
                 if method != "GET" or attempt == tries - 1:
                     raise NotionError("network") from None
         raise NotionError("network")
@@ -248,7 +249,7 @@ def candidates(manifest: dict, policy: dict, held: set) -> tuple[list, dict]:
         if len(same) < 2:
             continue
         same = [p for p in same if "duplicate_title" not in accepted.get(p, ())]
-        bad = [p for p in same if never & {p, *_ancestors(p, parents)} or pages[p].get("findings")]
+        bad = [p for p in same if never & {p, *_ancestors(p, parents)} or pages[p].get("findings") or pages[p].get("ok") is False]
         if bad or len(same) < 2:
             skip("duplicate_partly_held", len(same))
         else:
@@ -330,13 +331,19 @@ def _text(block: dict) -> str:
     return "".join(str(p.get("plain_text") or "") for p in _parts(block))
 
 
+def _line(b: dict) -> list:
+    """What a reader sees of one block: kind, words and tick."""
+    return [b.get("type"), _text(b), bool((b.get(b.get("type")) or {}).get("checked"))]
+
+
 def _lines(trees: list) -> list:
-    """What a reader sees, block by block: kind, words and tick."""
-    out = []
-    for b in _walk(trees):
-        kind = b.get("type")
-        out.append([kind, _text(b), bool((b.get(kind) or {}).get("checked"))])
-    return out
+    return [_line(b) for b in _walk(trees)]
+
+
+def _same(originals: list, copies: list) -> bool:
+    """Each block paired with its copy by position at every nesting level: same kind, words, tick and blocks under it."""
+    return len(originals) == len(copies) and all(
+        _line(a["block"]) == _line(b["block"]) and _same(a["kids"], b["kids"]) for a, b in zip(originals, copies))
 
 
 def _target(part: dict) -> str:
@@ -597,6 +604,17 @@ def _append(client: Client, parent: str, trees: list) -> None:
                 _append(client, new["id"], tree["kids"])
 
 
+def _quiet(client: Client, method: str, path: str, body: dict) -> bool:
+    """One put-back step. It is safe to repeat, so it is tried three times, and a failure does not stop the others."""
+    for _ in range(3):
+        try:
+            client.call(method, path, body, tries=2)
+            return True
+        except NotionError:
+            continue
+    return False
+
+
 def _split_apply(client: Client, plan: dict) -> str:
     pid, made, gone = plan["pages"][0], [], []
     try:
@@ -604,25 +622,67 @@ def _split_apply(client: Client, plan: dict) -> str:
             child = client.call("POST", "/pages", {"parent": {"page_id": pid}, "properties": {"title": {"title": [{"type": "text", "text": {"content": part["title"]}}]}}}, tries=1)
             made.append(child["id"])
             _append(client, child["id"], part["trees"])
-            if _lines(read_tree(client, child["id"])) != _lines(part["trees"]):
+            if not _same(part["trees"], read_tree(client, child["id"])):
                 raise NotionError("copy_differs")
+        mine = {_id(m) for m in made}
+        if _canon(_shape([t for t in read_tree(client, pid) if _id(t["block"]["id"]) not in mine])) != _canon(_shape(plan["trees"])):
+            return _put_back(client, plan, made, [], changed=True)  # someone edited it while it was copied: theirs stays
         for tree in plan["trees"]:
+            gone.append(tree["block"]["id"])  # before the call: a reply lost on the way may follow a done delete
             client.call("DELETE", f"/blocks/{_id(tree['block']['id'])}", tries=1)
-            gone.append(tree["block"]["id"])
         after = read_tree(client, pid)
         index = [((t["block"].get("child_page") or {}).get("title"), _id(t["block"]["id"])) for t in after]
         if index != [(p["title"], _id(i)) for p, i in zip(plan["parts"], made)]:
             raise NotionError("index_differs")
-        if [line for i in made for line in _lines(read_tree(client, i))] != _lines(plan["trees"]):
+        if not _same(plan["trees"], [t for i in made for t in read_tree(client, i)]):
             raise NotionError("text_differs")
         return "split"
-    except (NotionError, Skip, KeyError):
-        for block in gone:
-            client.call("PATCH", f"/blocks/{_id(block)}", {"in_trash": False}, tries=1)
-        for child in made:
-            client.call("PATCH", f"/pages/{_id(child)}", {"in_trash": True}, tries=1)
-        back = _lines(read_tree(client, pid)) == _lines(plan["trees"])
-        return "put_back" if back else "put_back_unverified"
+    except Exception:  # noqa: BLE001 - any failure puts the page back
+        return _put_back(client, plan, made, gone)
+
+
+def _put_back(client: Client, plan: dict, made: list, gone: list, changed: bool = False) -> str:
+    pid, ok = plan["pages"][0], True
+    for block in gone:
+        ok = _quiet(client, "PATCH", f"/blocks/{_id(block)}", {"in_trash": False}) and ok
+    try:  # a subpage made just before a lost reply has no id here: it is found by its title
+        known = {_id(i) for i in made} | {_id(t["block"]["id"]) for t in plan["trees"]}
+        titles = {p["title"] for p in plan["parts"]}
+        made = made + [t["block"]["id"] for t in read_tree(client, pid) if t["block"].get("type") == "child_page"
+                       and _id(t["block"]["id"]) not in known and (t["block"].get("child_page") or {}).get("title") in titles]
+    except (NotionError, Skip):
+        ok = False
+    for child in made:
+        ok = _quiet(client, "PATCH", f"/pages/{_id(child)}", {"in_trash": True}) and ok
+    if changed:
+        return "page_changed_while_staging" if ok else "put_back_unverified"
+    return "put_back" if ok and _restore_order(client, plan) else "put_back_unverified"
+
+
+def _restore_order(client: Client, plan: dict) -> bool:
+    """True only when the page reads exactly as before. Notion may put an un-trashed block at the end of the page: then
+    every block from the first one out of place on is trashed and un-trashed again in the old order, so each lands last
+    in turn and keeps its id."""
+    pid, want = plan["pages"][0], [_id(t["block"]["id"]) for t in plan["trees"]]
+    try:
+        for attempt in range(2):
+            live = read_tree(client, pid)
+            ids = [_id(t["block"]["id"]) for t in live]
+            if ids == want:
+                return _same(plan["trees"], live)
+            if attempt or sorted(ids) != sorted(want):
+                return False
+            first = next(n for n, (a, b) in enumerate(zip(ids, want)) if a != b)
+            for block in want[first:]:
+                try:
+                    client.call("DELETE", f"/blocks/{block}", tries=1)
+                except NotionError:
+                    pass  # un-trashed below either way
+            if not all([_quiet(client, "PATCH", f"/blocks/{block}", {"in_trash": False}) for block in want[first:]]):
+                return False
+    except (NotionError, Skip):
+        return False
+    return False
 
 
 def _change(client: Client, plan: dict) -> str:
@@ -635,18 +695,17 @@ def _change(client: Client, plan: dict) -> str:
     done = []
     try:
         for edit in plan["edits"]:
+            done.append(edit)  # before the call: a reply lost on the way may follow a done edit
             client.call("PATCH", f"/blocks/{_id(edit['block'])}", {edit["kind"]: {edit["field"]: edit["new"]}}, tries=1)
-            done.append(edit)
         for edit in plan["edits"]:  # read back: each block now shows the planned words and links
             block = client.call("GET", f"/blocks/{_id(edit['block'])}") or {}
             want = [p for item in edit["new"] for p in (item if isinstance(item, list) else [item])]
             if _said(_parts(block)) != _said(want):
                 raise NotionError("read_back_differs")
         return plan["action"] + "ed"
-    except NotionError:
-        for edit in done:
-            client.call("PATCH", f"/blocks/{_id(edit['block'])}", {edit["kind"]: {edit["field"]: edit["old"]}}, tries=1)
-        return "put_back"
+    except Exception:  # noqa: BLE001 - any failure puts the words back
+        back = [_quiet(client, "PATCH", f"/blocks/{_id(e['block'])}", {e["kind"]: {e["field"]: e["old"]}}) for e in done]
+        return "put_back" if all(back) else "put_back_unverified"
 
 
 def _backup(folder: str, plan: dict) -> str:

@@ -3,8 +3,10 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import http.client
 import tempfile
 import unittest
+from unittest import mock
 
 from notion import fixer
 
@@ -28,6 +30,7 @@ class FakeNotion:
 
     def __init__(self, pages, kids):
         self.pages, self.kids, self.calls, self.writes, self.next, self.mangle = pages, kids, 0, [], 1000, False
+        self.trash, self.hook, self.drop = {}, None, None  # drop: (method, nth) whose reply is lost after it is done
 
     def _made(self, payload):
         self.next += 1
@@ -47,9 +50,14 @@ class FakeNotion:
 
     def call(self, method, path, body=None, tries=4):
         self.calls += 1
-        parts = path.split("?")[0].strip("/").split("/")
         if method != "GET":
             self.writes.append(method)
+        out = copy.deepcopy(self._do(method, path.split("?")[0].strip("/").split("/"), body))  # JSON, as Notion sends
+        if self.drop == (method, self.writes.count(method)):
+            raise fixer.NotionError("network")
+        return out
+
+    def _do(self, method, parts, body):
         if parts[0] == "comments":
             return {"results": []}
         if method == "GET" and parts[0] == "pages":
@@ -66,14 +74,22 @@ class FakeNotion:
             title = body["properties"]["title"]["title"][0]["text"]["content"]
             self.kids.setdefault(body["parent"]["page_id"], []).append(
                 {"id": child, "type": "child_page", "has_children": True, "child_page": {"title": title}})
+            hook, self.hook = self.hook, None
+            if hook:
+                hook(self)
             return {"id": child}
         if parts[-1] == "children":
             made = [self._made(p) for p in body["children"]]
             self.kids.setdefault(parts[1], []).extend(made)
             return {"results": made}
         if method == "DELETE":
-            parent, n, _ = self._find(parts[1])
-            del self.kids[parent][n]
+            parent, n, b = self._find(parts[1])
+            self.trash[b["id"]] = (parent, self.kids[parent].pop(n))
+            return {}
+        if "in_trash" in body and parts[0] == "blocks":  # Notion may put a restored block last
+            if parts[1] in self.trash:
+                parent, b = self.trash.pop(parts[1])
+                self.kids[parent].append(b)
             return {}
         if parts[0] == "pages":  # a split's own new page trashed on put-back
             parent, n, _ = self._find(parts[1])
@@ -185,6 +201,34 @@ class FixerTests(unittest.TestCase):
         manifest, policy, fake = world()
         summary = self.run_fixer(fake, manifest, policy, True, **on)
         self.assertEqual((summary["changed"], fake.writes), ({}, []))
+
+
+    def test_an_edit_while_copying_stays_and_a_lost_reply_puts_the_page_back_in_order(self):
+        on = {fixer.SWITCH: "on", "NOTION_FIXER_BACKUP_DIR": self.backups}
+        manifest, policy, fake = world()
+        fake.hook = lambda f: f.kids[ident(2)][1]["paragraph"]["rich_text"].append(text(" and more"))
+        summary = self.run_fixer(fake, manifest, policy, True, **on)
+        self.assertEqual(summary["changed"].get("page_changed_while_staging"), 1)
+        self.assertEqual([fixer._text(b) for b in fake.kids[ident(2)]], ["One", "first and more", "Two", "second"])
+        os.remove(self.env["NOTION_FIXER_STATE"])
+        manifest, policy, fake = world()
+        before = [b["id"] for b in fake.kids[ident(2)]]
+        fake.drop = ("DELETE", 2)
+        summary = self.run_fixer(fake, manifest, policy, True, **on)
+        self.assertEqual(summary["changed"].get("put_back"), 1)
+        self.assertEqual([b["id"] for b in fake.kids[ident(2)]], before)
+
+    def test_a_dropped_connection_is_a_notion_error_and_a_write_is_sent_once(self):
+        client = fixer.Client("t")
+        cut = mock.MagicMock()
+        cut.__enter__.return_value.read.side_effect = http.client.IncompleteRead(b"")
+        for failure in ({"side_effect": http.client.RemoteDisconnected()}, {"return_value": cut}):
+            for method, sent in (("GET", 2), ("PATCH", 1)):
+                with mock.patch.object(fixer.urllib.request, "urlopen", **failure) as opened, \
+                        mock.patch.object(fixer.time, "sleep"):
+                    with self.assertRaises(fixer.NotionError):
+                        client.call(method, "/pages/x", None if method == "GET" else {}, tries=2)
+                    self.assertEqual(opened.call_count, sent)
 
 
 if __name__ == "__main__":

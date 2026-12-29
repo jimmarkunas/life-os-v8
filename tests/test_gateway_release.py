@@ -1,0 +1,68 @@
+"""gateway/release.py: V8's files win over the frozen ones, a changed or strange file stops the release, verify finds each difference."""
+
+import hashlib
+import io
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from gateway import release as r
+
+OLD = "a" * 40
+
+
+def line(path, data):
+    return f"{hashlib.sha256(data).hexdigest()}  {path}"
+
+
+class Release(unittest.TestCase):
+    def setUp(self):
+        self.text = "\n".join(["# made up", OLD, line("lifeos/one.py", b"one"), line("bin/run", b"run"), line("lifeos/two.py", b"two")])
+        self.tree = {"brain/server.py": b"brain", "gateway/files/lifeos/two.py": b"new two", "gateway/base.txt": self.text.encode()}
+        self.web = {"lifeos/one.py": b"one", "deploy/buzz-mcp/run": b"run"}
+        self.enterContext(mock.patch.object(r, "git", self.git))
+
+    def git(self, verb, *args):
+        return "\n".join(n for n in self.tree if n != "gateway/base.txt").encode() if verb == "ls-tree" else self.tree[args[0].split(":")[1]]
+
+    def open(self, url, timeout):
+        return io.BytesIO(self.web[url.split(OLD + "/")[1]])
+
+    def test_v8_files_win_and_the_rest_is_the_frozen_version(self):
+        got = r.release("c", self.open)
+        self.assertEqual(got, {"lifeos/one.py": b"one", "bin/run": b"run", "lifeos/two.py": b"new two", "vendor/brain/server.py": b"brain"})
+
+    def test_a_changed_frozen_file_or_a_strange_line_stops_the_release(self):
+        self.web["lifeos/one.py"] = b"other"
+        with self.assertRaises(SystemExit):
+            r.release("c", self.open)
+        for bad in (line("../etc/x", b""), "zz  lifeos/x.py"):
+            with self.assertRaises(SystemExit):
+                r.base(f"{OLD}\n{bad}")
+
+    def test_verify_names_each_difference(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (folder / "a").write_bytes(b"1")
+        with mock.patch("builtins.print"):
+            self.assertEqual((r.verify("c", folder, {"a": b"1"}), r.verify("c", folder, {"a": b"2"}), r.verify("c", folder, {"b": b"1"})), (0, 1, 1))
+
+    def test_verify_names_a_link_a_planted_cache_and_a_tool_that_cannot_run(self):
+        for plant in ("link", "cache", "mode"):
+            folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            (folder / "bin").mkdir()
+            (folder / "bin/run").write_bytes(b"1")
+            (folder / "bin/run").chmod(0o600 if plant == "mode" else 0o755)
+            if plant == "link":
+                (folder / "linked").symlink_to(tempfile.gettempdir())
+                (folder / "bin/ghost").symlink_to("nowhere")
+            if plant == "cache":
+                (folder / "__pycache__").mkdir()
+                (folder / "__pycache__/a.pyc").write_bytes(b"x")
+            with mock.patch("builtins.print"):
+                self.assertEqual(r.verify("c", folder, {"bin/run": b"1"}), 1, plant)
+
+    def test_the_real_list_is_well_formed(self):
+        _, files = r.base((r.ROOT / "gateway/base.txt").read_text())
+        self.assertIn("lifeos/buzz/mcp.py", files)
+        self.assertFalse([p for p in files if p.startswith("vendor/brain/")])

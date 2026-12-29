@@ -7,9 +7,11 @@ description: Puts a new version of the Edge Gateway live on Oracle, or puts the 
 
 A routine release needs no yes from Jim when it meets "Gateway release" in section 5 of life-os-v7 `docs/life-os-development-policy.md`. Any other release needs his yes for this exact version, quoted on the ticket; without it, stop. Needs a coding agent with Oracle login; any other assistant hands the task to one through the Edge Gateway.
 
-1. Release the commit the ticket names, never simply the newest `main` of life-os-v7. If the ticket names none, stop.
+The gateway is released from life-os-v8 only (Jim, Dec 29 2026). life-os-v7 is frozen: never change it, not even a version line. What is still V7 code comes from `gateway/base.txt`, by commit and sha256.
+
+1. Release the commit of life-os-v8 the ticket names, never simply the newest `main`. If the ticket names none, stop.
 2. Note the version that is live now. It is the way back. If it holds work that your commit lacks, stop and ask that ticket's owner.
-3. Follow `Reproducible release from one commit (current procedure)` in `docs/buzz-remote-mcp-deploy.md` of that commit. Go on only with 0 differences and a clean dry load.
+3. Build and check with `python3 gateway/release.py build <commit> <out.tgz>` and `verify <commit> <dir>` of life-os-v8. Install as `Reproducible release from one commit (current procedure)` in the frozen life-os-v7 `docs/buzz-remote-mcp-deploy.md` says, with these two in place of `tools/buzz_release.py`; verify the folder before its first start, because Python then adds its own `__pycache__`; the release folder is named after the V8 commit. The four-hour refresh takes its brain with `python3 gateway/release.py brain <commit> <refresh release>`. Go on only with 0 differences and a clean dry load.
 4. After the restart wait five seconds. Unless the service is active and answers 401, put the old version back at once.
 5. Run `sh tools/hermes_relist.sh --check`. Only if the release changed the list of tools, run it without `--check`: that restarts Hermes, so Jim's yes must cover it.
 6. The Edge Gateway drops for a few seconds, so finish everything before you answer.

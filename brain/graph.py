@@ -465,7 +465,9 @@ def brain_map(host, caller):
     answer = {
         "status": "ok",
         "read_first": 'Before you rank, choose or advise, open brain_read "saturn" (his judgment rules) and "goals" '
-        '(his vision and this quarter). "memory:<what>" holds his corrections.',
+        '(his vision and this quarter). "memory:<what>" holds his corrections. '
+        "Answer every part of his question with all that you found, each with source and date: the whole list when he asks "
+        "which, who or what; his own role, the rule with its exceptions, the state and the date when the source has them.",
         "workspaces": sorted(scope),
         "kinds": {kind: _kind(records, kind) for kind, records in graph.kinds.items()},
         "links": {

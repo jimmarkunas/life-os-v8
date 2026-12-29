@@ -122,6 +122,9 @@ MAX_DEPTH, MAX_ROWS = 5, 100
 #            "edited", "score" (0 to 1, by meaning)}
 # brain_read answer: {"status": "ok", "ref", "source", "ws", "title", "edited", "text" (at most 12,000), "part", "parts",
 #            "children"?: [{"ref", "title", "status"?, "due"?}]}
+# brain_read opens a notion:, drive: or jira: ref only when it is known: held in a text index, named in the source list (or
+# below a page of it), or the source of a graph record the caller may see. Any other id is UNKNOWN_REF: the same logins can
+# reach pages about health, money and keys, and those must stay closed.
 REFS = {
     "notion:<page id>": "a page with all its text, table rows and the list of pages below it",
     "drive:<file id>": "a file",

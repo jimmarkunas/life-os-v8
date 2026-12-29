@@ -12,7 +12,7 @@ PAGE = 1000  # rows of one read
 SHOWN = 150  # linked records in one answer, shared by its rows: one row with all of them must fit server.MAX_REPLY
 MAX_QUERY = 20000  # characters
 COMMON = ("id", "kind", "ws", "key", "name", "source", "source_version")
-DATES = ("due", "day", "decided")
+DATES = ("due", "day", "decided", "connected_on")
 LISTS = frozenset(f[:-2] for fields in c.FIELDS.values() for f in fields if f.endswith("[]"))
 VALUED = ("status", "search_tier", "visa_route", "markets", "owed", "due_basis", "quarter", "claimed")  # listed in the map
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -137,6 +137,7 @@ class _Graph:
                 for key, row in theirs.items():
                     mine[key] = {**mine.get(key, {}), **row}
         self.kinds = {kind: [] for kind in c.KINDS}
+        self.records = {i: r for i, r in self.records.items() if r["kind"] != "Person" or r.get("name")}  # see people.py
         for record in self.records.values():
             self.kinds[record["kind"]].append(record)
         self.links = {k: v for k, v in self.links.items() if k[1] in self.records and k[2] in self.records}
@@ -382,7 +383,7 @@ def _row(graph, node, rid, today, room):
 
 
 def _order(record):  # by date when it has one, then by name
-    return next((record[f] for f in DATES if f in record), "~"), _fold(record.get("name", "~")), record["id"]
+    return next((record[f] for f in DATES[:3] if f in record), "~"), _fold(record.get("name", "~")), record["id"]
 
 
 def brain_find(host, caller, query):
@@ -443,7 +444,8 @@ FORM = {
     "(that day included; today, today+30), exists, missing",
     "every_kind_has": list(COMMON),
     "good_to_know": "All conditions must hold. The same person or company may be one record in each workspace. An inferred "
-    "link is a likely one: say so. Read not_recorded before you say that nothing is there.",
+    "link is a likely one: say so. A person's job_title and connected_on (the day they connected with Jim on LinkedIn) are from "
+    "his LinkedIn export, as of source_version; how they met is not recorded. Read not_recorded before you say that nothing is there.",
 }
 
 

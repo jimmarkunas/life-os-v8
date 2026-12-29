@@ -3,6 +3,7 @@
 WHO DOES WHAT
   graph.py   brain_map and brain_find          text.py    brain_search and brain_read
   load.py    companies, TGP and Bytalos        career.py  resumes, CVs and matrices
+  people.py  job title and connected day, from the LinkedIn export
   server.py  registers the four tools with the gateway through `Host`
 
 RULES FOR ALL
@@ -13,8 +14,8 @@ RULES FOR ALL
 - Every fact carries `source`, a date and `ws`. What is not known is said, never filled in.
 - Refuse with `Refused(code)`, a fixed word from CODES. Never put a value, name or provider message in an error or a log.
 - Public repository: no real names, titles, ids, addresses or test questions in code, tests, commits or PRs.
-- Standard library only. `brain/` never imports lifeos; the gateway hands it a `Host`. (load.py and career.py run in the
-  refresh job on Oracle, where the lifeos package is installed; only those two may import it, inside functions.)
+- Standard library only. `brain/` never imports lifeos; the gateway hands it a `Host`. (load.py, career.py and people.py run in
+  the refresh job on Oracle, where the lifeos package is installed; only those may import it, inside functions.)
 """
 
 from __future__ import annotations
@@ -42,6 +43,7 @@ FIELDS = {
     "Goal": ("quarter",),
     "Commitment": ("status", "due", "owed", "due_basis", "ticket"),
     "Meeting": ("day",),
+    "Person": ("job_title", "connected_on"),  # both of the LinkedIn export; the day they connected there, not how they met
     "Decision": ("decided", "status"),
     "Skill": ("claimed",),  # "yes" when Jim's own Skills & Tools page lists it
     "Experience": ("dates", "scale"),

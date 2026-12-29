@@ -91,6 +91,15 @@ class Graph(unittest.TestCase):
             got = self.ask(kind="Person", links=[{"link": "WORKS_AT", "dir": "out", "to": {"kind": "Company", "where": [["markets", "has", "North"]]}}])
         self.assertEqual({r["key"]: r["via"][0]["basis"] for r in got["rows"]}, {"ann": "inferred", "k": "inferred", "m": "confirmed"})
 
+    def test_a_person_shows_title_and_day_of_the_export_and_nobody_new_appears(self):
+        more = {"job_title": "Sailor at Acme Boats", "connected_on": "2024-03-01", "source": "linkedin:export"}
+        rows = [{k: v for k, v in rec(P, "Person", key, "", V8, **more).items() if k != "name"} for key in ("ann", "left-out")]
+        with mock.patch(f"{__name__}.RECORDS", RECORDS + rows):
+            got = self.ask(kind="Company", where=[["name", "is", "Acme Boats"]], links=[{"link": "WORKS_AT", "dir": "in", "to": {"kind": "Person"}}])
+            self.assertEqual(self.ask(kind="Person", where=[["connected_on", "before", "2025-01-01"]])["total"], 1)
+        shown = got["rows"][0]["via"][0]["record"]
+        self.assertEqual(({k: shown[k] for k in more}, shown["name"]), (more, "Ann Example"))
+
     def test_another_workspace_leaves_no_trace(self):
         host = Host(P, B, T)
         self.assertEqual(self.ask(host, kind="Person")["total"], 4)

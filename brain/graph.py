@@ -92,6 +92,41 @@ def _read(host, area, ws, check):
     return records, links
 
 
+_LEGAL = re.compile(r"[\s,.]+(?:ltd|limited|plc|llp|llc|inc|corp|corporation|gmbh|pte|co)\.?$", re.IGNORECASE)
+_TRADES = re.compile(r"\(?\bt/a\s+([^()]+)\)?", re.IGNORECASE)  # other text in brackets may be a place: "(UK)"
+_WIDE = {"analytics", "technologies", "technology", "tech", "labs", "software", "solutions", "platforms", "systems", "global",
+         "group", "holdings", "uk"}  # fmt: skip
+
+
+def _brands(name):
+    """The names one company goes by: without its legal form, and its trading name ("Made Up Limited T/A Kite")."""
+    traded = _TRADES.findall(name)
+    found = []
+    for one in (_TRADES.sub("", name), *traded):
+        while one != (one := _LEGAL.sub("", one.strip())):
+            pass
+        found.append(" ".join(one.casefold().split()))
+    return [f for f in found if f]
+
+
+def _namesakes(companies):
+    """[(company of the target list, the same company under another name, sure)]: a contact's employer is written "Kite" where
+    the list has "Kite Analytics Limited". Not sure: only wide words differ, and no other company starts with that word."""
+    known, first = {}, {}
+    for r in companies:
+        for brand in _brands(r.get("name", "")):
+            known.setdefault((r["ws"], brand), []).append(r["id"])
+        first.setdefault((r["ws"], r.get("name", "").casefold().split(" ")[0]), set()).add(r["id"])
+    for r in (r for r in companies if any(r.get(f) for f in ("visa_route", "search_tier", "markets"))):
+        for brand in _brands(r.get("name", "")):
+            yield from ((r["id"], other, True) for other in known[r["ws"], brand] if other != r["id"])
+            word, *rest = brand.split(" ")
+            if rest and set(rest) <= _WIDE and len(word) > 4:
+                others = [o for o in known.get((r["ws"], word), ()) if o != r["id"]]
+                if len(first[r["ws"], word] - {r["id"], *others}) == 0:
+                    yield from ((r["id"], other, False) for other in others)
+
+
 class _Graph:
     """The caller's workspaces, both areas made one: a record held twice keeps all its fields, and V8's value wins."""
 
@@ -105,6 +140,10 @@ class _Graph:
         for record in self.records.values():
             self.kinds[record["kind"]].append(record)
         self.links = {k: v for k, v in self.links.items() if k[1] in self.records and k[2] in self.records}
+        for target, other, sure in list(_namesakes(self.kinds["Company"])):  # who works at the one works at the other
+            for (name, src, dst, *rest), link in list(self.links.items()):
+                if dst == other and self.records[src]["kind"] == "Person":
+                    self.links.setdefault((name, src, target, *rest), link if sure else {**link, "basis": "inferred"})
         for (name, src, dst, *_), link in self.links.items():
             self.near.setdefault((name, "out", src), []).append((dst, link))
             self.near.setdefault((name, "in", dst), []).append((src, link))
@@ -247,7 +286,8 @@ def _parse(text, today):
     sort = raw.get("sort", ["name", "asc"])
     if not isinstance(sort, list) or len(sort) != 2:
         _bad("query.sort", ("[field, asc or desc]",))
-    _one_of(sort[0], fields, "query.sort", "UNKNOWN_FIELD")
+    linked = any(not step["none"] for step in node["links"])
+    _one_of(sort[0], (*fields, *(("links",) if linked else ())), "query.sort", "UNKNOWN_FIELD")
     _one_of(sort[1], ("asc", "desc"), "query.sort")
     if "by" in raw:
         _one_of(raw["by"], fields, "query.by", "UNKNOWN_FIELD")
@@ -354,13 +394,19 @@ def brain_find(host, caller, query):
     _gaps(graph, ask, ids, today, notes)
     field, way = ask["sort"]
     found = sorted((graph.records[i] for i in ids), key=_order)
-    known = sorted((r for r in found if field in r), key=lambda r: _fold(r[field]), reverse=way == "desc")
+    if field == "links":  # by how many different records the first link leads to
+        step = next(s for s in ask["links"] if not s["none"])
+        found = [{**r, "links": len({o for o, _ in graph.around(step, r["id"])} & step["to"]["ids"])} for r in found]
+    ways = {r["id"]: r["links"] for r in found if "links" in r}
+    known = sorted((r for r in found if field in r), key=lambda r: r[field] if field == "links" else _fold(r[field]), reverse=way == "desc")
     found = known + [r for r in found if field not in r]  # without the field: last, both ways
     answer = {"status": "ok" if found else "empty", "total": len(found), "rows": []}
     if found and not ask["count"]:
         shown = found[: ask["limit"]]
         rooms = [[max(5, SHOWN // len(shown)), 0] for _ in shown]
         answer["rows"] = [_row(graph, ask, r["id"], today, room) for r, room in zip(shown, rooms)]
+        for row in (r for r in answer["rows"] if r["id"] in ways):
+            row["links"] = ways[row["id"]]
         if any(cut for _, cut in rooms):
             notes.append(f"{sum(cut for _, cut in rooms)} links are left out for length: ask for fewer records")
     if ask["by"]:
@@ -383,11 +429,13 @@ EXAMPLES = {
     "Tasks of the goal Learn to Sail due in the next 30 days, first due first": '{"kind": "Task", "where": [["due", '
     '"after", "today"], ["due", "before", "today+30"]], "links": [{"link": "PART_OF", "dir": "out", "to": {"kind": '
     '"Goal", "where": [["name", "is", "Learn to Sail"]]}}], "sort": ["due", "asc"]}',
+    "Companies where I know the most people": '{"kind": "Company", "links": [{"link": "WORKS_AT", "dir": "in", "to": '
+    '{"kind": "Person"}}], "sort": ["links", "desc"], "limit": 10}',
     "How many skills have no experience that shows them, by claimed": '{"kind": "Skill", "links": [{"link": '
     '"DEMONSTRATES", "dir": "in", "none": true, "to": {"kind": "Experience"}}], "count": true, "by": "claimed"}',
 }
 FORM = {
-    "node": '{"kind", "where": [[field, op, value]], "links": [LINK]}; at the top also "sort": [field, "asc" or "desc"], '
+    "node": '{"kind", "where": [[field, op, value]], "links": [LINK]}; at the top also "sort": [field, "asc" or "desc"] ("links" as the field: by how many records the first link leads to), '
     f'"limit": 1 to {c.MAX_ROWS} (25), "count": true for numbers only, "by": field to count per value',
     "link": '{"link", "dir": "out" or "in", "to": a node, "none": true when there must be no such link}; '
     f"up to {c.MAX_DEPTH} links deep",

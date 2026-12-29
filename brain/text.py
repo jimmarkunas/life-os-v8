@@ -441,16 +441,14 @@ def _v7(host, query, allowed, n):
         parents, rows, marked = _v7_rows(host, db)
         shown = {}
         rows = [r for r in rows if shown.setdefault(r[1], _owner(parents, marked, r[1], held))[0] == "v7"]
-        found, seen, spaces = [], set(), {}
+        named = "SELECT p.page FROM words w JOIN passage p ON p.id = w.rowid WHERE words MATCH 'tgp'"  # as brain_read decides
+        tgp = {page for (page,) in db.execute(named)}
+        rows = [r for r in rows if ("TGP" if r[1] in tgp else V7_WS) in allowed]  # before the best are picked
+        found, seen = [], set()
         for score, (ident, page, _) in _best(rows, query, n, 2):
             words = db.execute("SELECT title, heading FROM words WHERE rowid = ?", (ident,)).fetchone()
             if not words or (page, words[1]) in seen or len(found) >= n:
                 continue  # a row V7 is writing now is skipped
-            if page not in spaces:  # as brain_read decides: a page whose text names TGP is TGP, V7's file says nothing of it
-                said = db.execute("SELECT w.title, w.heading, w.text FROM passage p JOIN words w ON w.rowid = p.id WHERE p.page = ?", (page,))
-                spaces[page] = sources.workspace(None, *(x for r in said for x in r), default=V7_WS)
-            if spaces[page] not in allowed:
-                continue
             seen.add((page, words[1]))
             pieces = db.execute(
                 "SELECT p.id, w.text FROM passage p JOIN words w ON w.rowid = p.id WHERE p.page = ? AND w.heading = ? ORDER BY p.id",
@@ -459,7 +457,7 @@ def _v7(host, query, allowed, n):
             at = next(k for k, (i, _) in enumerate(pieces) if i == ident)
             edited = (db.execute("SELECT edited FROM page WHERE id = ?", (page,)).fetchone() or ("",))[0]
             shown_text = _window([t for _, t in pieces], at)
-            found.append(_passage(f"notion:{page}", "notion", spaces[page], words[0], words[1], shown_text, edited, score))
+            found.append(_passage(f"notion:{page}", "notion", "TGP" if page in tgp else V7_WS, words[0], words[1], shown_text, edited, score))
     return found
 
 
@@ -485,19 +483,20 @@ def _v8(host, query, allowed, n, records):
     return found
 
 
-def _memory(host, caller, question, query, n):
+def _memory(host, caller, question, query, allowed, n):
     score = _ranker(query)
+    held = [m for m in host.memory(caller, question) if sources.workspace(None, m["text"], default=V7_WS) in allowed]
     return [
-        _passage(f"memory:{question}", "memory", V7_WS, m.get("source", ""), "", _window(_pieces(m["text"]) or [""], 0),
+        _passage(f"memory:{question}", "memory", sources.workspace(None, m["text"], default=V7_WS), m.get("source", ""), "", _window(_pieces(m["text"]) or [""], 0),
                  m.get("day", ""), score(_small(host.embed(m["text"], False))))
-        for m in host.memory(caller, question)[: min(n, 5)]
+        for m in held[: min(n, 5)]
     ]  # fmt: skip
 
 
 def _turns(own, rest):
     """His listed documents and everything else in turn, the closer of each two first. By score alone, the far larger body
     of other pages (job postings, plans) reads like a question and pushes his documents out of the answer."""
-    near = lambda p: -p["score"]  # noqa: E731
+    near = lambda p: -p["score"]
     own, rest = sorted(own, key=near), sorted(rest, key=near)
     return [p for pair in itertools.zip_longest(own, rest) for p in sorted((x for x in pair if x), key=near)]
 
@@ -511,9 +510,9 @@ def brain_search(host, caller, question, workspace=None, limit=None):
         return {"status": "partial", "passages": [], "could_not_read": ["embedding"], "as_of": _now()}
     reads = (
         ("v8 index", own, lambda: _v8(host, query, allowed, n, False)),
-        ("notion sections", rest, lambda: _v7(host, query, allowed, n) if V7_WS in allowed else []),
+        ("notion sections", rest, lambda: _v7(host, query, allowed, n) if {V7_WS, "TGP"} & allowed else []),
         ("v8 records", rest, lambda: _v8(host, query, allowed, n, True)),
-        ("memory", rest, lambda: _memory(host, caller, question, query, n) if V7_WS in allowed else []),
+        ("memory", rest, lambda: _memory(host, caller, question, query, allowed, n) if {V7_WS, "TGP"} & allowed else []),
     )
     for name, lane, read in reads:
         try:
@@ -625,7 +624,8 @@ def _original(host, caller, kind, ident, allowed, meta):
         return _jira(host, ident)
     if kind == "calendar":
         return _calendar(host, ident, allowed)
-    lines = [f"{m.get('day', '')} ({m.get('source', '')}): {m['text']}" for m in host.memory(caller, ident)]
+    lines = [f"{m.get('day', '')} ({m.get('source', '')}): {m['text']}" for m in host.memory(caller, ident)
+             if sources.workspace(None, m["text"], default=V7_WS) in allowed]
     return {"source": "memory", "title": ident, "edited": host.today(), "text": "\n".join(lines) or "Nothing stored answers this."}
 
 

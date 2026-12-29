@@ -72,6 +72,25 @@ class Graph(unittest.TestCase):
     def names(self, **query):
         return [r["name"] for r in self.ask(**query)["rows"]]
 
+    def test_the_most_linked_come_first_with_their_number(self):
+        extra = [link("WORKS_AT", f"{P}/Person:{x}", ACME) for x in ("cy", *(f"n{n}" for n in range(10)))]
+        extra += [link("WORKS_AT", f"{P}/Person:n{n}", ZED) for n in range(8)]
+        people = [rec(P, "Person", f"n{n}", f"N {n}") for n in range(10)]
+        with mock.patch(f"{__name__}.LINKS", LINKS + extra), mock.patch(f"{__name__}.RECORDS", RECORDS + people):
+            got = self.ask(kind="Company", links=[{"link": "WORKS_AT", "dir": "in", "to": {"kind": "Person"}}], sort=["links", "desc"])
+        self.assertEqual([(r["key"], r["links"]) for r in got["rows"]], [("acme", 12), ("zed", 9)])
+
+    def test_a_contact_at_a_target_company_is_found_under_its_other_names(self):
+        rows = [rec(P, "Company", "kl", "Kitely Analytics Limited", V8, markets=["North"]), rec(P, "Company", "k", "Kitely"),
+                rec(P, "Company", "ml", "Made Up Ltd (T/A Popkite)", V8, markets=["North"]), rec(P, "Company", "m", "Popkite"),
+                rec(P, "Company", "sl", "Stream Labs Ltd", V8, markets=["North"]), rec(P, "Company", "s", "Stream"),
+                rec(P, "Company", "s2", "Stream Boats"), rec(P, "Company", "u1", "Alpha Ltd (UK)", V8, markets=["North"]),
+                rec(P, "Company", "u", "Beta Ltd (UK)"), {**rec(P, "Company", "nn", "", V8, markets=["North"])}, *(rec(P, "Person", x, f"P {x}") for x in "kmsu")]  # fmt: skip
+        links = [link("WORKS_AT", f"{P}/Person:{x}", f"{P}/Company:{x}") for x in "kmsu"]
+        with mock.patch(f"{__name__}.RECORDS", RECORDS + rows), mock.patch(f"{__name__}.LINKS", LINKS + links):
+            got = self.ask(kind="Person", links=[{"link": "WORKS_AT", "dir": "out", "to": {"kind": "Company", "where": [["markets", "has", "North"]]}}])
+        self.assertEqual({r["key"]: r["via"][0]["basis"] for r in got["rows"]}, {"ann": "inferred", "k": "inferred", "m": "confirmed"})
+
     def test_another_workspace_leaves_no_trace(self):
         host = Host(P, B, T)
         self.assertEqual(self.ask(host, kind="Person")["total"], 4)
@@ -181,7 +200,7 @@ class Graph(unittest.TestCase):
         self.assertEqual(shown["kinds"]["Company"]["fields"]["search_tier"], {"recorded": 1, "values": ["Tier 2"]})
         self.assertEqual((shown["links"]["PART_OF"]["count"], shown["refs"]), (3, c.REFS))
         totals = [graph.brain_find(Host(P), "caller", q)["total"] for q in shown["how_to_ask"]["examples"].values()]
-        self.assertEqual(totals, [0, 2, 1])
+        self.assertEqual(totals, [0, 2, 2, 1])
 
 
 if __name__ == "__main__":

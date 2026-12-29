@@ -147,6 +147,16 @@ CODES = (
 )  # fmt: skip
 
 
+# A workbook as text: "[Tab, header] Name | Status", then "[Tab, row 7] A | done". A row with a private value says so only.
+DRIVE_ROWS = r"^\[(?P<tab>.*), (?:header|row (?P<row>\d+))\] (?P<cells>.*)$"
+
+# LOADING. load.py and career.py get `readers`: an object with the Host methods notion, drive, jira and today, no others.
+# V7's `graph_workspace.apply` refuses any area but its own, and its checks refuse the new fields. So load.py checks rows
+# itself, against FIELDS and LINKS, and writes with V7's fixed statements NODE_WRITE, LINK_WRITE and LOAD_BUMP and reads
+# back with READ_AREA_NODES and READ_AREA_LINKS, always with ns = AREA_V8 and never another. A row the load does not bring is
+# hidden (suppressed = true), never deleted.
+
+
 class Refused(ValueError):
     """`reason` is a word from CODES; `detail` may name a field, op, kind or link of this file, never a value of Jim's."""
 
@@ -163,7 +173,7 @@ class Host(Protocol):
     def embed(self, text: str, query: bool) -> list: ...  # 768 numbers, made on Oracle; raises when it is down
     def sections(self) -> str: ...  # path of V7's Notion section file (SQLite; open it read-only); see text.py
     def notion(self, path: str, body: dict | None = None) -> dict: ...  # GET, or POST for search and database query
-    def drive(self, file_id: str) -> dict: ...  # {"title", "edited", "text"}
+    def drive(self, file_id: str) -> dict: ...  # {"title", "edited", "text"}; a sheet comes one row a line, see DRIVE_ROWS
     def jira(self, path: str, params: dict) -> dict: ...  # GET /rest/api/3/...
     def calendar(self, start: str, end: str) -> list: ...  # [{"title", "start", "end", "where", "people", "ws"}]
     def memory(self, caller: str, what: str) -> list: ...  # [{"text", "source", "day", "id"}], live ones only

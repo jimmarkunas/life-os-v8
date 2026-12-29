@@ -82,24 +82,24 @@ STATEMENTS = frozenset({READ_LOAD, READ_RECORDS, READ_LINKS})
 # name: (description for the assistant, {argument: (type, required)}). The gateway takes only "str" and "int".
 TOOLS = {
     "brain_map": (
-        "Start here once per conversation: what Jim's brain holds (kinds, fields, links, counts, how fresh), how to ask it, "
-        "and where his judgment rules (Saturn), current goals and corrections are.",
+        ("Start here once per conversation: what Jim's brain holds (kinds, fields, links, counts, how fresh), how to ask it, "
+        "and where his judgment rules (Saturn), current goals and corrections are."),
         {},
     ),
     "brain_find": (
-        "Exact answers from Jim's graph of people, companies, goals, tasks, promises, meetings, skills, experience and "
+        ("Exact answers from Jim's graph of people, companies, goals, tasks, promises, meetings, skills, experience and "
         "projects: filters, several links in a row, records that have NO such link, sorting and counting. `query` is JSON; "
-        "brain_map shows the form.",
+        "brain_map shows the form."),
         {"query": ("str", True)},
     ),
     "brain_search": (
-        "Find passages by meaning in Jim's notes, files, tickets and memory. Say what you are looking for in a full "
-        "sentence; try a second wording before you say nothing is there. Gives whole sections with a `ref` to open.",
+        ("Find passages by meaning in Jim's notes, files, tickets and memory. Say what you are looking for in a full "
+        "sentence; try a second wording before you say nothing is there. Gives whole sections with a `ref` to open."),
         {"question": ("str", True), "workspace": ("str", False), "limit": ("int", False)},
     ),
     "brain_read": (
-        "Open the original: a whole page, file, ticket with its sub-tasks, calendar period or memory. `ref` comes from "
-        "another brain tool, or is one of the forms brain_map lists. `part` gets the next part of a long one.",
+        ("Open the original: a whole page, file, ticket with its sub-tasks, calendar period or memory. `ref` comes from "
+        "another brain tool, or is one of the forms brain_map lists. `part` gets the next part of a long one."),
         {"ref": ("str", True), "part": ("int", False)},
     ),
 }

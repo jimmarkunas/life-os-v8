@@ -164,6 +164,75 @@ class Graph(unittest.TestCase):
         self.assertEqual((counted["rows"], counted["groups"]), ([], {P: 3, B: 1}))
         self.assertEqual(self.ask(kind="Place")["status"], "empty")
 
+    def test_the_shape_of_the_graph(self):
+        hubs = self.ask(kind="Goal", analyze="hubs")
+        self.assertEqual([(r["links"], r["by_link"], r["inferred"], r["source"]) for r in hubs["rows"]], [(3, {"PART_OF": 3}, {}, "fixture:made-up")])
+        self.assertIn("a number counts the links that are recorded: few links can mean not recorded, not unimportant", hubs["not_recorded"])
+        alone = self.ask(kind="Person", analyze="alone")
+        self.assertEqual(([r["name"] for r in alone["rows"]], alone["total"]), (["Cy Nobody"], 1))
+        self.assertEqual(self.ask(kind="Person", analyze="alone", where=[["name", "contains", "ann"]])["status"], "empty")
+        self.assertEqual(self.ask(kind="Goal", analyze="bridges")["total"], 0)  # it holds single tasks only, no groups
+        more = [link("KNOWS", f"{P}/Person:bo", f"{P}/Person:cy"), link("IN_INDUSTRY", ZED, f"{P}/Industry:fin", V8, true_until="2020-01-01")]
+        graph._CACHE.clear()
+        with mock.patch(f"{__name__}.LINKS", LINKS + more):
+            rows = self.ask(kind="Company", analyze="bridges")["rows"]
+            path = self.ask(analyze="path", **{"from": f"{P}/Person:ann", "to": f"{P}/Person:cy"})
+        self.assertEqual([(r["key"], r["cut_off"], [g["records"] for g in r["groups"]]) for r in rows], [("zed", 2, [3, 2])])
+        self.assertEqual([(g["link"], g["basis"], g["record"]["name"]) for g in rows[0]["groups"]], [("IN_INDUSTRY", "confirmed", "Fintech"), ("WORKS_AT", "confirmed", "Bo Sample")])
+        row, chain = path["rows"][0], []
+        while "via" in row:
+            chain.append(tuple(row["via"][0][k] for k in ("link", "dir", "basis", "source", "seen_on")))
+            row = row["via"][0]["record"]
+        self.assertEqual([step[:3] for step in chain], [("WORKS_AT", "out", "inferred"), ("IN_INDUSTRY", "out", "confirmed"),
+                         ("IN_INDUSTRY", "in", "confirmed"), ("WORKS_AT", "in", "confirmed"), ("KNOWS", "out", "confirmed")])  # fmt: skip
+        self.assertEqual((row["name"], {step[3:] for step in chain}), ("Cy Nobody", {("fixture:made-up", "2026-12-21")}))
+        self.assertTrue({"1 of the 5 links of this chain are ended", "1 of the 5 links of this chain are only inferred"} <= set(path["not_recorded"]))
+        self.assertEqual(self.ask(analyze="path", **{"from": f"{P}/Person:ann", "to": SAIL})["status"], "empty")
+
+    def test_a_company_of_two_names_is_one_in_the_shape(self):
+        rows = [rec(P, "Company", "kl", "Kitely Analytics Limited", V8, markets=["North"]), rec(P, "Company", "k", "Kitely"),
+                *(rec(P, "Person", x, f"P {x}") for x in "pqrs")]  # fmt: skip
+        links = [*(link("WORKS_AT", f"{P}/Person:{x}", f"{P}/Company:k") for x in "pr"), link("KNOWS", f"{P}/Person:p", f"{P}/Person:q"), link("KNOWS", f"{P}/Person:r", f"{P}/Person:s")]
+        with mock.patch(f"{__name__}.RECORDS", rows), mock.patch(f"{__name__}.LINKS", links):
+            bridge = self.ask(kind="Company", analyze="bridges")["rows"]
+            people = self.ask(kind="Person", analyze="hubs")["rows"]
+        self.assertEqual([(r["key"], r["group_count"], r["groups"][0]["basis"]) for r in bridge], [("kl", 2, "inferred")])
+        self.assertEqual({r["key"]: r["links"] for r in people}, {"p": 2, "q": 1, "r": 2, "s": 1})
+
+    def test_a_path_from_a_company_that_is_only_likely_the_same_is_inferred(self):
+        likely, sure, fin = f"{P}/Company:k", f"{P}/Company:kl", f"{P}/Industry:fin"
+        rows = [rec(P, "Company", "kl", "Kitely Analytics Limited", V8, markets=["North"]), rec(P, "Company", "k", "Kitely"), rec(P, "Industry", "fin", "Fintech", V8)]
+        with mock.patch(f"{__name__}.RECORDS", rows), mock.patch(f"{__name__}.LINKS", [link("IN_INDUSTRY", sure, fin, V8)]):
+            for start, end, basis, unsure in ((likely, fin, "inferred", "from"), (fin, likely, "inferred", "to"), (sure, fin, "confirmed", None)):
+                got = self.ask(analyze="path", **{"from": start, "to": end})
+                self.assertEqual(got["rows"][0]["via"][0]["basis"], basis)
+                note = f"the company given as {unsure} is only likely the same as the one shown"
+                self.assertEqual([n for n in got["not_recorded"] if "only likely" in n], [note] * bool(unsure))
+            self.assertIn("both ids are likely the same company under two names", self.ask(analyze="path", **{"from": likely, "to": sure})["not_recorded"])
+
+    def test_a_hidden_workspace_changes_no_number_and_no_path(self):
+        ann, sec = f"{P}/Person:ann", f"{T}/Person:sec"
+        asks = [{"kind": k, "analyze": a} for a in ("hubs", "bridges", "alone") for k in ("Person", "Company", "Goal")]
+        asks += [{"analyze": "path", "from": ann, "to": to} for to in (f"{P}/Industry:fin", sec, f"{T}/Person:none")]
+        hidden = [rec(T, "Company", "acme", "Acme Boats", V8, markets=["North"]), rec(T, "Person", "ann", "Ann Example", V8), rec(T, "Industry", "fin", "Fintech", V8)]
+        ties = [link("WORKS_AT", x, f"{T}/Company:acme", V8) for x in (sec, f"{T}/Person:ann")] + [link("IN_INDUSTRY", f"{T}/Company:acme", f"{T}/Industry:fin", V8)]
+        with mock.patch(f"{__name__}.RECORDS", RECORDS + hidden), mock.patch(f"{__name__}.LINKS", LINKS + ties):
+            host = Host(P, B, T)
+            seen = [self.ask(host, **a) for a in asks]  # all three are held in the cache now
+            host.scopes = [(P, B)]
+            got = [self.ask(host, **a) for a in asks]
+        graph._CACHE.clear()
+        with mock.patch(f"{__name__}.RECORDS", [r for r in RECORDS if r["ws"] != T]):
+            self.assertEqual(got, [self.ask(Host(P, B), **a) for a in asks])
+        self.assertNotEqual(seen, got)
+        self.assertEqual(got[-1], got[-2])  # a hidden id is as unknown as one that does not exist
+
+    def test_an_analysis_that_is_late_is_refused(self):
+        with mock.patch.object(graph, "SECONDS", -1):
+            for ask in ({"kind": "Task", "analyze": "hubs"}, {"analyze": "path", "from": ACME, "to": ZED}):
+                self.assertEqual(self.refused(json.dumps(ask)).reason, "TIMEOUT")
+            self.assertEqual(self.ask(kind="Task")["total"], 4)
+
     def test_a_record_with_too_many_links_says_so(self):
         tasks = [rec(P, "Task", f"t{n:03}", "A made-up task " * 5, due="2027-01-10") for n in range(200)]
         links = [link("PART_OF", t["id"], SAIL) for t in tasks]
@@ -187,6 +256,8 @@ class Graph(unittest.TestCase):
             ("BAD_QUERY", {"kind": "Person", "links": [{**works, "to": {"kind": "Company", "limit": 1}}]}),
             ("BAD_QUERY", {"kind": "Task", "limit": True}), ("BAD_QUERY", {"kind": "Task", "limit": 101}),
             ("BAD_QUERY", {"kind": "Task", "where": [["due", "before", "Hidden"]]}), ("BAD_QUERY", ["Task"]),
+            *(("BAD_QUERY", {"kind": "Task", "analyze": "hubs", **more}) for more in ({"sort": ["name", "asc"]}, {"count": True}, {"by": "ws"}, {"analyze": "x"})),
+            ("BAD_QUERY", {"analyze": "path", "from": ACME}), ("BAD_QUERY", {"analyze": "path", "from": ACME, "to": ACME}),
             ("BAD_QUERY", {"kind": "Task", "where": [["name", "has", "x"]]}), ("BAD_QUERY", {"kind": "Task", "x": 1}),
         ):  # fmt: skip
             host = Host(P)

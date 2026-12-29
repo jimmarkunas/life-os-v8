@@ -3,6 +3,7 @@ copy of the caller's workspaces held in memory. What the graph does not hold is 
 
 import json
 import re
+import time
 from collections import Counter
 from datetime import date, timedelta
 
@@ -11,6 +12,8 @@ from brain import contract as c
 PAGE = 1000  # rows of one read
 SHOWN = 150  # linked records in one answer, shared by its rows: one row with all of them must fit server.MAX_REPLY
 MAX_QUERY = 20000  # characters
+ANALYZE, SECONDS = ("hubs", "bridges", "path", "alone"), 5  # an analysis that takes longer is refused
+GROUPS = 5  # groups shown of one bridge
 COMMON = ("id", "kind", "ws", "key", "name", "source", "source_version")
 DATES = ("due", "day", "decided", "connected_on")
 LISTS = frozenset(f[:-2] for fields in c.FIELDS.values() for f in fields if f.endswith("[]"))
@@ -141,7 +144,8 @@ class _Graph:
         for record in self.records.values():
             self.kinds[record["kind"]].append(record)
         self.links = {k: v for k, v in self.links.items() if k[1] in self.records and k[2] in self.records}
-        for target, other, sure in list(_namesakes(self.kinds["Company"])):  # who works at the one works at the other
+        self.twins = list(_namesakes(self.kinds["Company"]))
+        for target, other, sure in self.twins:  # who works at the one works at the other
             for (name, src, dst, *rest), link in list(self.links.items()):
                 if dst == other and self.records[src]["kind"] == "Person":
                     self.links.setdefault((name, src, target, *rest), link if sure else {**link, "basis": "inferred"})
@@ -253,7 +257,7 @@ def _condition(raw, kind, today, at):
 
 
 def _node(raw, today, at="query", depth=0):
-    _keys(raw, at, ("kind",), ("where", "links", *(() if depth else ("sort", "limit", "count", "by"))))
+    _keys(raw, at, ("kind",), ("where", "links", *(() if depth else ("sort", "limit", "count", "by", "analyze"))))
     kind = _one_of(raw["kind"], c.KINDS, at + ".kind", "UNKNOWN_KIND")
     where, links = raw.get("where", []), raw.get("links", [])
     if not isinstance(where, list) or not isinstance(links, list):
@@ -280,6 +284,13 @@ def _node(raw, today, at="query", depth=0):
 def _parse(text, today):
     try:
         raw = json.loads(text[:MAX_QUERY], object_pairs_hook=_object)  # a longer one is cut, so it is no JSON any more
+        analyze = raw.get("analyze") if isinstance(raw, dict) else None
+        if isinstance(raw, dict) and "analyze" in raw:
+            _one_of(analyze, ANALYZE, "query.analyze")
+            if analyze == "path":
+                return _ends(raw)
+            if {"sort", "count", "by"} & set(raw):
+                _bad("query.analyze", ("without sort, count and by",))
         node = _node(raw, today)
     except (json.JSONDecodeError, RecursionError, TypeError):
         _bad("query", ("a JSON text",))
@@ -296,7 +307,14 @@ def _parse(text, today):
     if type(limit) is not int or not 1 <= limit <= c.MAX_ROWS:
         _bad("query.limit", (f"1 to {c.MAX_ROWS}",))
     _one_of(count, (True, False), "query.count", kind=bool)
-    return {**node, "sort": sort, "limit": limit, "count": count, "by": raw.get("by")}
+    return {**node, "sort": sort, "limit": limit, "count": count, "by": raw.get("by"), "analyze": analyze}
+
+
+def _ends(raw):
+    _keys(raw, "query", ("analyze", "from", "to"), ())
+    if not all(isinstance(raw[end], str) and raw[end].strip() for end in ("from", "to")) or raw["from"].strip() == raw["to"].strip():
+        _bad("query", ("from and to: the ids of two records",))
+    return {"analyze": "path", "from": raw["from"].strip(), "to": raw["to"].strip()}
 
 
 # ---- the answer
@@ -360,6 +378,15 @@ def _gaps(graph, node, ids, today, notes):
         _gaps(graph, step["to"], {o for o, _ in used}, today, notes)
 
 
+def _rank(link, today):
+    return link.get("true_until", today) >= today, link.get("basis") == "confirmed"
+
+
+def _via(name, way, link):
+    known = {"basis": "inferred", "source": "unknown", "seen_on": "unknown", **link}
+    return {"link": name, "dir": way, **{k: known[k] for k in ("basis", "source", "seen_on")}}
+
+
 def _row(graph, node, rid, today, room):
     """The record and its links; `room` is [linked records that still fit, links left out]."""
     record = graph.records[rid]
@@ -368,16 +395,14 @@ def _row(graph, node, rid, today, room):
     for step in steps:
         best = {}  # several sources may give one link: show a current, confirmed and recent one
         for other, link in sorted(graph.around(step, rid), key=lambda pair: pair[1].get("seen_on", "")):
-            rank = (link.get("true_until", today) >= today, link.get("basis") == "confirmed")
+            rank = _rank(link, today)
             if other in step["to"]["ids"] and (other not in best or rank >= best[other][0]):
                 best[other] = (rank, link)
         for other in sorted(best, key=lambda o: _order(graph.records[o])):
             room[room[0] < 1] += 1 if room[0] < 1 else -1
             if room[1]:
                 continue
-            link = best[other][1]
-            known = {"basis": "inferred", "source": "unknown", "seen_on": "unknown", **link}
-            via = {"link": step["link"], "dir": step["dir"], **{k: known[k] for k in ("basis", "source", "seen_on")}}
+            via = _via(step["link"], step["dir"], best[other][1])
             row["via"].append({**via, "record": _row(graph, step["to"], other, today, room)})
     return row
 
@@ -386,11 +411,203 @@ def _order(record):  # by date when it has one, then by name
     return next((record[f] for f in DATES[:3] if f in record), "~"), _fold(record.get("name", "~")), record["id"]
 
 
+# ---- the shape of the graph: hubs, bridges, path, alone
+
+
+class _Net:
+    """Every link of the caller's graph, both ways, once per type and pair: near[id][other id] = {(type, dir): its best link}.
+    A company the graph holds under two names is one record here, or it would never join anything alone."""
+
+    def __init__(self, graph, today, tick):
+        self.records, self.today, self.tick, self.near, self.same = graph.records, today, tick, {}, {}
+        for target, other, sure in sorted(graph.twins, key=lambda twin: not twin[2]):
+            (target, _), (other, _) = self.one(target), self.one(other)
+            if target != other:
+                self.same[other] = (target, sure)
+        rank = lambda link: (*_rank(link, today), link.get("seen_on", ""))
+        for (name, src, dst, *_), link in graph.links.items():
+            tick()
+            (src, sure), (dst, certain) = self.one(src), self.one(dst)
+            link = link if sure and certain else {**link, "basis": "inferred"}
+            for here, there, way in ((src, dst, "out"), (dst, src, "in")) if src != dst else ():
+                held = self.near.setdefault(here, {}).setdefault(there, {})
+                if (name, way) not in held or rank(link) > rank(held[name, way]):
+                    held[name, way] = link
+
+    def one(self, rid):
+        """-> (the id that stands for the record, whether that is sure)"""
+        sure = True
+        while rid in self.same:
+            rid, certain = self.same[rid]
+            sure = sure and certain
+        return rid, sure
+
+    def best(self, here, others):
+        """-> (id, type, dir, link) of the surest link from here to one of the others"""
+        ways = [(o, *way, link) for o in others for way, link in self.near[here][o].items()]
+        return max(ways, key=lambda w: (*_rank(w[3], self.today), w[3].get("seen_on", ""), w[:3]))
+
+    def cuts(self):
+        """-> {id: [(first, size)]}: the groups that fall apart without the record. A group is the records numbered from
+        `first` on in self.number; first None is all that is left. One walk over the graph (Tarjan's cut points)."""
+        self.number, low, size, found = {}, {}, {}, {}
+        for root in self.near:
+            if root in self.number:
+                continue
+            begin, inside = len(self.number), {}
+            self.number[root], low[root], size[root] = begin, begin, 1
+            stack = [(root, None, iter(self.near[root]))]
+            while stack:
+                self.tick()
+                here, above, others = stack[-1]
+                for other in others:
+                    if other not in self.number:
+                        self.number[other] = low[other] = len(self.number)
+                        size[other] = 1
+                        stack.append((other, here, iter(self.near[other])))
+                        break
+                    if other != above:
+                        low[here] = min(low[here], self.number[other])
+                else:
+                    stack.pop()
+                    if above is not None:
+                        low[above], size[above] = min(low[above], low[here]), size[above] + size[here]
+                        if low[here] >= self.number[above]:
+                            inside.setdefault(above, []).append((self.number[here], size[here]))
+            for rid, groups in inside.items():
+                rest = len(self.number) - begin - 1 - sum(n for _, n in groups)
+                found[rid] = groups + [(None, rest)] * (rest > 0)
+        return found
+
+    def chain(self, start, end):
+        """-> ([ids of a shortest chain], how many are as short). Of these the one with the fewest inferred or ended links."""
+        ways, held, layer = {start: 1}, {start: (0, None)}, [start]
+        for _ in range(c.MAX_DEPTH):
+            new = {}
+            for here in layer:
+                for other in self.near.get(here, ()):
+                    self.tick()
+                    if other not in held:
+                        cost = held[here][0] + (not all(_rank(self.best(here, [other])[3], self.today)))
+                        new[other] = min(new.get(other, (cost, here)), (cost, here))
+                        ways[other] = ways.get(other, 0) + ways[here]
+            held.update(new)
+            if end in new:
+                ids = [end]
+                while ids[0] != start:
+                    ids.insert(0, held[ids[0]][1])
+                return ids, ways[end]
+            layer = list(new)
+        return [], 0
+
+
+def _path(net, ask, notes):
+    lost = [end for end in ("from", "to") if ask[end] not in net.records]
+    if lost:
+        notes.append(f"no record has the id given as {' and '.join(lost)}: take ids from another brain_find answer")
+        return []
+    (start, sure), (end, certain) = net.one(ask["from"]), net.one(ask["to"])
+    likely = [name for name, known in (("from", sure), ("to", certain)) if not known]
+    notes += [f"the company given as {name} is only likely the same as the one shown" for name in likely]
+    ids, ways = net.chain(start, end) if start != end else ([start], 1)
+    if start == end:
+        notes.append(f"both ids are {'likely ' * bool(likely)}the same company under two names")
+    elif not ids:
+        notes.append(f"no chain of at most {c.MAX_DEPTH} links is recorded; that is not proof that there is none")
+        if net.records[start]["ws"] != net.records[end]["ws"]:
+            notes.append("the two records are in different workspaces, and no link joins two workspaces")
+        return []
+    links = [net.best(here, [there])[1:] for here, there in zip(ids, ids[1:])]
+    for name in likely if links else ():
+        at = 0 if name == "from" else -1
+        links[at] = (*links[at][:2], {**links[at][2], "basis": "inferred"})
+    row = dict(net.records[ids[-1]])
+    for rid, (name, way, link) in zip(ids[-2::-1], links[::-1]):
+        row = {**net.records[rid], "via": [{**_via(name, way, link), "record": row}]}
+    for word, at in (("ended", 0), ("only inferred", 1)):
+        count = sum(not _rank(link, net.today)[at] for *_, link in links)
+        notes += [f"{count} of the {len(links)} links of this chain are {word}"] * bool(count)
+    notes += [f"{ways - 1} other chains are as short"] * (ways > 1)
+    notes.append("a chain shows what is recorded, not that two people know each other: they may only share a company, meeting or industry")
+    return [row]
+
+
+def _bridges(net, wanted, notes):
+    rows, single = [], 0
+    for rid, cut in net.cuts().items():
+        groups = sorted((g for g in cut if g[1] > 1), key=lambda g: -g[1])
+        if rid not in wanted:
+            continue
+        if len(groups) < 2:
+            single += 1
+            continue
+        part = lambda other: next((f for f, n in cut if f is not None and f <= net.number[other] < f + n), None)
+        entry = {}
+        for other in net.near[rid]:
+            net.tick()
+            entry.setdefault(part(other), []).append(other)
+        shown = []
+        for first, size in groups[:GROUPS]:
+            other, name, way, link = net.best(rid, entry[first])
+            shown.append({"records": size, **_via(name, way, link), "record": dict(net.records[other])})
+        rows.append({**wanted[rid], "cut_off": sum(n for _, n in groups[1:]), "group_count": len(groups), "groups": shown})
+    notes += [f"{single} others only hold single records that have no other link; those are not counted as bridges"] * bool(single)
+    notes.append("a bridge is one by recorded links only: a link that was never recorded may join its groups in another way")
+    return sorted(rows, key=lambda r: (-r["cut_off"], -r["group_count"], _order(r)))
+
+
+def _analyze(graph, ask, today, notes, tick):
+    net = _Net(graph, today, tick)
+    if ask["analyze"] == "path":
+        return _path(net, ask, notes)
+    wanted = {}  # the record that stands for a company of two names, if it meets the conditions too
+    for rid in sorted(_match(graph, ask, notes)):
+        one = net.one(rid)[0]
+        if one not in wanted or rid == one:
+            wanted[one] = graph.records[rid]
+    if ask["analyze"] == "bridges":
+        return _bridges(net, wanted, notes)
+    if ask["analyze"] == "alone":
+        rows = [r for rid, r in wanted.items() if rid not in net.near]
+        notes.append(f"{len(rows)} of {len(wanted)} {ask['kind']} records that were asked for have no link")
+        notes.append("no link means that none is recorded, not that there is none or that the record is unimportant")
+        return sorted(rows, key=_order)
+    rows, ended = [], 0
+    for rid in wanted.keys() & net.near.keys():
+        tick()
+        links = [(name, link) for ways in net.near[rid].values() for (name, _), link in ways.items()]
+        ended += sum(not _rank(link, today)[0] for _, link in links)
+        guess = Counter(name for name, link in links if link.get("basis") != "confirmed")
+        rows.append({**wanted[rid], "links": len(links), "by_link": dict(Counter(n for n, _ in links).most_common()), "inferred": dict(guess)})
+    notes += [f"{len(wanted) - len(rows)} of {len(wanted)} {ask['kind']} records have no link and are not listed"] * (len(rows) < len(wanted))
+    notes += [f"{ended} of the links counted have ended"] * bool(ended)
+    notes.append("a number counts the links that are recorded: few links can mean not recorded, not unimportant")
+    return sorted(rows, key=lambda r: (-r["links"], _order(r)))
+
+
+def _clock():
+    ends = time.monotonic() + SECONDS
+
+    def tick():
+        if time.monotonic() > ends:
+            raise c.Refused("TIMEOUT")
+
+    return tick
+
+
 def brain_find(host, caller, query):
+    tick = _clock()
     scope = _scope(host, caller)
     today = host.today()
     ask = _parse(query, today)
     graph, notes = _graph(host, caller, scope), []
+    if ask["analyze"]:  # the graph that was read stays held, so asking again after a TIMEOUT is faster
+        tick()
+        rows = _analyze(graph, ask, today, notes, tick)
+        answer = {"status": "ok" if rows else "empty", "total": len(rows), "rows": rows[: ask.get("limit")]}
+        answer = _finish(host, caller, scope, graph, today, notes, answer)
+        tick()
+        return answer
     ids = _match(graph, ask, notes)
     _gaps(graph, ask, ids, today, notes)
     field, way = ask["sort"]
@@ -416,6 +633,10 @@ def brain_find(host, caller, query):
         answer["groups"] = dict(groups.most_common(c.MAX_ROWS))
         if len(groups) > c.MAX_ROWS:
             notes.append(f"only the {c.MAX_ROWS} largest of {len(groups)} groups are shown")
+    return _finish(host, caller, scope, graph, today, notes, answer)
+
+
+def _finish(host, caller, scope, graph, today, notes, answer):
     notes += ["a part of the graph is not loaded yet"] * graph.missing
     answer |= {"not_recorded": list(dict.fromkeys(notes)), "as_of": graph.as_of(today)}
     _scope(host, caller, scope)
@@ -440,6 +661,10 @@ FORM = {
     f'"limit": 1 to {c.MAX_ROWS} (25), "count": true for numbers only, "by": field to count per value',
     "link": '{"link", "dir": "out" or "in", "to": a node, "none": true when there must be no such link}; '
     f"up to {c.MAX_DEPTH} links deep",
+    "analyze": 'The shape of the graph. {"kind", "analyze": "hubs"}: the most linked records, with a count per link type. "bridges": '
+    'the records that join groups of two or more which nothing else joins. "alone": the records with no link at all. These three take '
+    f'where, links and limit, not sort, count or by. {{"analyze": "path", "from": id, "to": id}}: the shortest chain of at most {c.MAX_DEPTH} '
+    "links between two records. A company held under two names counts as one.",
     "ops": "is, not (a text or a list of texts), contains (part of the text), has (a list field holds it), before, after "
     "(that day included; today, today+30), exists, missing",
     "every_kind_has": list(COMMON),

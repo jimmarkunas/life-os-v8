@@ -1,11 +1,11 @@
 import copy
 import fcntl
-import http.client
 import json
 import os
+from pathlib import Path
+import http.client
 import tempfile
 import unittest
-from pathlib import Path
 from unittest import mock
 
 from notion import fixer
@@ -104,7 +104,7 @@ class FakeNotion:
 def world():
     """A root page; a long page with two headings; a page linking to a trashed one."""
     root, big, gone, linker = (ident(n) for n in (1, 2, 3, 4))
-    rec = lambda parent, key, **more: {
+    rec = lambda parent, key, **more: {  # noqa: E731
         "parent": ["page_id", parent], "parent_page": parent, "title_key": key, "edited": EDITED, "ok": True,
         "blocks": 1, **more}
     manifest = {"pages": {
@@ -113,7 +113,7 @@ def world():
         gone: rec(root, "k-old", trashed=True),
         linker: rec(root, "k-linker", links=[gone]),
     }}
-    page = lambda parent: {"last_edited_time": EDITED, "parent": parent}
+    page = lambda parent: {"last_edited_time": EDITED, "parent": parent}  # noqa: E731
     pages = {
         root: page({"type": "workspace", "workspace": True}),
         big: page({"type": "page_id", "page_id": root}),

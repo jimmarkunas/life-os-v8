@@ -129,7 +129,7 @@ class Graph(unittest.TestCase):
         self.assertIn("1 of 4 Task records have no due", answer["not_recorded"])
         for op, value, expected in (
             ("before", "2027-01-05", ["Rent a boat", "Write the plan"]), ("after", "today+12", ["Tie knots"]),
-            ("missing", None, ["Buy a hat"]), ("not", "2027-01-10", ["Buy a hat", "Rent a boat", "Write the plan"]),
+            ("missing", None, ["Buy a hat"]), ("not", "2027-01-10", ["Rent a boat", "Write the plan"]),
         ):  # fmt: skip
             self.assertEqual(self.names(kind="Task", where=[["due", op, value]]), expected)
         counted = self.ask(kind="Task", count=True, by="ws")

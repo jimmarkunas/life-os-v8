@@ -127,7 +127,7 @@ class _Graph:
         return max((day for held in self.fresh(today).values() for day in held.values()), default="unknown")
 
 
-def _graph(host, scope):
+def _graph(host, caller, scope):
     for _ in range(2):  # a load may start or end while we read; then read once more
         loads = _loads(host)
         if not loads:
@@ -135,6 +135,7 @@ def _graph(host, scope):
         parts, new = [], {}
         for ws in sorted(scope):
             for area in (a for a in c.AREAS if a in loads):
+                _scope(host, caller, scope)  # a right that ended meanwhile stops the next read, a held copy included
                 held = _CACHE.get((area, ws))
                 if not held or held[0] != loads[area]:
                     held = new[area, ws] = (loads[area], *_read(host, area, ws))
@@ -262,7 +263,7 @@ def _holds(record, condition):
     if op in ("exists", "missing"):
         return (field in record) == (op == "exists")
     if field not in record:
-        return True if op == "not" else None
+        return None  # also for "not": what is not known is no proof of the opposite
     held = [_fold(v) for v in _list(record[field])]
     if op == "contains":
         return any(wanted[0] in v for v in held)
@@ -344,7 +345,7 @@ def brain_find(host, caller, query):
     scope = _scope(host, caller)
     today = host.today()
     ask = _parse(query, today)
-    graph, notes = _graph(host, scope), []
+    graph, notes = _graph(host, caller, scope), []
     ids = _match(graph, ask, notes)
     _gaps(graph, ask, ids, today, notes)
     field, way = ask["sort"]
@@ -407,7 +408,7 @@ def _kind(records, kind):
 def brain_map(host, caller):
     scope = _scope(host, caller)
     today = host.today()
-    graph = _graph(host, scope)
+    graph = _graph(host, caller, scope)
     fresh = {"as_of": graph.as_of(today), "newest_by_source": graph.fresh(today), "part_not_loaded": graph.missing}
     answer = {
         "status": "ok",

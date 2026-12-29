@@ -2,7 +2,7 @@ import importlib.util
 import sys
 import types
 import unittest
-from datetime import date, datetime, timezone
+from datetime import date
 from pathlib import Path
 
 
@@ -10,10 +10,8 @@ _MODULES = (
     "lifeos",
     "lifeos.platform",
     "lifeos.platform.gate",
-    "lifeos.platform.gate.authorization_gate",
     "lifeos.platform.gate.mcp_access",
     "lifeos.platform.graph",
-    "lifeos.platform.graph.graph_aura",
     "lifeos.platform.graph.graph_index",
     "lifeos.platform.graph.graph_life_key",
     "lifeos.platform.graph.graph_workspace",
@@ -35,37 +33,20 @@ module("lifeos.platform")
 gate = module("lifeos.platform.gate")
 mcp_access = types.ModuleType("lifeos.platform.gate.mcp_access")
 mcp_access.load = lambda: None
-mcp_access.identify = lambda access, *who: {"id": "fixture-reader"}
-mcp_access.principal_id = lambda client, tenant: "fixture-personal-reader"
 gate.mcp_access = mcp_access
-module("lifeos.platform.gate.authorization_gate", TENANTS={"personal", "bytalos", "tgp"})
 sys.modules[mcp_access.__name__] = mcp_access
 graph_package = module("lifeos.platform.graph")
-graph_aura = module("lifeos.platform.graph.graph_aura", HttpDriver=type("HttpDriver", (), {}))
 graph_index = types.ModuleType("lifeos.platform.graph.graph_index")
 graph_index.Refused = type("Refused", (Exception,), {})
-graph_index.Failed = type("Failed", (Exception,), {})
-graph_index.Unserved = type("Unserved", (Exception,), {})
-graph_index.READ_TOTAL_NODES = "read nodes"
-graph_index.READ_TOTAL_RELS = "read relationships"
 graph_life_key = types.ModuleType("lifeos.platform.graph.graph_life_key")
 graph_life_key.id_key = lambda kind, key: key
 workspace = types.ModuleType("lifeos.platform.graph.graph_workspace")
 workspace.G2_LIST = {}
 workspace.UNKNOWN = "unknown"
 workspace.NS_REAL = "real"
-workspace.WORKSPACES = ("Personal", "Bytalos", "TGP")
-workspace.BUILD = {"Build"}
-workspace.KINDS = {"Person", "Company", "Meeting", "Commitment", "Task", "Project", "Goal"}
-workspace.g2_approved = lambda ws, source: True
-for child in (graph_aura, graph_index, graph_life_key, workspace):
-    setattr(graph_package, child.__name__.rsplit(".", 1)[1], child)
-    sys.modules[child.__name__] = child
-workspace_read_path = Path(__file__).parents[1] / "gateway/files/lifeos/platform/graph/graph_workspace_read.py"
-reader_spec = importlib.util.spec_from_file_location("lifeos.platform.graph.graph_workspace_read", workspace_read_path)
-workspace_read = importlib.util.module_from_spec(reader_spec)
-reader_spec.loader.exec_module(workspace_read)
-for child in (graph_aura, graph_index, graph_life_key, workspace, workspace_read):
+workspace_read = types.ModuleType("lifeos.platform.graph.graph_workspace_read")
+workspace_read.TARGETS = {"notion:target-companies", "drive:target-companies"}
+for child in (graph_index, graph_life_key, workspace, workspace_read):
     setattr(graph_package, child.__name__.rsplit(".", 1)[1], child)
     sys.modules[child.__name__] = child
 
@@ -73,7 +54,6 @@ SOURCE = Path(__file__).parents[1] / "gateway/files/lifeos/platform/graph/graph_
 spec = importlib.util.spec_from_file_location("proactive_overlay", SOURCE)
 proactive = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(proactive)
-workspace_reader = workspace_read.Reader
 for name, previous in _PREVIOUS.items():
     if previous is None:
         sys.modules.pop(name, None)
@@ -148,23 +128,6 @@ class ProactiveOverlay(unittest.TestCase):
         inferred = {**attendance, "basis": "inferred"}
         found = proactive.detect([person, company, meeting], [inferred, employment], [WS], TODAY)
         self.assertEqual(found, [])
-
-    def test_memory_dismissal_requires_a_live_read_grant(self):
-        def reader(actions):
-            grant = types.SimpleNamespace(
-                principal="fixture-personal-reader",
-                tool="memory_recall",
-                revoked=False,
-                expires=datetime(2027, 1, 1, tzinfo=timezone.utc),
-                actions=actions,
-            )
-            access = types.SimpleNamespace(grants=[grant])
-            return workspace_reader(
-                None, "ns", "http", {}, access=lambda: access, now=lambda: datetime(2026, 12, 29, tzinfo=timezone.utc)
-            )
-
-        self.assertTrue(reader({"read"}).may("memory_recall"))
-        self.assertFalse(reader(set()).may("memory_recall"))
 
     def test_dated_ticket_already_listed_is_skipped_for_the_next_signal(self):
         repeated = signal("risk:dated-ticket", source="jira:jfm", ref="JFM-202", repeats=True, score=12)

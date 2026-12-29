@@ -463,12 +463,13 @@ def _v7(host, query, allowed, n):
     return found
 
 
-def _v8(host, query, allowed, n, tickets):
+def _v8(host, query, allowed, n, records):
     shut = _held(host).shut
     with _own(host) as db:
         marks = ",".join("?" * len(allowed))
-        kind = "LIKE" if tickets else "NOT LIKE"
-        picked = f"SELECT id, vector, ref FROM passage WHERE ws IN ({marks}) AND ref {kind} 'jira:%'"
+        kind = "IN" if records else "NOT IN"  # records are tickets and table rows; the rest are whole documents
+        kept = "SELECT ref FROM doc WHERE src LIKE 'jira:%' OR src LIKE 'notiondb:%'"
+        picked = f"SELECT id, vector, ref FROM passage WHERE ws IN ({marks}) AND ref {kind} ({kept})"
         rows = [r for r in db.execute(picked, sorted(allowed)) if r[2] not in shut]
         found, seen = [], set()
         for score, (ident, _, _) in _best(rows, query, n, 1):
@@ -495,7 +496,7 @@ def _memory(host, caller, question, query, n):
 
 def _turns(own, rest):
     """His listed documents and everything else in turn, the closer of each two first. By score alone, the far larger body
-    of other pages (job postings, plans) reads like a question and pushes his own documents out of the answer."""
+    of other pages (job postings, plans) reads like a question and pushes his documents out of the answer."""
     near = lambda p: -p["score"]  # noqa: E731
     own, rest = sorted(own, key=near), sorted(rest, key=near)
     return [p for pair in itertools.zip_longest(own, rest) for p in sorted((x for x in pair if x), key=near)]
@@ -511,7 +512,7 @@ def brain_search(host, caller, question, workspace=None, limit=None):
     reads = (
         ("v8 index", own, lambda: _v8(host, query, allowed, n, False)),
         ("notion sections", rest, lambda: _v7(host, query, allowed, n) if V7_WS in allowed else []),
-        ("v8 tickets", rest, lambda: _v8(host, query, allowed, n, True)),
+        ("v8 records", rest, lambda: _v8(host, query, allowed, n, True)),
         ("memory", rest, lambda: _memory(host, caller, question, query, n) if V7_WS in allowed else []),
     )
     for name, lane, read in reads:

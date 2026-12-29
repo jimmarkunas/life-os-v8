@@ -2,33 +2,21 @@ import unittest
 
 from brain import career, contract
 
-LISTING = [
+TABLE = [
     {"ref": "`notion:aaa`", "what": "Evidence table", "workspace": "Personal", "use": "load"},
     {"ref": "drive:cv1", "what": "A CV", "workspace": "Personal", "use": "load"},
     {"ref": "drive:mx1", "what": "A matrix", "workspace": "Personal", "use": "load"},
+    {"ref": "drive:jobs2", "what": "Another job table", "workspace": "Personal", "use": "load"},
+    {"ref": "notion:d0", "what": "Deep chain", "workspace": "Personal", "use": "load"},
     {"ref": "notion:txt", "what": "Text only", "workspace": "Personal", "use": "text"},
     {"ref": "notion:bz", "what": "Other workspace", "workspace": "Bytalos", "use": "load"},
     {"ref": "drive:bad", "what": "Cannot be read", "workspace": "Personal", "use": "load"},
     {"ref": "notiondb:xyz", "what": "A database", "workspace": "Personal", "use": "load"},
 ]
 MAIL, PHONE = "jane" + "@" + "example.com", "+1 555 " + "123 4567"
-CV = f"""# Skills
-- Languages: Python, Rust
-Contact: {MAIL}, {PHONE}
-
-# Experience
-## Lead at Acme Widgets, Inc. (2018 - 2021)
-- Cut release time by 40%
-- Tools: Python, Kubernetes
-
-## Analyst | Beta Works | 2015-2018
-- Wrote weekly reports
-- Led a budget review for 5 people
-- Lives at 12 Oak Street
-- Won $2M of work
-
-## Intern
-- Unclear employer, so nothing is made
+CV = f"""# Experience
+Lead at Acme Widgets Ltd (2018 - 2021). Cut release time by 40%. Tools: Python, Kubernetes, Go.
+Analyst at Beta Works. Wrote weekly reports. Rust and Zig on the side. Contact: {MAIL}, {PHONE}
 """
 HEAD = [
     "Outcomes",
@@ -46,7 +34,7 @@ JOBS = [
         "Acme Widgets Ltd",
         "Lead",
         "Platform move",
-        "Python, C++",
+        "Python, C++, Go",
         "Reviewed",
         "yes",
         "2019-2022",
@@ -54,8 +42,26 @@ JOBS = [
         "",
     ],
     ["Never reviewed", "Draft Co", "", "Draft work", "", "Draft", "yes", "", "", ""],
-    ["Saved $2M a year", "Rich Co", "Head", "Big bet", "Go", "Reviewed", "yes", "", "", "9 people, budget owner"],
+    [
+        "Saved 5 million dollars",
+        "Rich Co",
+        "Head",
+        "Big bet",
+        "Rust",
+        "Reviewed",
+        "yes",
+        "2015 2016 2017 2018",
+        "",
+        "9 people, budget owner",
+    ],
 ]
+SHEET = (
+    "[Jobs, header] Company | Title | Dates | Outcome | Skills | Source links\n"
+    "[Jobs, row 2] Acme Widgets Ltd | Lead |  | Trained a team | Kubernetes | Team note\n"  # same job: no dates, no program
+    "[Jobs, row 3] Acme Widgets Ltd | Lead | 2010-2012 | Early work | | \n"  # other dates: another job
+    "[Jobs, row 4] Beta Works | Analyst | 2015-2018 | Wrote weekly reports | | \n"
+    "[Jobs, row 5] Gamma Labs | Analyst | 2016-2017 | Paid 150,000 a year, from Austin, TX 78701 | | \n"
+)
 
 
 def block(kind, text="", **more):
@@ -79,27 +85,27 @@ PAGES = {
     "bbb": {
         "title": "Child",
         "edited": "2026-11-02T00:00:00Z",
-        "blocks": [
-            block("heading_1", "Skills"),
-            block("paragraph", "Go, Zig"),
-            block("child_page", id="ccc"),
-        ],
-    },  # fmt: skip
+        "blocks": [block("paragraph", "Zig, Go"), block("child_page", id="ccc")],
+    },
+    **{
+        f"d{i}": {"title": "Chain", "edited": "2026-11-02", "blocks": [block("child_page", id=f"d{i + 1}")]}
+        for i in range(4)
+    },
 }
 TABLES = {"t1": [table_row(HEAD)] + [table_row(r) for r in JOBS]}
 DRIVE = {
     "cv1": {"title": "CV six", "edited": "2026-12-20", "text": CV},
-    "mx1": {
-        "title": "Matrix",
-        "edited": "2026-12-21",
-        "text": "[Skills, header] Skill | Evidence\n[Skills, row 2] Rust | Public repo\n[Skills, row 3] Welding | ",
-    },  # fmt: skip
-}
+    "mx1": {"title": "Matrix", "text": "[Skills, header] Skill | Evidence\n[Skills, row 2] Rust | Public repo\n[Skills, row 3] Welding | "},
+    "jobs2": {"title": "Jobs", "edited": "2026-12-22", "text": SHEET},
+}  # fmt: skip
 
 
 class Readers:
     def __init__(self):
         self.calls = []
+
+    def today(self):
+        return "2026-12-29"
 
     def notion(self, path, body=None):
         self.calls.append(path)
@@ -113,8 +119,11 @@ class Readers:
             }
         if ident in TABLES:  # a table's rows come in two pages
             first = "start_cursor" not in path
-            rows = TABLES[ident]
-            return {"results": rows[:2] if first else rows[2:], "has_more": first, "next_cursor": "c2"}
+            return {
+                "results": TABLES[ident][:2] if first else TABLES[ident][2:],
+                "has_more": first,
+                "next_cursor": "c2",
+            }
         if ident not in PAGES:
             raise OSError("down")
         return {"results": PAGES[ident]["blocks"], "has_more": False}
@@ -126,76 +135,84 @@ class Readers:
 class CareerTest(unittest.TestCase):
     def setUp(self):
         self.readers = Readers()
-        self.records, self.links, self.failed = career.rows(self.readers, LISTING)
-        self.by_kind = {}
+        self.records, self.links, self.failed = career.rows(self.readers, TABLE)
+        self.by_kind, self.ids = {}, {}
         for r in self.records:
             self.by_kind.setdefault(r["kind"], []).append(r)
+            self.ids[f"{r['ws']}/{r['kind']}:{r['key']}"] = r
 
     def names(self, kind):
         return sorted(r.get("name", "") for r in self.by_kind.get(kind, []))
 
+    def proofs(self, record):
+        rid = next(i for i, r in self.ids.items() if r is record)
+        return {self.ids[x["dst"]]["ref"] for x in self.links if x["src"] == rid and x["type"] == "SUPPORTED_BY"}
+
     def test_only_personal_load_rows_are_read_and_failures_are_named(self):
-        sources = {r["source"] for r in self.records} | {link["source"] for link in self.links}
-        self.assertEqual(sources, {"notion:aaa", "notion:bbb", "drive:cv1", "drive:mx1"})
+        sources = {r["source"] for r in self.records} | {x["source"] for x in self.links}
+        self.assertEqual(sources, {"notion:aaa", "notion:bbb", "drive:cv1", "drive:mx1", "drive:jobs2"})
         self.assertEqual(
-            sorted(self.failed), ["drive:bad", "notion:ccc"]
-        )  # pages below a page are read; unreadable ones named
+            sorted(self.failed), ["drive:bad", "notion:ccc", "notion:d4"]
+        )  # unreadable, and cut off by the depth limit
         self.assertFalse([c for c in self.readers.calls if "txt" in c or "bz" in c or "xyz" in c])
 
-    def test_ids_are_v7s_and_one_employer_is_one_record(self):
-        company = career._key("co", "Acme Widgets")
-        self.assertEqual(career._key("co", "Acme Widgets Ltd"), company)
-        ids = [r["id"] for r in self.by_kind["Company"]]
-        self.assertEqual(ids.count(f"Personal/Company:{company}"), 1)
-        self.assertEqual(len(ids), len(set(ids)))
-        self.assertEqual(career._key("skill", career._term("C++")), career._key("skill", "c plus plus"))
+    def test_facts_come_only_from_tables_never_from_prose(self):
+        self.assertEqual(
+            self.names("Skill"), ["C++", "Go", "Kubernetes", "Python", "Rust", "Welding"]
+        )  # Zig is only in prose
+        self.assertNotIn("Cut release time by 40%", self.names("Outcome"))
+        self.assertEqual(self.names("Company"), ["Acme Widgets Ltd", "Beta Works", "Gamma Labs", "Rich Co"])
 
-    def test_one_job_is_one_experience_and_career_evidence_wins(self):
-        lead = [r for r in self.by_kind["Experience"] if r["name"] == "Platform move"]
-        self.assertEqual(len(lead), 1)  # the CV's "Lead" at the same company names no program: the same job
-        self.assertEqual((lead[0]["dates"], lead[0]["source"]), ("2019-2022", "notion:aaa"))
-        self.assertEqual(lead[0]["source_version"], "2026-12-01")
-        proofs = {link["dst"] for link in self.links if link["type"] == "SUPPORTED_BY" and link["src"] == lead[0]["id"]}
-        self.assertEqual(len(proofs), 2)  # its own evidence and the CV's
-        self.assertNotIn("Cut release time by 40%", self.names("Outcome"))  # no second fact from the weaker source
-        self.assertEqual(len(self.by_kind["Experience"]), 3)
+    def test_prose_is_one_evidence_that_supports_exact_names_only(self):
+        evidence = [r for r in self.by_kind["Evidence"] if r["ref"] == "drive:cv1"]
+        self.assertEqual([r["name"] for r in evidence], ["CV six"])
+        by_name = {r["name"]: r for r in self.by_kind["Skill"]}
+        self.assertIn("drive:cv1", self.proofs(by_name["Python"]))
+        self.assertIn("drive:cv1", self.proofs(by_name["Kubernetes"]))
+        self.assertNotIn("drive:cv1", self.proofs(by_name["C++"]))  # fewer than 3 letters, and not in the text
+        self.assertNotIn("drive:cv1", self.proofs(by_name["Go"]))  # 2 letters
+        self.assertNotIn("drive:cv1", self.proofs(by_name["Welding"]))
+        acme = next(r for r in self.by_kind["Experience"] if r["name"] == "Platform move")
+        self.assertIn("drive:cv1", self.proofs(acme))
 
-    def test_tables_blocks_and_cv_sections(self):
+    def test_same_job_merges_keeps_both_sides_and_different_dates_make_two(self):
+        acme = [r for r in self.by_kind["Experience"] if "dates" in r and "2019" in r["dates"]]
+        self.assertEqual(len(acme), 1)  # the sheet's row has no dates and no program: the same job
+        self.assertEqual(
+            (acme[0]["name"], acme[0]["dates"], acme[0]["source"]), ("Platform move", "2019-2022", "notion:aaa")
+        )
         self.assertIn("Cut release time by half", self.names("Outcome"))
-        self.assertIn("Wrote weekly reports", self.names("Outcome"))
-        self.assertIn("Led a budget review for 5 people", self.names("Outcome"))  # the word budget alone stays
-        self.assertEqual(self.names("Company"), ["Acme Widgets Ltd", "Beta Works", "Rich Co"])
-        self.assertEqual({link["type"] for link in self.links}, {"AT", "DEMONSTRATES", "LED_TO", "SUPPORTED_BY"})
-        rich = next(r for r in self.by_kind["Experience"] if r["name"] == "Big bet")
-        self.assertEqual(rich["scale"], "9 people, budget owner")
+        self.assertIn("Trained a team", self.names("Outcome"))  # both sides' outcomes stay
+        self.assertTrue({"Python", "Kubernetes"} <= set(self.names("Skill")))
+        other = [r for r in self.by_kind["Experience"] if r.get("dates") == "2010-2012"]
+        self.assertEqual(len(other), 1)  # other dates: another job
+        self.assertEqual(len(self.by_kind["Experience"]), 5)
 
-    def test_only_stated_skills_and_matrix_evidence(self):
-        self.assertEqual(self.names("Skill"), ["C++", "Go", "Python", "Rust", "Welding", "Zig"])
-        rust = next(r for r in self.by_kind["Skill"] if r["name"] == "Rust")
-        self.assertEqual(len([x for x in self.links if x["src"] == rust["id"] and x["type"] == "SUPPORTED_BY"]), 1)
-        welding = next(r for r in self.by_kind["Skill"] if r["name"] == "Welding")
-        self.assertEqual([x for x in self.links if x["src"] == welding["id"]], [])
-
-    def test_unreviewed_rows_unclear_jobs_and_actual_private_values_are_left_out(self):
+    def test_amounts_addresses_and_phones_are_skipped_but_dates_are_not_phones(self):
         text = repr((self.records, self.links)).lower()
-        for word in ("draft co", "never reviewed", "unclear employer", "$2m", "oak street", "jane@", "555"):
+        for word in ("draft co", "never reviewed", "5 million", "150,000", "austin", "jane@", "555"):
             self.assertNotIn(word, text)
+        rich = next(r for r in self.by_kind["Experience"] if r["name"] == "Big bet")
+        self.assertEqual(rich["dates"], "2015 2016 2017 2018")
+        self.assertEqual(rich["scale"], "9 people, budget owner")  # the word budget alone stays
         self.assertEqual(career._ok("call +44 20 " + "7946 0958"), "")
-        self.assertEqual(career._ok("fee of £" + "500"), "")
-        self.assertEqual(career._ok("passport no " + "X1234567"), "")
-        same = "budget and revenue for 5 people to drive"
-        self.assertEqual(career._ok(same), same)
-        self.assertEqual(career._ok("passport office liaison"), "passport office liaison")
+        self.assertEqual(career._ok("paid 150,000 a year"), "")
+        self.assertEqual(career._ok("lives in Austin, TX " + "78701"), "")
+        self.assertEqual(career._ok("shipped 10 releases a month"), "shipped 10 releases a month")
 
-    def test_shapes_follow_the_contract(self):
+    def test_records_have_no_id_and_a_date_is_always_known(self):
         for r in self.records:
+            self.assertNotIn("id", r)
             self.assertIn(r["kind"], contract.KINDS)
-            self.assertEqual((r["ws"], r["id"]), ("Personal", f"Personal/{r['kind']}:{r['key']}"))
-            self.assertTrue(r["source"] and r["source_version"])
-        ids = {r["id"] for r in self.records}
-        for link in self.links:
-            self.assertIn(link["type"], contract.LINKS)
-            self.assertTrue(link["src"] in ids and link["dst"] in ids)
+            self.assertEqual(r["ws"], "Personal")
+            self.assertRegex(r["source_version"], r"^\d{4}-\d\d-\d\d$")
+        self.assertEqual(
+            next(r for r in self.by_kind["Evidence"] if r["ref"] == "drive:mx1")["source_version"], "2026-12-29"
+        )
+        for x in self.links:
+            self.assertIn(x["type"], contract.LINKS)
+            self.assertTrue(x["src"] in self.ids and x["dst"] in self.ids)
+            self.assertEqual(x["basis"], "confirmed")
 
     def test_same_hash_as_v7_when_it_is_installed(self):
         try:
@@ -204,7 +221,7 @@ class CareerTest(unittest.TestCase):
             self.skipTest("V7 is not installed here")
         for text in ("The Acme Widgets Ltd", "C++", "R&D Lab, Inc."):
             self.assertEqual(career._key("co", career._term(text)), v7.key("co", v7.term(text)))
-        self.assertEqual(career._id_key("experience", "AB-cd"), v7.id_key("experience", "AB-cd"))
+        self.assertEqual(career._id_key("evidence", "AB-cd"), v7.id_key("evidence", "AB-cd"))
 
 
 if __name__ == "__main__":

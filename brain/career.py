@@ -1,12 +1,15 @@
-"""Jim's resumes, CVs and matrices as graph rows (Personal workspace only). load.py writes the rows.
+"""Jim's career tables as graph rows (Personal workspace only). load.py writes the rows.
 
-rows(readers) -> (records, links, failed). `readers` are the Host's raw readers (notion(path) is the Notion API, drive(id) gives
-{title, edited, text}, a sheet one row a line as DRIVE_ROWS); the source list is sources.read(readers): ref, what, workspace, use.
-Only Personal rows with Use load are read, a page's row with the pages below it. `failed` are refs not read: load.py keeps their rows.
-Only what a source states (no inferred skill); every record and link keeps its source ref and date; ids are V7's. One job is one
-Experience (same company and role, when either side names no program); the Career Evidence table wins, then the list's order, and
-the other version adds only a SUPPORTED_BY link to its Evidence. A value is skipped only if it holds an actual amount of money,
-address, phone number, email or identity number.
+rows(readers, table) -> (records, links, failed). `table` is the source list as refresh() has read it (dicts with ref, what,
+workspace, use); `readers` are the Host's raw readers (notion(path) is the Notion API, drive(id) gives {title, edited, text},
+a sheet one row a line as DRIVE_ROWS). Only Personal rows with Use load are read, a page's row with the pages below it.
+`failed` are the refs not read or cut off by a limit; load.py keeps the career rows it did not try.
+
+Facts (Experience, Company, Skill, Outcome) come only from tables with named columns, never from prose. A page or file with text
+makes one Evidence record (its ref and title); it supports a fact only where the exact employer or skill name (3 letters or more)
+stands in its text as a whole phrase. Two rows are one Experience when company and role agree and program and dates agree or one
+side leaves them empty; the Career Evidence table (Employer, Status, On resume) wins a field, then the list's order. Ids are V7's.
+A value is skipped when it holds an actual amount of money, address, phone number, email or identity number.
 """
 
 import hashlib
@@ -39,21 +42,26 @@ def _term(text):
 
 
 _NEVER = re.compile(
-    r"[$£€¥]\s?\d|\b\d[\d,.]*\s?(?:k|m|bn)?\s?(?:usd|gbp|eur|dollars?|pounds?|euros?)\b|\b(?:usd|gbp|eur)\s?\d"  # an amount
+    r"[$£€¥]\s?\d|\b\d[\d,.]*\s?(?:thousand|million|billion|k|m|bn)?\s?(?:usd|gbp|eur|dollars?|pounds?|euros?)\b|\b(?:usd|gbp|eur)\s?\d"
+    r"|\b(?:\d{1,3}(?:,\d{3})+|\d{5,}|\d+(?:\.\d+)?\s?k)\s+(?:a|per)\s+(?:year|annum|month|week)\b"  # a pay rate
     r"|\S+@\S+\.\S+"  # email
     r"|\b[A-Z]{1,2}\d[A-Z\d]?\s?\d[A-Z]{2}\b|\b\d{5}-\d{4}\b"  # postcode
     r"|\b\d{3}-\d{2}-\d{4}\b|\b[A-Z]{2}\s?\d{2}\s?\d{2}\s?\d{2}\s?[A-D]\b|\b\d{9,}\b"  # identity numbers
     r"|\b(?:passport|ssn|nino|brp|national insurance)\b\W{0,4}(?:no\.?|number|#)?\W{0,3}(?=[A-Z0-9]*\d)[A-Z0-9]{6,}",
     re.I,
 )
-_STREET = re.compile(r"\b\d{1,5}\s+(?:[A-Z][a-z]+\s){1,3}(?:Street|St|Road|Rd|Avenue|Ave|Lane|Ln|Drive|Dr|Boulevard|Blvd|Court|Ct|Way)\b")  # fmt: skip
+_STREET = re.compile(  # an address: a street line, or "City, ST 12345"
+    r"\b\d{1,5}\s+(?:[A-Z][a-z]+\s){1,3}(?:Street|St|Road|Rd|Avenue|Ave|Lane|Ln|Drive|Dr|Boulevard|Blvd|Court|Ct|Way)\b"
+    r"|\b[A-Z][A-Za-z.]+(?:\s[A-Z][A-Za-z.]+)*,\s?[A-Z]{2}\s\d{5}(?:-\d{4})?\b"
+)
 _PHONE = re.compile(r"\+?\d[\d\s().-]{7,}\d")
 
 
-def _ok(value):
-    """The value in one line, or "" when it holds an actual amount of money, address, phone number, email or identity number."""
+def _ok(value, dates=False):
+    """The value in one line, or "" when it holds an actual amount of money, address, phone number, email or identity number.
+    A dates value is never read as a phone number."""
     text = " ".join(str(value or "").split())
-    phone = any(sum(c.isdigit() for c in m) >= 9 for m in _PHONE.findall(text))
+    phone = not dates and any(sum(c.isdigit() for c in m) >= 9 for m in _PHONE.findall(text))
     return "" if phone or _NEVER.search(text) or _STREET.search(text) else text[:MAX_TEXT]
 
 
@@ -113,7 +121,7 @@ def _read_drive(readers, ident):
         if not (m := re.match(DRIVE_ROWS, line)):
             lines.append(line)
             continue
-        cells = [c.strip() for c in m["cells"].split(" | ")]
+        cells = [c.strip() for c in re.split(r"\s\|(?=\s|$)", m["cells"])]  # an empty cell stays empty
         sheet = sheets.setdefault(m["tab"], {"head": None, "rows": []})
         if m["row"] is None:
             sheet["head"] = cells
@@ -123,9 +131,9 @@ def _read_drive(readers, ident):
             "tables": [{"rows": s["rows"]} for s in sheets.values() if s["rows"]]}  # fmt: skip
 
 
-def _documents(readers, listing):
-    """-> (documents, refs that could not be read). A page's load row always includes the pages below it."""
-    mine = [r for r in listing if r["workspace"].strip().lower() == "personal" and r["use"].strip().lower() == "load"]
+def _documents(readers, table):
+    """-> (documents, refs not read or cut off by a limit). A page's load row always includes the pages below it."""
+    mine = [r for r in table if r["workspace"].strip().lower() == "personal" and r["use"].strip().lower() == "load"]
     queue = [(r["ref"].strip("` "), 0) for r in mine]
     docs, seen, failed = [], set(), []
     while queue:
@@ -135,17 +143,16 @@ def _documents(readers, listing):
             continue
         seen.add(ref)
         if len(docs) >= MAX_DOCS or depth > MAX_DEPTH:
-            failed.append(ref)  # not read this time: load.py keeps its last rows
+            failed.append(ref)  # cut off by a limit: load.py keeps its last rows
             continue
         try:
             doc = (_read_notion if kind == "notion" else _read_drive)(readers, ident)
         except Exception:  # never a value in the error: the ref only
             failed.append(ref)
             continue
-        docs.append({
-            "ref": ref, "title": _ok(doc.get("title")), "text": str(doc.get("text") or ""), "tables": doc.get("tables") or [],
-            "day": day if re.fullmatch(r"\d{4}-\d\d-\d\d", day := str(doc.get("edited") or "")[:10]) else "unknown",
-        })  # fmt: skip
+        day = str(doc.get("edited") or "")[:10]
+        docs.append({"ref": ref, "title": _ok(doc.get("title")), "text": str(doc.get("text") or ""),
+                     "tables": doc.get("tables") or [], "day": day if re.fullmatch(r"\d{4}-\d\d-\d\d", day) else readers.today()})  # fmt: skip
         queue += [("notion:" + str(c).removeprefix("notion:"), depth + 1) for c in doc.get("children") or []]
     return docs, failed
 
@@ -168,95 +175,53 @@ def _columns(row):
     return out
 
 
-def _job(doc, rank, employer, role, program, dates, scale, outcomes, skills, proof):
-    return {"t": "job", "doc": doc, "rank": rank, "employer": _ok(employer), "role": _ok(role), "program": _ok(program),
-            "dates": _ok(dates), "scale": _ok(scale), "outcomes": outcomes, "skills": skills, "proof": proof}  # fmt: skip
-
-
-def _table_facts(doc, table, n):
+def _facts(doc, table, n):
+    """The jobs and skills a table states, by its column headings. Career Evidence (Employer, Status, On resume) comes first."""
     rows = [_columns(r) for r in table.get("rows") or []]
-    heads = set().union(*(set(c) for c in rows)) if rows else set()
-    career = {"employer", "status", "on_resume"} <= heads  # Career Evidence: V7 takes only reviewed rows on the resume
+    career = {"employer", "status", "on_resume"} <= set().union(*rows) if rows else False
     for c in rows:
         if career and (_norm(c.get("status")) != "reviewed" or _norm(c.get("on_resume")) == "no"):
             continue
         proof = _ok(c.get("proof"))
-        if c.get("employer") and _ok(c["employer"]):
+        if _ok(c.get("employer")):
             outcome = _ok(c.get("outcome"))
-            yield _job(doc, 0 if career else n + 1, c["employer"], c.get("role"), c.get("program"), c.get("dates"), c.get("scale"),
-                       [outcome] if outcome else [], _list(c.get("skills")), proof)  # fmt: skip
-        elif c.get("skill"):
-            for skill in _list(c["skill"]):
-                yield {"t": "claim", "doc": doc, "rank": n + 1, "skill": skill, "proof": proof}
+            yield {"t": "job", "doc": doc, "rank": 0 if career else n + 1, "employer": _ok(c["employer"]), "role": _ok(c.get("role")),
+                   "program": _ok(c.get("program")), "dates": _ok(c.get("dates"), dates=True), "scale": _ok(c.get("scale")),
+                   "outcomes": [outcome] if outcome else [], "skills": _list(c.get("skills")), "proof": proof}  # fmt: skip
+        else:
+            for skill in _list(c.get("skill")):
+                yield {"t": "skill", "doc": doc, "rank": n + 1, "skill": skill, "proof": proof}
 
 
-_DATES = r"(?:[A-Za-z]{3,9}\.?\s+)?(?:19|20)\d\d(?:\s*(?:-|–|—|to)\s*(?:present|current|now|(?:[A-Za-z]{3,9}\.?\s+)?(?:19|20)\d\d))?"
-_BULLET = re.compile(r"^\s*(?:[-*•▪]|\d+[.)])\s+")
-_SKILLS = ("skill", "tools", "technolog", "competenc", "technical")
-_JOBS = ("experience", "employment", "work history", "career")
+def _says(text, name):
+    """The exact name, 3 letters or more, stands in the text as a whole phrase."""
+    return sum(c.isalpha() for c in name) >= 3 and bool(
+        re.search(rf"(?<![A-Za-z0-9]){re.escape(name)}(?![A-Za-z0-9])", text, re.I)
+    )
 
 
-def _entry(header):
-    """'Role at Employer (dates)' or 'Role | Employer | dates' -> (role, employer, dates); None when it is not stated."""
-    found = re.search(_DATES, header)
-    dates = found.group(0) if found else ""
-    rest = header.replace(dates, " ") if dates else header
-    parts = [p.strip(" ()[]:") for p in re.split(r"\s*[|–—]\s*|\s+at\s+|,\s+|\s+-\s+", rest) if p.strip(" ()[]:")]
-    return (parts[0], parts[1], dates) if len(parts) >= 2 else None
+def _same(a, b):
+    """The same job: dates and program agree, or one side leaves one empty."""
+    return all(
+        not x or not y or _norm(x) == _norm(y) for x, y in ((a["program"], b["program"]), (a["dates"], b["dates"]))
+    )
 
 
-def _text_facts(doc, n):
-    section, job, depth = "", None, 0
-    for raw in doc["text"].splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        bullet = _BULLET.match(line)
-        body = line[bullet.end() :].strip() if bullet else line
-        level = len(line) - len(line.lstrip("#"))
-        title = body.lstrip("# ").rstrip(":").strip()
-        low = title.lower()
-        named = any(w in low for w in _SKILLS + _JOBS) and len(title) <= 30 and "," not in title
-        plain = not bullet and not level and len(line) <= 50 and (line.isupper() or (named and section != "job"))
-        if (level and not (section == "job" and level > depth)) or plain:
-            section = "skill" if any(w in low for w in _SKILLS) else "job" if any(w in low for w in _JOBS) else ""
-            job, depth = None, level
-        elif section == "skill":
-            for skill in _list(re.sub(r"^[^:]{1,40}:\s*", "", body)):
-                yield {"t": "skill", "doc": doc, "rank": n + 1, "skill": skill}
-        elif section == "job" and (level or not bullet):
-            parsed = _entry(title)
-            job = None
-            if parsed and _ok(parsed[1]):
-                job = _job(doc, n + 1, parsed[1], parsed[0], "", parsed[2], "", [], [], "")
-                yield job
-        elif section == "job" and job is not None:
-            tools = re.match(r"(?:skills|tools|technologies|systems|stack)\s*:\s*(.+)", body, re.I)
-            if tools:
-                job["skills"] += _list(tools.group(1))
-            elif _ok(body):
-                job["outcomes"].append(_ok(body))
-
-
-def rows(readers, listing=None):
-    """-> (records, links, failed). `listing` is sources.read(readers), read here when not given."""
-    if listing is None:
-        from brain import sources  # ORCA-CC1's file, imported here so this one loads without it
-
-        listing = sources.read(readers)
-    docs, failed = _documents(readers, listing)
-    facts = []
-    for n, doc in enumerate(docs):
-        for table in doc["tables"]:
-            facts += _table_facts(doc, table, n)
-        facts += _text_facts(doc, n)
-    facts.sort(key=lambda f: f["rank"])  # Career Evidence first, then the source list's order
-    recs, links, groups = {}, {}, {}
+def rows(readers, table):
+    docs, failed = _documents(readers, table)
+    facts = [f for n, doc in enumerate(docs) for t in doc["tables"] for f in _facts(doc, t, n)]
+    facts.sort(key=lambda f: f["rank"])  # Career Evidence first, then the list's order
+    recs, links, jobs, said = (
+        {},
+        {},
+        {},
+        [],
+    )  # said: (record id, the name a text must hold, kind) to check against prose
 
     def node(kind, k, doc, name, **fields):
         rid = f"{WS}/{kind}:{k}"
         recs.setdefault(rid, {
-            "id": rid, "kind": kind, "ws": WS, "key": k, "source": doc["ref"], "source_version": doc["day"],
+            "kind": kind, "ws": WS, "key": k, "source": doc["ref"], "source_version": doc["day"],
             **({"name": name} if name else {}), **{a: b for a, b in fields.items() if b},
         })  # fmt: skip
         return rid
@@ -272,27 +237,38 @@ def rows(readers, listing=None):
 
     for f in facts:
         doc = f["doc"]
-        if f["t"] != "job":  # a skill, or a skill with the evidence a matrix names for it
+        if f["t"] == "skill":
             sid = node("Skill", _key("skill", _term(f["skill"])), doc, f["skill"])
-            if f.get("proof"):
+            said.append((sid, f["skill"]))
+            if f["proof"]:
                 link("SUPPORTED_BY", sid, evidence(doc, f["proof"]), doc)
             continue
         cid = node("Company", _key("co", _term(f["employer"])), doc, f["employer"])
-        role, program = _norm(f["role"]), _norm(f["program"])
-        same = [e for p, e in groups.get((cid, role), ()) if not (p and program) or p == program]
-        if same:  # the same job, as one side names no program: no new fact, only a link to this evidence
-            link("SUPPORTED_BY", same[0], evidence(doc), doc)
-            continue
-        k = _key("experience", f"{cid}|{role}|{program}")
-        eid = node("Experience", k, doc, f["program"] or f["role"], dates=f["dates"], scale=f["scale"])
-        groups.setdefault((cid, role), []).append((program, eid))
-        link("AT", eid, cid, doc)
+        role = _norm(f["role"])
+        eid = next((e for e, g in jobs.get((cid, role), ()) if _same(f, g)), None)
+        if eid is None:  # a new job; a later row of the same job only adds to it
+            eid = node("Experience", _key("experience", f"{cid}|{role}|{_norm(f['program'])}|{_norm(f['dates'])}"), doc,
+                       f["program"] or f["role"], dates=f["dates"], scale=f["scale"])  # fmt: skip
+            jobs.setdefault((cid, role), []).append((eid, f))
+            link("AT", eid, cid, doc)
+            said.append((eid, f["employer"]))
+        for field in ("dates", "scale"):  # the stronger source's value stays; an empty one is filled
+            if f[field] and field not in recs[eid]:
+                recs[eid][field] = f[field]
         link("SUPPORTED_BY", eid, evidence(doc), doc)
         for skill in f["skills"]:
             sid = node("Skill", _key("skill", _term(skill)), doc, skill)
             link("DEMONSTRATES", eid, sid, doc)
+            said.append((sid, skill))
         for text in f["outcomes"]:
-            oid = node("Outcome", _key("outcome", k + "|" + text), doc, text)
+            oid = node("Outcome", _key("outcome", recs[eid]["key"] + "|" + text), doc, text)
             link("LED_TO", eid, oid, doc)
-            link("SUPPORTED_BY", oid, evidence(doc, f["proof"]) if f["proof"] else evidence(doc), doc)
+            link("SUPPORTED_BY", oid, evidence(doc, f["proof"]), doc)
+            said.append((oid, f["employer"]))
+    for doc in docs:  # prose or a CV: one Evidence record, linked where its text names the employer or skill exactly
+        if doc["text"].strip():
+            proof = evidence(doc)
+            for rid, name in said:
+                if _says(doc["text"], name):
+                    link("SUPPORTED_BY", rid, proof, doc)
     return list(recs.values()), list(links.values()), failed

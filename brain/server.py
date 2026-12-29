@@ -37,7 +37,8 @@ def run(op, args, state=STATE):
         raise Refused("NOT_LOADED")
     try:
         if op == "brain_map":
-            return {**graph.brain_map(host, caller), "text_index": state.get("index") or {"status": "NOT_LOADED"}}
+            index = state.get("index") or {"status": "NOT_LOADED"}  # no counts: they span every workspace
+            return {**graph.brain_map(host, caller), "text_index": {k: index[k] for k in ("status", "as_of") if k in index}}
         if op == "brain_find":
             return fit(graph.brain_find(host, caller, given["query"]), "rows")
         if op == "brain_search":

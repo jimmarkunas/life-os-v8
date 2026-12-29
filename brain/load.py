@@ -165,7 +165,7 @@ def workspaces(readers, ref, rules):
     if name == "jira":
         return _ticket_spaces(rows, rules)
     default = {"companies": "Personal", "decisions": "Bytalos"}.get(name)
-    found = {r["id"].replace("-", ""): sources.workspace(r.get("ws"), r["title"], r.get("text"), default=default) for r in rows}
+    found = {r["id"].replace("-", ""): sources.workspace(r.get("ws"), r["title"], r["all"], default=default) for r in rows}
     return {k: ws for k, ws in found.items() if ws}
 
 
@@ -200,9 +200,9 @@ def _jira(rows, build, rules=()):
 def _decisions(rows, build, _rules=()):
     """TGP when anything of the row names TGP, else Bytalos. A row with a money amount never enters the graph."""
     for r in rows:
-        if _MONEY.search(f"{r.get('title')} {r.get('text')}") or not r.get("id"):
+        if _MONEY.search(f"{r.get('title')} {r.get('all')}") or not r.get("id"):
             continue
-        ws = sources.workspace(None, r.get("text"), default="Bytalos")
+        ws = sources.workspace(None, r.get("title"), r.get("all"), default="Bytalos")
         build.node("Decision", ws, build.v7.id_key("decision", r["id"]), name=_text(r.get("title")),
                    decided=_day(r.get("day")), status=_text(r.get("status"), 40))  # fmt: skip
 
@@ -213,7 +213,7 @@ def _meetings(rows, build, _rules=()):
     for r in rows:
         if str(r.get("status")).strip().lower() == "deleted" or not r.get("id"):
             continue
-        ws = sources.workspace(r.get("ws"), r.get("title"))
+        ws = sources.workspace(r.get("ws"), r.get("title"), r.get("all"))
         if ws is None:
             build.notes["meetings_left_out"] += 1
             continue
@@ -455,20 +455,24 @@ def load(driver, collected, v7):
     have_nodes, have_links = _area(driver, v7)
     now = Counter(n["source"] for n in have_nodes.values() if not n.get("suppressed"))
     keep = set(failed)
+    career = lambda label: label.startswith(("notion:", "drive:"))
+    broken = any(career(ref) for ref in failed)  # pages below a page that failed are not known, so nothing of career is hidden
     for label, was in now.items():
         if label in done:
             if len(done[label][0]) * 2 < was:
                 failed[label] = "EMPTY_SOURCE"
                 keep.add(label)
-        elif label not in keep and label.startswith(("notion:", "drive:")) and uses.get(label, "load") == "load":
-            keep.add(label)  # a page or file that was not read this time
+        elif label not in keep and career(label) and uses.get(label, "load") == "load":
             if label in uses:
+                keep.add(label)
                 failed[label] = "EMPTY_SOURCE"
-            else:
+            elif broken:
+                keep.add(label)
                 notes["career_not_tried"] += 1
     held = (
         {i: n for i, n in have_nodes.items() if n["source"] in keep and not n.get("suppressed")},
-        {i: e for i, e in have_links.items() if e["source"] in keep and not e.get("suppressed")},
+        {i: e for i, e in have_links.items()
+         if (e["source"] in keep or (broken and career(e["source"]))) and not e.get("suppressed")},
     )
     records, links = _merge(done, held, notes)
     want_nodes = {i: {**n, "suppressed": False} for i, n in records.items()}

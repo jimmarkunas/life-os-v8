@@ -21,7 +21,11 @@ SHAPES = {
     "companies": ("Company", "Visa Route", "Search Tier", "Markets"),
     "meetings": ("Meeting", "Meeting date", "Filed to"),
     "decisions": ("Decision", "Decision Date", "Category", "Rationale"),
+    "skills": ("Name", "Tag", "Featured", "Overview text"),
+    "evidence": ("Employer or client", "Role and level", "Programs delivered", "Systems and tools", "Status", "On resume"),
 }
+# two tables that career.py loads, under the source names V7 gives them, so that both areas hold one and the same record
+CAREER = {"skills": "notion:skills-and-tools", "evidence": "notion:career-evidence"}
 NO_ROUTE = "other / unknown"
 COMMITMENT_TYPES = ("Commitment", "Milestone")  # a dated promise: this ticket type only, never a guess from words
 _NUMBER = (
@@ -161,6 +165,9 @@ def workspaces(readers, ref, rules):
     """{Jira key or Notion page id without dashes: workspace} for text.py, by the same rules as the graph. What is not in it
     is not indexed: a closed ticket, a retired epic, a meeting that is filed nowhere."""
     name = _kind(readers, ref)
+    if name in CAREER:
+        pages = _pages(readers, ref.split(":", 1)[1])
+        return {p["id"].replace("-", ""): "Personal" for p in pages if name == "skills" or vetted(p, readers.today())}
     rows = _read(name, ref, readers)
     if name == "jira":
         return _ticket_spaces(rows, rules)
@@ -240,21 +247,35 @@ def _prop(p):
     return (value or {}).get("start", "") if kind == "date" else str(value) if kind in ("number", "url") else ""
 
 
-def _database(readers, source_id):
+def vetted(page, day):
+    """V7's own rules say which Career Evidence row may be used: reviewed, on the resume, nothing private. Without V7 it fails."""
+    from lifeos.sources.pipeline import graph_workspace_career
+
+    return bool(graph_workspace_career.records([page], day)[0])
+
+
+def _pages(readers, source_id):
+    """The rows of a Notion database as Notion gives them."""
     out, cursor = [], None
     for _ in range(100):
         body = {"page_size": 100, **({"start_cursor": cursor} if cursor else {})}
         data = readers.notion(f"data_sources/{source_id}/query", body)
-        for page in data["results"]:
-            props = {n: _prop(p) for n, p in page["properties"].items()}
-            title = next((props[n] for n, p in page["properties"].items() if p.get("type") == "title"), "")
-            out.append({"id": page["id"], "props": props, "title": title})
+        out += data["results"]
         cursor = data.get("next_cursor")
         if data.get("has_more") and not cursor:
             raise ValueError("PAGING")  # more rows are said to follow, but no way to get them
         if not data.get("has_more"):
             return out
     raise ValueError("too many rows")
+
+
+def _database(readers, source_id):
+    out = []
+    for page in _pages(readers, source_id):
+        props = {n: _prop(p) for n, p in page["properties"].items()}
+        title = next((props[n] for n, p in page["properties"].items() if p.get("type") == "title"), "")
+        out.append({"id": page["id"], "props": props, "title": title})
+    return out
 
 
 def _issues(readers, project):
@@ -355,6 +376,8 @@ def _collect(readers, v7, day, listing, extra=None):
             if name is None:
                 failed[label] = "UNKNOWN_REF"
                 continue
+            if name in CAREER:
+                continue  # career.py reads it
             build = _Build(v7, label, day, notes)
             BUILDERS[name](_read(name, ref, readers), build, rules)
             records, links = _checked(build.records, notes), build.links
@@ -397,6 +420,8 @@ def _merge(done, held=None, notes=None):
     records, links, fresh = dict((held or ({}, {}))[0]), dict((held or ({}, {}))[1]), set()
     for recs, lks in done.values():
         for rid, rec in recs.items():
+            if rid not in fresh and "claimed" in records.get(rid, {}) and "claimed" not in rec:
+                continue  # his skills table could not be read: another source of the same skill does not undo his claim
             records[rid] = {**records[rid], **rec} if rid in fresh else rec
             fresh.add(rid)
         links.update(lks)
@@ -528,7 +553,10 @@ def refresh(readers, career, login=None, day=None, v7=None):
     counts = {"sources": {k: [len(r), len(e)] for k, (r, e) in done.items()}}
     if login:
         counts["load"] = load(_store(login, v7), collected, v7)
-    records, _ = _merge(done, None, notes)
+    records, links = _merge(done, None, notes)
+    claimed = {i for i, r in records.items() if r.get("claimed") == "yes"}
+    shown = {e["dst"] for e in links.values() if e["type"] == "DEMONSTRATES"}
+    counts["claimed skills"] = {"all": len(claimed), "no experience": len(claimed - shown)}
     for key, name in (("kind", "kinds"), ("ws", "workspaces")):
         counts[name] = {
             k: sum(r[key] == k for r in records.values()) for k in sorted({r[key] for r in records.values()})

@@ -10,12 +10,17 @@ makes one Evidence record (its ref and title); it supports a fact only where the
 stands in its text as a whole phrase. Two rows are one Experience when company and role agree and program and dates agree or one
 side leaves them empty; the Career Evidence table (Employer, Status, On resume) wins a field, then the list's order. Ids are V7's.
 A value is skipped when it holds an actual amount of money, address, phone number, email or identity number.
+
+Two databases of the list are known by their columns: Skills & Tools (rows tagged Skill or Tools: `claimed` = yes) and Career
+Evidence (the rows V7's rules allow, with V7's ids). A claimed skill is linked to each Experience, of either kind, whose role,
+program, outcomes or skills name it: `confirmed` when a skills cell lists the very name, else `inferred`.
 """
 
 import hashlib
 import re
 from urllib.parse import urlsplit
 
+from brain import load
 from brain.contract import DRIVE_ROWS
 
 WS, SOURCE_KINDS, MAX_DOCS, MAX_DEPTH, MAX_TEXT = "Personal", ("notion", "drive"), 200, 3, 300
@@ -259,10 +264,119 @@ def _facts(doc, table, n):
             outcomes = [o for o in (_ok(part.strip(" .")) for part in str(c.get("outcome") or "").split(";")) if o]
             yield {"t": "job", "doc": doc, "rank": 0 if career else n + 1, "employer": _ok(c["employer"]), "role": _ok(c.get("role")),
                    "program": _ok(c.get("program")), "dates": _ok(c.get("dates"), dates=True), "scale": _ok(c.get("scale")),
-                   "outcomes": outcomes, "skills": _list(c.get("skills")), "proof": proof}  # fmt: skip
+                   "outcomes": outcomes, "skills": _list(c.get("skills")), "proof": proof, "cells": c}  # fmt: skip
         elif "employer" not in heads:
             for skill in filter(None, (_ok(v.strip()) for v in re.split(r"[;\n]+", c.get("skill") or ""))):
                 yield {"t": "skill", "doc": doc, "rank": n + 1, "skill": skill, "proof": proof}
+
+
+def _databases(readers, table):
+    """-> (claimed skills [(name, tag, day)], Career Evidence jobs, sources not read)"""
+    skills, jobs, failed, seen, unsure = [], [], [], set(), False
+    for row in table:
+        ref = row["ref"].strip("` ")
+        if (row["workspace"].strip().lower(), row["use"].strip().lower()) != ("personal", "load") or not ref.startswith("notiondb:"):
+            continue
+        try:
+            kind = load._kind(readers, ref)
+        except Exception:  # noqa: BLE001
+            unsure = True
+            continue
+        if kind not in load.CAREER:
+            continue
+        seen.add(kind)
+        try:
+            found = []
+            for page in load._pages(readers, ref.split(":", 1)[1]):
+                cells = {n: load._prop(p) for n, p in page["properties"].items()}
+                day = str(page.get("last_edited_time") or readers.today())[:10]
+                if kind == "skills":
+                    name = _ok(cells["Name"])
+                    if name and cells["Tag"] in ("Skill", "Tools") and not re.search(r"\bTGP\b", name, re.IGNORECASE):
+                        found.append((name, cells["Tag"], day))
+                elif load.vetted(page, readers.today()):
+                    found.append({**_columns(cells), "id": page["id"], "day": day})
+            if not found:
+                raise ValueError("EMPTY_SOURCE")
+        except Exception:  # noqa: BLE001  never a value in the error: the source only
+            failed.append(load.CAREER[kind])
+        else:
+            (skills if kind == "skills" else jobs).extend(found)
+    if unsure:  # it may have been one of the two: what is held of them stays
+        failed += [label for kind, label in load.CAREER.items() if kind not in seen]
+    return skills, jobs, failed
+
+
+# ---- does a job's own text name a skill?
+# Words that mean little alone: "Team & Boat Management" is Team Management and Boat Management, never "team".
+_WIDE = {"product", "program", "project", "business", "data", "change", "stakeholder", "people", "team", "process", "digital",
+         "content", "technical", "web", "tool", "strategy", "management", "development", "software", "system"}  # fmt: skip
+# Endings that change the meaning (a market is not marketing), and families the endings below do not bring together.
+_FIXED = {w: words.split()[0] for words in (
+    "marketing marketer", "programming programmer", "accounting accountant", "networking", "banking", "leadership leader",
+    "engineering engineer engineered", "strategy strategic strategist", "analysis analyst analytic analytical analyze analyse",
+    "consulting consultant consultancy consult",
+) for w in words.split()}  # fmt: skip
+_ENDINGS = (("ship", ""), ("ment", ""), ("ation", "at"), ("ing", ""), ("er", ""), ("or", ""), ("ed", ""), ("at", ""), ("e", ""))
+
+
+def _one(word):
+    """A word without its plural."""
+    if len(word) > 4 and word.endswith("ies"):
+        return word[:-3] + "y"
+    if re.search(r"(?:s|x|z|ch|sh)es$", word) and not word.endswith("ses"):
+        return word[:-2]
+    return word[:-1] if len(word) > 3 and word.endswith("s") and not word.endswith(("ss", "us", "is")) else word
+
+
+def _stem(word):
+    word = re.sub(r"is(?=(?:e|ed|er|ing|ation)$)", "iz", _one(word.lower())) if len(word) > 6 else _one(word.lower())
+    while word not in _FIXED:
+        for end, instead in _ENDINGS:
+            if word.endswith(end) and len(word) - len(end) >= 4 and (end != "at" or len(word) > 6):
+                word = word[: -len(end)] + instead
+                word = word[:-1] if end == "ing" and word[-1] == word[-2] and word[-1] not in "ls" else word
+                break
+        else:
+            return word
+    return _FIXED[word]
+
+
+def _words(text):
+    return re.findall(r"[^\W_]+[+#]*", text)
+
+
+def _names(name):
+    """The parts of a compound name, as word lists: "Kite & Boat (Rope)" is three."""
+    parts = [p for p in re.split(r"[/,;()|]|\s(?:&|\+|and|or|-|–|—)\s", name, flags=re.IGNORECASE) if _words(p)]
+    last, out = _words(parts[-1]) if parts else [], []
+    for words in map(_words, parts):
+        if len(parts) > 1 and len(words) == 1 and _one(words[0].lower()) in _WIDE:
+            if len(last) != 2:
+                continue
+            words = [words[0], last[-1]]
+        out.append(words)
+    return out
+
+
+def _named(parts, tool, text, listed=False):
+    """Does the text name one of the parts? Words must stand side by side, in one phrase. In prose (not `listed`, a cell of
+    skills) a tool needs its capital, so that "a kite" is not Kite, and a name of one or two letters stands in capitals."""
+    for phrase in re.split(r"[/,;:()|•\n]|\.(?=\s|$)|\s[&–—-]\s", text):
+        words = _words(phrase)
+        for want in parts:
+            whole = "".join(want).lower()
+            for at in range(len(words)):
+                for n in range(1, min(len(want) + 2, len(words) - at) + 1):
+                    have = words[at : at + n]
+                    same = len(whole) >= 5 and _one("".join(have).lower()) == _one(whole)  # Kite Net, KiteNet
+                    if not same and n == len(want):
+                        form = (lambda w: _one(w.lower())) if tool or len(whole) < 3 else _stem
+                        same = [form(w) for w in have] == [form(w) for w in want]
+                    if not same or not listed and (len(whole) < 3 and not have[0].isupper() or tool and have[0][0].islower()):
+                        continue
+                    return True
+    return False
 
 
 def _says(text, name, exact=False):
@@ -289,6 +403,8 @@ def _same(a, b):
 
 def rows(readers, table):
     docs, failed = _documents(readers, table)
+    claims, evidenced, unread = _databases(readers, table)
+    failed += unread
     facts = [f for n, doc in enumerate(docs) for t in doc["tables"] for f in _facts(doc, t, n)]
     facts.sort(key=lambda f: f["rank"])  # Career Evidence first, then the list's order
     recs, links, jobs, said = {}, {}, {}, {}  # said: record id -> (names a text must all hold, names it holds one of)
@@ -301,15 +417,21 @@ def rows(readers, table):
         })  # fmt: skip
         return rid
 
-    def link(kind, src, dst, doc):
+    def link(kind, src, dst, doc, basis="confirmed"):
         item = {"type": kind, "src": src, "dst": dst, "ws": WS, "source": doc["ref"], "source_version": doc["day"],
-                "seen_on": doc["day"], "true_from": "unknown", "true_until": "unknown", "basis": "confirmed", "confidence": "high"}  # fmt: skip
+                "seen_on": doc["day"], "true_from": "unknown", "true_until": "unknown", "basis": basis,
+                "confidence": "high" if basis == "confirmed" else "medium"}  # fmt: skip
         links.setdefault(f"{WS}/{kind}|{src}|{dst}|unknown|{doc['ref']}", item)
 
     def evidence(doc, text=""):
         k = _id_key("evidence", doc["ref"] + ("|" + _norm(text) if text else ""))
         return node("Evidence", k, doc, text or doc["title"], ref=doc["ref"])
 
+    claimed, told = {}, []  # told: (experience, the document, its row's cells)
+    for name, tag, day in claims:  # first, so that the claim is the source of the skill's record
+        sid = node("Skill", _key("skill", _term(name)), {"ref": load.CAREER["skills"], "day": day}, name, claimed="yes")
+        claimed[sid] = _names(name), tag == "Tools"
+        said[sid] = [(name, False)], []
     for f in facts:
         doc = f["doc"]
         if f["t"] == "skill":
@@ -332,6 +454,7 @@ def rows(readers, table):
         for field in ("dates", "scale"):  # the stronger source's value stays; an empty one is filled
             if f[field] and field not in recs[eid]:
                 recs[eid][field] = f[field]
+        told.append((eid, doc, f["cells"]))
         link("SUPPORTED_BY", eid, evidence(doc), doc)
         for skill in f["skills"]:
             sid = node("Skill", _key("skill", _term(skill)), doc, skill)
@@ -342,6 +465,24 @@ def rows(readers, table):
             link("LED_TO", eid, oid, doc)
             link("SUPPORTED_BY", oid, evidence(doc, f["proof"]), doc)
             said[oid] = [(text, False)], []
+    for c in evidenced:  # V7 holds the rest of these rows; here only the ends that the links need
+        if employer := _ok(c.get("employer")):
+            doc = {"ref": load.CAREER["evidence"], "day": c["day"]}
+            eid = node("Experience", _id_key("experience", c["id"]), doc, _ok(c.get("program")) or _ok(c.get("role")))
+            link("AT", eid, node("Company", _key("co", _term(employer)), doc, employer), doc)
+            told.append((eid, doc, c))
+    for sure in (True, False):  # the exact ones first: a pair has one link
+        linked = {(x["src"], x["dst"]) for x in links.values() if x["type"] == "DEMONSTRATES"}
+        for eid, doc, c in told:
+            cell = str(c.get("skills") or "")
+            exact = {f"{WS}/Skill:{_key('skill', _term(s))}" for s in re.split(r"[,;\n]+|\s\|\s", cell)}
+            for sid, (parts, tool) in claimed.items():
+                if (eid, sid) in linked:
+                    continue
+                prose = "\n".join(str(c.get(f) or "") for f in ("role", "program", "outcome"))
+                if sid in exact if sure else _named(parts, tool, cell, True) or _named(parts, tool, prose):
+                    link("DEMONSTRATES", eid, sid, doc, "confirmed" if sure else "inferred")
+                    linked.add((eid, sid))
     for doc in docs:  # prose or a CV: one Evidence record, linked where its text states the fact itself
         text = " ".join(doc["text"].split())
         if text:

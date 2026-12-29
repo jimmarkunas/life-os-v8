@@ -453,7 +453,9 @@ def _v7(host, query, n):
             at = next(k for k, (i, _) in enumerate(pieces) if i == ident)
             edited = (db.execute("SELECT edited FROM page WHERE id = ?", (page,)).fetchone() or ("",))[0]
             shown_text = _window([t for _, t in pieces], at)
-            found.append(_passage(f"notion:{page}", "notion", V7_WS, words[0], words[1], shown_text, edited, score))
+            said = db.execute("SELECT w.heading, w.text FROM passage p JOIN words w ON w.rowid = p.id WHERE p.page = ?", (page,))
+            ws = sources.workspace(None, words[0], *(x for row in said for x in row), default=V7_WS)  # as brain_read decides
+            found.append(_passage(f"notion:{page}", "notion", ws, words[0], words[1], shown_text, edited, score))
     return found
 
 
@@ -479,7 +481,7 @@ def _v8(host, query, allowed, n):
 def _memory(host, caller, question, query, n):
     score = _ranker(query)
     return [
-        _passage(f"memory:{question}", "memory", V7_WS, m.get("source", ""), "", _window(_pieces(m["text"]) or [""], 0),
+        _passage(f"memory:{question}", "memory", sources.workspace(None, m["text"], default=V7_WS), m.get("source", ""), "", _window(_pieces(m["text"]) or [""], 0),
                  m.get("day", ""), score(_small(host.embed(m["text"], False))))
         for m in host.memory(caller, question)[: min(n, 5)]
     ]  # fmt: skip
@@ -607,7 +609,8 @@ def _original(host, caller, kind, ident, allowed, meta):
         return _jira(host, ident)
     if kind == "calendar":
         return _calendar(host, ident, allowed)
-    lines = [f"{m.get('day', '')} ({m.get('source', '')}): {m['text']}" for m in host.memory(caller, ident)]
+    lines = [f"{m.get('day', '')} ({m.get('source', '')}): {m['text']}" for m in host.memory(caller, ident)
+             if sources.workspace(None, m["text"], default=V7_WS) in allowed]
     return {"source": "memory", "title": ident, "edited": host.today(), "text": "\n".join(lines) or "Nothing stored answers this."}
 
 

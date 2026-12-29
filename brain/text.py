@@ -11,6 +11,7 @@ Still cut: images, files, embeds and equations; the rows of a table inside a pag
 nested deeper than NEST; a Jira table or media is flattened to its text."""
 
 import datetime
+import itertools
 import json
 import math
 import operator
@@ -434,17 +435,22 @@ def index(host):
 
 
 # ---------------------------------------------------------------------------------------------- brain_search
-def _v7(host, query, n):
+def _v7(host, query, allowed, n):
     held = _held(host)
     with _v7db(host) as db:
         parents, rows, marked = _v7_rows(host, db)
         shown = {}
         rows = [r for r in rows if shown.setdefault(r[1], _owner(parents, marked, r[1], held))[0] == "v7"]
-        found, seen = [], set()
+        found, seen, spaces = [], set(), {}
         for score, (ident, page, _) in _best(rows, query, n, 2):
             words = db.execute("SELECT title, heading FROM words WHERE rowid = ?", (ident,)).fetchone()
             if not words or (page, words[1]) in seen or len(found) >= n:
                 continue  # a row V7 is writing now is skipped
+            if page not in spaces:  # as brain_read decides: a page whose text names TGP is TGP, V7's file says nothing of it
+                said = db.execute("SELECT w.title, w.heading, w.text FROM passage p JOIN words w ON w.rowid = p.id WHERE p.page = ?", (page,))
+                spaces[page] = sources.workspace(None, *(x for r in said for x in r), default=V7_WS)
+            if spaces[page] not in allowed:
+                continue
             seen.add((page, words[1]))
             pieces = db.execute(
                 "SELECT p.id, w.text FROM passage p JOIN words w ON w.rowid = p.id WHERE p.page = ? AND w.heading = ? ORDER BY p.id",
@@ -453,15 +459,17 @@ def _v7(host, query, n):
             at = next(k for k, (i, _) in enumerate(pieces) if i == ident)
             edited = (db.execute("SELECT edited FROM page WHERE id = ?", (page,)).fetchone() or ("",))[0]
             shown_text = _window([t for _, t in pieces], at)
-            found.append(_passage(f"notion:{page}", "notion", V7_WS, words[0], words[1], shown_text, edited, score))
+            found.append(_passage(f"notion:{page}", "notion", spaces[page], words[0], words[1], shown_text, edited, score))
     return found
 
 
-def _v8(host, query, allowed, n):
+def _v8(host, query, allowed, n, tickets):
     shut = _held(host).shut
     with _own(host) as db:
         marks = ",".join("?" * len(allowed))
-        rows = [r for r in db.execute(f"SELECT id, vector, ref FROM passage WHERE ws IN ({marks})", sorted(allowed)) if r[2] not in shut]
+        kind = "LIKE" if tickets else "NOT LIKE"
+        picked = f"SELECT id, vector, ref FROM passage WHERE ws IN ({marks}) AND ref {kind} 'jira:%'"
+        rows = [r for r in db.execute(picked, sorted(allowed)) if r[2] not in shut]
         found, seen = [], set()
         for score, (ident, _, _) in _best(rows, query, n, 1):
             ref, ws, title, heading, edited, section, part = db.execute(
@@ -485,25 +493,34 @@ def _memory(host, caller, question, query, n):
     ]  # fmt: skip
 
 
+def _turns(own, rest):
+    """His listed documents and everything else in turn, the closer of each two first. By score alone, the far larger body
+    of other pages (job postings, plans) reads like a question and pushes his own documents out of the answer."""
+    near = lambda p: -p["score"]  # noqa: E731
+    own, rest = sorted(own, key=near), sorted(rest, key=near)
+    return [p for pair in itertools.zip_longest(own, rest) for p in sorted((x for x in pair if x), key=near)]
+
+
 def brain_search(host, caller, question, workspace=None, limit=None):
     allowed, n = _allowed(host, caller, workspace), max(1, min(int(limit or LIMIT), MOST))
-    found, failed = [], []
+    own, rest, failed = [], [], []
     try:
         query = host.embed(question, True)
     except Exception:  # noqa: BLE001
         return {"status": "partial", "passages": [], "could_not_read": ["embedding"], "as_of": _now()}
     reads = (
-        ("notion sections", lambda: _v7(host, query, n) if V7_WS in allowed else []),
-        ("v8 index", lambda: _v8(host, query, allowed, n)),
-        ("memory", lambda: _memory(host, caller, question, query, n) if V7_WS in allowed else []),
+        ("v8 index", own, lambda: _v8(host, query, allowed, n, False)),
+        ("notion sections", rest, lambda: _v7(host, query, allowed, n) if V7_WS in allowed else []),
+        ("v8 tickets", rest, lambda: _v8(host, query, allowed, n, True)),
+        ("memory", rest, lambda: _memory(host, caller, question, query, n) if V7_WS in allowed else []),
     )
-    for name, read in reads:
+    for name, lane, read in reads:
         try:
-            found += read()
+            lane += read()
         except Exception:  # noqa: BLE001
             failed.append(name)
     held = _allowed(host, caller, workspace)  # again before the answer leaves
-    found = sorted((p for p in found if p["ws"] in held), key=lambda p: -p["score"])[:n]
+    found = _turns([p for p in own if p["ws"] in held], [p for p in rest if p["ws"] in held])[:n]
     status = "partial" if failed else ("ok" if found else "empty")
     return {"status": status, "passages": found, "could_not_read": failed, "as_of": _now()}
 

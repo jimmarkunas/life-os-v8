@@ -208,6 +208,31 @@ class Text(unittest.TestCase):
         held.listed["notiondb:d"] = ("Personal", "out")  # the table form of a listed id counts too
         self.assertEqual(text._owner(parents, set(), "c", held)[0], "out")
 
+    def test_his_listed_documents_keep_their_share_when_other_pages_score_higher(self):
+        with sqlite3.connect(self.host.sections()) as db:
+            for n in range(100, 130):
+                line = f"how to fly a kite note {n}"
+                db.execute("INSERT INTO node VALUES (?, 'page', '', 0, '')", (f"{n:032d}",))
+                db.execute("INSERT INTO page VALUES (?, '2027-02-01', 1)", (f"{n:032d}",))
+                db.execute("INSERT INTO passage VALUES (?, ?, ?)", (n, f"{n:032d}", text._small(self.host.embed(line, False))))
+                db.execute("INSERT INTO words (rowid, title, heading, text) VALUES (?, 'Posting', ?, ?)", (n, str(n), line))
+        got = text.brain_search(self.host, "pat", "how to fly a kite", limit=6)["passages"]
+        self.assertEqual(len(got), 6)
+        self.assertGreaterEqual(sum(f"notion:{GUIDE}" == p["ref"] or f"notion:{KID}" == p["ref"] or p["title"] == "Kite day" for p in got), 2)
+
+    def test_search_holds_back_a_v7_page_that_names_tgp(self):
+        page = "c" * 32
+        with sqlite3.connect(self.host.sections()) as db:
+            db.execute("INSERT INTO node VALUES (?, 'page', '', 0, '')", (page,))
+            db.execute("INSERT INTO page VALUES (?, '2027-02-01', 1)", (page,))
+            for n, (head, line) in enumerate((("Wind", "A kite needs a long tail."), ("Owner", "Filed for TGP.")), 100):
+                db.execute("INSERT INTO passage VALUES (?, ?, ?)", (n, page, text._small(self.host.embed(line, False))))
+                db.execute("INSERT INTO words (rowid, title, heading, text) VALUES (?, 'Tails', ?, ?)", (n, head, line))
+        self.assertNotIn("long tail", str(text.brain_search(self.host, "pat", "a kite needs a long tail")))
+        self.host.grants["tia"] = {"Personal", "TGP"}
+        got = text.brain_search(self.host, "tia", "a kite needs a long tail")["passages"]
+        self.assertEqual({p["ws"] for p in got if p["title"] == "Tails"}, {"TGP"})
+
     def test_v7_out_mark_is_read_live(self):
         ask = "a kite needs wind"
         self.assertIn("A kite needs wind.", str(text.brain_search(self.host, "pat", ask)))

@@ -74,7 +74,7 @@ def _link(m):
 def _ok(value, dates=False):
     """The value in one line, or "" when it holds an actual amount of money, address, phone number, email or identity number.
     A dates value is never read as a phone number."""
-    text = _URL.sub(_link, " ".join(str(value or "").split()))
+    text = " ".join(_URL.sub(_link, str(value or "")).split())
     if text.casefold().strip(" .") in _EMPTY:  # a placeholder is an empty cell
         return ""
     phone = not dates and any(sum(c.isdigit() for c in m) >= 9 for m in _PHONE.findall(text))

@@ -1,7 +1,7 @@
 import unittest
 from unittest import mock
 
-from brain import career, contract
+from brain import career, contract, load
 
 TABLE = [
     {"ref": "`notion:aaa`", "what": "Evidence table", "workspace": "Personal", "use": "load"},
@@ -112,6 +112,8 @@ class Readers:
         self.calls.append(path)
         kind, _, rest = path.partition("/")
         ident = rest.split("/")[0].split("?")[0]
+        if kind == "data_sources":
+            return {"properties": {}}  # a database that career.py does not know
         if kind == "pages":
             title = [{"plain_text": PAGES[ident]["title"]}]
             return {
@@ -155,7 +157,7 @@ class CareerTest(unittest.TestCase):
         self.assertEqual(
             sorted(self.failed), ["drive:bad", "notion:ccc", "notion:d4"]
         )  # unreadable, and cut off by the depth limit
-        self.assertFalse([c for c in self.readers.calls if "txt" in c or "bz" in c or "xyz" in c])
+        self.assertFalse([c for c in self.readers.calls if "txt" in c or "bz" in c or "xyz/" in c])
 
     def test_facts_come_only_from_tables_never_from_prose(self):
         self.assertEqual(
@@ -383,6 +385,82 @@ class RealSheetShapes(unittest.TestCase):
         self.assertEqual(names, [("Company", "Made Up Group"), ("Company", "Rope Co"), ("Company", "Sail Shop"),
                                  ("Experience", ""), ("Experience", "Float"), ("Experience", "Kite"), ("Experience", "Net"),
                                  ("Outcome", "from 180 to 120 days"), ("Outcome", "see and"), ("Skill", "Knots")])  # fmt: skip
+
+
+def cell(kind, value):
+    return {"type": kind, kind: {"name": value} if kind == "select" else [{"plain_text": value}]}
+
+
+SKILLS = [("Kite & Rope Making", "Skill"), ("Sail Engineering", "Skill"), ("Boat Management", "Skill"), ("Kite Net", "Tools"),
+          ("Rapid", "Tools"), ("Welding", "Skill"), ("Knots", "Skill"), ("My boat", "Project")]  # fmt: skip
+EVIDENCE = [  # employer, role, program, outcomes, skills, may be used
+    ("Acme Co", "Senior Boat Manager", "Harbour", "Built on KiteNet", "Jib; knots", True),
+    ("Beta Co", "Solutions Engineer", "Mast", "Saw rapid growth. Welders hired", "", True),
+    ("Draft Co", "Sail Engineer", "Secret", "", "", False),
+]
+
+
+class Databases(Small):
+    down = ()
+
+    def notion(self, path, body=None):
+        ident = path.split("/")[1]
+        if not path.startswith("data_sources/"):
+            return super().notion(path, body)
+        if ident in self.down:
+            raise OSError("down")
+        columns = load.SHAPES["skills" if ident == "s" else "evidence"]
+        if not path.endswith("/query"):
+            return {"properties": dict.fromkeys(columns, {})}
+        if ident == "s":
+            rows = [{"Name": cell("title", n), "Tag": cell("select", t)} for n, t in SKILLS]
+        else:
+            heads = ("Employer or client", "Role and level", "Programs delivered", "Outcomes", "Systems and tools")
+            rows = [{**{h: cell("rich_text", v) for h, v in zip(heads, r, strict=False)}, "ok": r[5]} for r in EVIDENCE]
+        return {"results": [{"id": f"{ident}-{n}", "last_edited_time": "2026-12-02T", "properties": {k: v for k, v in r.items() if k != "ok"},
+                             "ok": r.get("ok")} for n, r in enumerate(rows)], "has_more": False}  # fmt: skip
+
+
+class ClaimedSkills(unittest.TestCase):
+    def rows(self, readers=None):
+        head = ["Employer", "Role", "Dates", "Outcome", "Skills"]
+        blocks, tabs = grid("job", head, ["Gamma Co", "Kite Lead", "2019", "Made ropes", "Welding"])
+        readers = readers or Databases(blocks={"p": blocks, **tabs})
+        with mock.patch.object(load, "vetted", lambda page, day: page["ok"]):
+            return run(readers, "notion:p", "notiondb:s", "notiondb:e")
+
+    def test_each_claimed_skill_is_linked_to_the_jobs_that_name_it(self):
+        by, links, failed = self.rows()
+        self.assertEqual(failed, [])
+        ids = {f"Personal/{r['kind']}:{r['key']}": r.get("name") for r in sum(by.values(), [])}
+        self.assertEqual({r["name"] for r in by["Skill"] if r.get("claimed") == "yes"}, {n for n, t in SKILLS if t != "Project"})
+        self.assertNotIn("Draft Co", ids.values())
+        self.assertIn(career._id_key("experience", "e-0"), [r["key"] for r in by["Experience"]])  # V7's id: one record in both areas
+        found = {(ids[x["src"]], ids[x["dst"]], x["basis"]) for x in links if x["type"] == "DEMONSTRATES"}
+        self.assertEqual(found, {
+            ("Kite Lead", "Kite & Rope Making", "inferred"), ("Kite Lead", "Welding", "confirmed"),
+            ("Harbour", "Boat Management", "inferred"), ("Harbour", "Kite Net", "inferred"), ("Harbour", "Knots", "confirmed"),
+            ("Mast", "Welding", "inferred"),
+        })  # no job for Sail Engineering (a Solutions Engineer is another job) nor for Rapid ("rapid growth")  # fmt: skip
+
+    def test_names_match_by_part_spacing_and_ending_but_not_by_a_wide_or_other_word(self):
+        same = [("Boat Management", "Boat Manager"), ("Kites & Ropes", "moved to a rope"), ("Kite Net", "KiteNet"),
+                ("Team & Boat Management", "Team Manager, North"), ("Boat Strategy", "boat strategies"), ("QX & Robots", "QX pilots"),
+                ("Harbour Automation", "saw harbour automated"),
+                ("Rope & QXR’s", "a QXR plan"), ("Harbour Architecture", "Harbour Architect"), ("Founder", "co-founder")]  # fmt: skip
+        other = [("Sales Engineering", "Solutions Engineer"), ("Team & Boat Management", "a team"), ("Marketing", "new markets"),
+                 ("Boat Management", "Boat Marketing Manager"), ("Boat Sales", "a boat. Sales grew"), ("QX & Robots", "qx"), ("Founder", "found a boat")]  # fmt: skip
+        for expected, pairs in ((True, same), (False, other)):
+            for name, text in pairs:
+                self.assertEqual(career._named(career._names(name), False, text), expected, (name, text))
+
+    def test_a_table_that_cannot_be_read_is_named_and_the_claims_it_gave_stay(self):
+        readers = Databases(blocks={"p": []})
+        readers.down = ("s",)
+        self.assertEqual(self.rows(readers)[2], ["notion:skills-and-tools"])
+        held = {"kind": "Skill", "claimed": "yes", "source": "notion:skills-and-tools"}
+        records, _ = load._merge({"drive:x": ({"a": {"kind": "Skill", "source": "drive:x"}}, {})}, ({"a": held}, {}))
+        self.assertEqual(records["a"], held)
 
 
 if __name__ == "__main__":

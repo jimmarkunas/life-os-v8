@@ -1,0 +1,187 @@
+"""The one place that names every tool, field, link and answer shape of the brain. All other files import from here.
+
+WHO DOES WHAT
+  graph.py   brain_map and brain_find          text.py    brain_search and brain_read
+  load.py    companies, TGP and Bytalos        career.py  resumes, CVs and matrices
+  server.py  registers the four tools with the gateway through `Host`
+
+RULES FOR ALL
+- Permission first. Every tool calls `host.scope(caller)` before it reads anything, a cache included, and again before it
+  returns a held answer. Only rows of those workspaces may be read, counted, embedded, cached or named. A cache key holds
+  the workspace. Who may not see a workspace gets no count and no hint that something was left out.
+- No keyword rules. A tool never guesses what a question means. The assistant sends an exact request.
+- Every fact carries `source`, a date and `ws`. What is not known is said, never filled in.
+- Refuse with `Refused(code)`, a fixed word from CODES. Never put a value, name or provider message in an error or a log.
+- Public repository: no real names, titles, ids, addresses or test questions in code, tests, commits or PRs.
+- Standard library only. `brain/` never imports lifeos; the gateway hands it a `Host`. (load.py and career.py run in the
+  refresh job on Oracle, where the lifeos package is installed; only those two may import it, inside functions.)
+"""
+
+from __future__ import annotations
+
+from typing import Protocol
+
+WORKSPACES = ("Personal", "Bytalos", "TGP")
+# Two areas of the one AuraDB. V7 fills the first and hides there whatever it did not load itself, so V8 writes only to the
+# second. A record in both has the same id (`<ws>/<Kind>:<key>`): graph.py merges them into one, by id. A link never joins
+# two areas: V8 writes its own copy of an end it needs (id, kind, ws, key, name, source, source_version).
+AREA_V7, AREA_V8 = "gi4-real-v1", "v8-brain-v1"
+AREAS = (AREA_V7, AREA_V8)
+
+# ---------------------------------------------------------------------------------------------- the graph
+KINDS = (
+    "Goal", "Project", "Decision", "Task", "Skill", "Role", "Industry", "Company", "Person", "Meeting", "Page",
+    "Concept", "Experience", "Evidence", "Outcome", "Commitment", "Asset", "Place",
+)  # fmt: skip
+# A record: {"id", "kind", "ws", "key", "source", "source_version", "name"?} and the fields of its kind below, if known.
+# Dates are "YYYY-MM-DD". A list is a list of strings.
+FIELDS = {
+    "Company": ("visa_route[]", "search_tier", "markets[]"),
+    "Task": ("ticket", "status", "due"),
+    "Project": ("ticket", "status", "due"),
+    "Goal": ("quarter",),
+    "Commitment": ("status", "due", "owed", "due_basis", "ticket"),
+    "Meeting": ("day",),
+    "Decision": ("decided", "status"),
+    "Skill": ("claimed",),  # "yes" when Jim's own Skills & Tools page lists it
+    "Experience": ("dates", "scale"),
+    "Evidence": ("ref",),  # what brain_read opens
+}
+# link: (from, to). `basis` is "confirmed" or "inferred"; an inferred link is always shown as inferred.
+LINKS = {
+    "WORKS_AT": "Person > Company", "WORKED_FOR": "Person > Company", "CO_FOUNDER_OF": "Person > Company",
+    "CONTACT_FOR": "Person > Role, Company", "KNOWS": "Person > Person", "ATTENDED": "Person > Meeting",
+    "ABOUT": "Meeting, Page, Asset > Company, Role, Goal, Project, Concept", "IN_INDUSTRY": "Role, Company > Industry",
+    "AT": "Role, Experience > Company; Company, Meeting, Task > Place", "USES": "Role > Skill",
+    "DEMONSTRATES": "Experience > Skill", "SUPPORTED_BY": "Experience, Outcome, Concept, Skill > Evidence",
+    "LED_TO": "Decision, Project, Experience, Concept > Outcome, Asset, Decision",
+    "PART_OF": "Task > Goal, Task, Project, Commitment; Commitment, Experience > Project; Project > Project; Place > Place",
+    "SUPPORTS": "Role, Task, Project > Goal", "BLOCKS": "Task > Task", "DUE_BEFORE": "Task, Commitment > Task, Commitment",
+    "OWES": "Person > Commitment; Commitment > Person", "REQUIRES": "Role, Goal, Task > Skill, Concept, Evidence",
+    "AFFECTS": "Decision > Project, Place, Task", "DOCUMENTED_IN": "Decision, Project, Concept, Outcome, Asset > Page",
+    "REPLACES": "Decision > Decision; Page > Page; Concept > Concept", "HELPS_WITH": "Person > Project, Concept",
+}  # fmt: skip
+# A link: {"type", "src", "dst", "ws", "source", "source_version", "seen_on", "true_from", "true_until", "basis",
+# "confidence"} with src and dst as record ids. "MAY_RELATE_TO" exists in V7's area and is never read or shown.
+
+# In the database: records are (:WsRecord:<Kind> {ns, id, suppressed, ...}), links are -[:TYPE {ns, id, suppressed, ...}]-.
+# graph.py reads with these three statements only, a page at a time, then filters in memory, one cache per area and
+# workspace, renewed when LOAD's number changes. `ws` is always the caller's own list.
+READ_LOAD = "MATCH (m:WsLoad) WHERE m.ns IN $ns RETURN m.ns AS ns, m.load AS load"
+READ_RECORDS = (
+    "MATCH (n:WsRecord) WHERE n.ns = $ns AND n.ws = $ws AND n.suppressed = false AND n.id > $after "
+    "RETURN properties(n) AS p ORDER BY n.id LIMIT $limit"
+)
+READ_LINKS = (
+    "MATCH (a:WsRecord)-[r]->(b:WsRecord) WHERE r.ns = $ns AND r.ws = $ws AND r.suppressed = false AND a.ns = $ns "
+    "AND b.ns = $ns AND a.ws = $ws AND b.ws = $ws AND a.suppressed = false AND b.suppressed = false "
+    "AND type(r) <> 'MAY_RELATE_TO' AND r.id > $after "
+    "RETURN type(r) AS type, a.id AS src, b.id AS dst, properties(r) AS p ORDER BY r.id LIMIT $limit"
+)
+STATEMENTS = frozenset({READ_LOAD, READ_RECORDS, READ_LINKS})
+
+# ---------------------------------------------------------------------------------------------- the tools
+# name: (description for the assistant, {argument: (type, required)}). The gateway takes only "str" and "int".
+TOOLS = {
+    "brain_map": (
+        ("Start here once per conversation: what Jim's brain holds (kinds, fields, links, counts, how fresh), how to ask it, "
+        "and where his judgment rules (Saturn), current goals and corrections are."),
+        {},
+    ),
+    "brain_find": (
+        ("Exact answers from Jim's graph of people, companies, goals, tasks, promises, meetings, skills, experience and "
+        "projects: filters, several links in a row, records that have NO such link, sorting and counting. `query` is JSON; "
+        "brain_map shows the form."),
+        {"query": ("str", True)},
+    ),
+    "brain_search": (
+        ("Find passages by meaning in Jim's notes, files, tickets and memory. Say what you are looking for in a full "
+        "sentence; try a second wording before you say nothing is there. Gives whole sections with a `ref` to open."),
+        {"question": ("str", True), "workspace": ("str", False), "limit": ("int", False)},
+    ),
+    "brain_read": (
+        ("Open the original: a whole page, file, ticket with its sub-tasks, calendar period or memory. `ref` comes from "
+        "another brain tool, or is one of the forms brain_map lists. `part` gets the next part of a long one."),
+        {"ref": ("str", True), "part": ("int", False)},
+    ),
+}
+
+# brain_find: query = NODE, where
+# NODE = {"kind": "Person", "where": [[field, op, value], ...], "links": [LINK, ...],
+#         "sort": [field, "asc" | "desc"], "limit": 1-100 (25), "count": true, "by": field}      <- the last four: top only
+# LINK = {"link": "WORKS_AT", "dir": "out" | "in", "to": NODE, "none": true}   "none": there is NO such link
+# All conditions of a NODE must hold. "id" names one record. At most 5 links deep.
+OPS = ("is", "not", "contains", "has", "before", "after", "exists", "missing")
+# is/not: equal, case ignored, value may be a list (any of). contains: part of the text. has: the list holds it.
+# before/after: dates, the day itself included. "today" and "today+30" / "today-90" are allowed as a date.
+MAX_DEPTH, MAX_ROWS = 5, 100
+# Answer: {"status": "ok" | "empty", "total": int, "rows": [ROW], "groups"?: {value: count}, "not_recorded": [text], "as_of"}
+# ROW  = the record without ns and suppressed, plus "via": [{"link", "dir", "basis", "source", "seen_on", "record": ROW}]
+# "not_recorded" names what the graph cannot know for these rows ("3 of 9 have no due date", "no company for 4 people").
+
+# brain_search answer: {"status": "ok" | "empty" | "partial", "passages": [PASSAGE], "could_not_read": [source], "as_of"}
+# PASSAGE = {"ref", "source", "ws", "title", "heading", "text" (the whole section, at most 2,500 characters), "more": bool,
+#            "edited", "score" (0 to 1, by meaning)}
+# brain_read answer: {"status": "ok", "ref", "source", "ws", "title", "edited", "text" (at most 12,000), "part", "parts",
+#            "children"?: [{"ref", "title", "status"?, "due"?}]}
+# brain_read opens a notion:, drive: or jira: ref only when it is known: held in a text index, named in the source list (or
+# below a page of it), or the source of a graph record the caller may see. Any other id is UNKNOWN_REF: the same logins can
+# reach pages about health, money and keys, and those must stay closed.
+REFS = {
+    "notion:<page id>": "a page with all its text, table rows and the list of pages below it",
+    "drive:<file id>": "a file",
+    "jira:<KEY>": "a ticket with its text, comments, parent and every sub-task with status and due date",
+    "calendar:<from>..<to>": "events of a period, dates as YYYY-MM-DD, today or today+7",
+    "memory:<what>": "his stored decisions, preferences and corrections about something",
+    "saturn": "his judgment rules: how to weigh, rank and decide",
+    "goals": "Vision Master and the current quarter",
+}
+
+# ---------------------------------------------------------------------------------------------- the source list
+# What V8 indexes and loads besides V7's sources is ONE Notion table Jim can edit. Columns: Ref, What, Workspace, Use.
+# Ref: notion:<page id> (with the pages below it), notiondb:<data source id> (its rows), drive:<file id>, jira:project <KEY>.
+# Use: "load" (into the graph and the text index), "text" (index only), "meta" (title, date and people only), "out" (never
+# read, and removed when it was held). Below the table are rules for single sources; follow them. It is found by its title below
+# the V8 master page and proven by its mark: the first 16 characters of the sha256 of its id without dashes.
+SOURCES_TITLE = "V8 brain source list"
+SOURCES_MARK = "2bfa3873294e968c"
+
+CODES = (
+    "NOT_ALLOWED", "BAD_QUERY", "UNKNOWN_KIND", "UNKNOWN_FIELD", "UNKNOWN_LINK", "UNKNOWN_REF", "TOO_DEEP",
+    "SOURCE_UNAVAILABLE", "TIMEOUT", "NOT_LOADED",
+)  # fmt: skip
+
+
+# A workbook as text: "[Tab, header] Name | Status", then "[Tab, row 7] A | done". A row with a private value says so only.
+DRIVE_ROWS = r"^\[(?P<tab>.*), (?:header|row (?P<row>\d+))\] (?P<cells>.*)$"
+
+# LOADING. load.py and career.py get `readers`: an object with the Host methods notion, drive, jira and today, no others.
+# V7's `graph_workspace.apply` refuses any area but its own, and its checks refuse the new fields. So load.py checks rows
+# itself, against FIELDS and LINKS, and writes with V7's fixed statements NODE_WRITE, LINK_WRITE and LOAD_BUMP and reads
+# back with READ_AREA_NODES and READ_AREA_LINKS, always with ns = AREA_V8 and never another. A row the load does not bring is
+# hidden (suppressed = true), never deleted.
+
+
+class Refused(ValueError):
+    """`reason` is a word from CODES; `detail` may name a field, op, kind or link of this file, never a value of Jim's."""
+
+    def __init__(self, reason, **detail):
+        super().__init__(reason)
+        self.reason, self.detail = reason, detail
+
+
+class Host(Protocol):
+    """What the gateway gives the brain. Each call uses a login the gateway already has, and reads only."""
+
+    def scope(self, caller: str) -> frozenset: ...  # the caller's workspaces now, from live grants; Refused when none
+    def aura(self, statement: str, **params) -> list: ...  # rows as dicts; only STATEMENTS
+    def embed(self, text: str, query: bool) -> list: ...  # 768 numbers, made on Oracle; raises when it is down
+    def sections(self) -> str: ...  # path of V7's Notion section file (SQLite; open it read-only); see text.py
+    # Notion paths start after /v1, as "/pages/<id>"; events carry Chicago times as "YYYY-MM-DD 09:00 AM", whole days a date only.
+    def notion(self, path: str, body: dict | None = None) -> dict: ...  # GET, or POST for search and database query
+    def drive(self, file_id: str) -> dict: ...  # {"title", "edited", "text"}; a sheet comes one row a line, see DRIVE_ROWS
+    def jira(self, path: str, params: dict) -> dict: ...  # GET /rest/api/3/...
+    def calendar(self, start: str, end: str) -> list: ...  # [{"title", "start", "end", "where", "people", "ws"}]
+    def memory(self, caller: str, what: str) -> list: ...  # [{"text", "source", "day", "id"}], live ones only
+    def state_dir(self) -> str: ...  # a folder only the gateway can read, for V8's own index file
+    def today(self) -> str: ...  # Chicago date

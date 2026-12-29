@@ -246,50 +246,62 @@ class Host(Readers):
             self.scope(caller)
             return []
 
-        dead = memory_honcho._dead(self._honcho.listing(ws))
-        current = [row for row in current if row.get("id") not in dead]
-        if not current:
-            self.scope(caller)
-            return [{"missing": True}]
         quarantined = {}
         for row in self._honcho.listing(ws, memory_honcho.QUARANTINE):
             envelope = memory_honcho._envelope(row)
             if not envelope or envelope.get("kind") != "quarantined":
                 continue
             old = envelope.get("of")
-            if isinstance(old, str) and dead.get(old, {}).get("why") == "superseded":
+            if isinstance(old, str):
                 quarantined[old] = envelope.get("fact")
 
-        result = []
+        chains = []
         for row in current:
-            result.append({"id": row["id"], "status": "in force", "text": row["text"],
-                           "source": row.get("source"), "day": day(row.get("stored_at_ct"))})
+            chain = [{"id": row["id"], "status": "in force", "text": row["text"],
+                      "source": row.get("source"), "day": day(row.get("stored_at_ct"))}]
             old = row.get("supersedes")
             seen = {row.get("id")}
             while old:
                 if old in seen:
-                    result.append({"missing": True})
+                    chain.append({"missing": True})
                     break
                 seen.add(old)
-                tombstone = dead.get(old)
                 fact = quarantined.get(old)
-                if not tombstone or tombstone.get("why") != "superseded" or not isinstance(fact, dict):
-                    result.append({"missing": True})
+                if not isinstance(fact, dict):
+                    chain.append({"id": old, "missing": True})
                     break
-                result.append({"id": old, "status": "replaced", "text": fact.get("text", ""),
-                               "source": fact.get("source"), "day": day(fact.get("ct"))})
+                chain.append({"id": old, "status": "replaced", "text": fact.get("text", ""),
+                              "source": fact.get("source"), "day": day(fact.get("ct"))})
                 old = fact.get("supersedes")
-        latest = memory_honcho._dead(self._honcho.listing(ws))
-        safe, missing = [], False
-        for version in result:
-            if version.get("missing"):
-                missing = True
-            elif version["id"] in latest and latest[version["id"]].get("why") in ("revoked", "superseded"):
-                missing = True
-            else:
-                safe.append({k: v for k, v in version.items() if k != "id"})
-        if missing:
-            safe.append({"missing": True})
+            chains.append(chain)
+
+        # Read all tombstones once, after the quarantine read, so a revoke during this read is included.
+        reasons = {}
+        for row in self._honcho.listing(ws):
+            envelope = memory_honcho._envelope(row)
+            if envelope and envelope.get("kind") == "tombstone" and isinstance(envelope.get("of"), str):
+                reasons.setdefault(envelope["of"], set()).add(envelope.get("why"))
+
+        safe = []
+        for chain in chains:
+            current_id = chain[0]["id"]
+            if reasons.get(current_id):  # the version in force stopped being live; show no chain
+                continue
+            missing = any(version.get("missing") for version in chain)
+            versions = []
+            for version in chain[1:]:
+                if version.get("missing"):
+                    continue
+                why = reasons.get(version["id"], set())
+                if "revoked" in why:
+                    missing = True
+                elif "superseded" in why:
+                    versions.append({k: v for k, v in version.items() if k != "id"})
+                else:
+                    missing = True
+            safe.extend([{k: v for k, v in chain[0].items() if k != "id"}, *versions])
+            if missing:
+                safe.append({"missing": True})
         self.scope(caller)
         return safe
 

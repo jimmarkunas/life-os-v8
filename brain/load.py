@@ -165,7 +165,8 @@ def workspaces(readers, ref, rules):
     if name == "jira":
         return _ticket_spaces(rows, rules)
     default = {"companies": "Personal", "decisions": "Bytalos"}.get(name)
-    found = {r["id"].replace("-", ""): sources.workspace(r.get("ws"), r["title"], r["all"], default=default) for r in rows}
+    found = {r["id"].replace("-", ""): sources.workspace(r.get("ws"), r["title"], r["all"], default=default)
+             for r in rows if str(r.get("status")).strip().lower() != "deleted"}  # fmt: skip
     return {k: ws for k, ws in found.items() if ws}
 
 

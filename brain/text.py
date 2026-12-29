@@ -2,22 +2,24 @@
 own text index (text.sqlite in host.state_dir(), one passage per section) from the source list. V7's Notion section file
 (host.sections(), read-only) has node (id, kind, parent "<kind>:<id>", out, edited), page (id, edited, final), passage (id,
 page, vector: a byte per number, 128 is zero) and fts5 words (title, heading, text; rowid = passage id): a section is every
-passage of a page under one heading."""
+passage of a page under one heading. A page the source list names, or one below it, comes from V8 only, with its row's
+workspace; one marked out, or below one, from neither."""
 
 import datetime
-import hashlib
 import json
 import math
+import operator
 import os
 import re
 import sqlite3
 from contextlib import closing
 
-from brain.contract import SOURCES_MARK, SOURCES_TITLE, WORKSPACES, Refused
+from brain import load, sources
+from brain.contract import WORKSPACES, Refused
 
-V7_WS = "Personal"  # V7's section file has no workspace column; it holds only pages V7 already gives Personal callers
+V7_WS = "Personal"  # V7's section file has no workspace column; what V8 does not own there is what V7 gives Personal
 SHOWN, READ, LIMIT, MOST = 2500, 12000, 8, 20  # characters of a passage and of a read part; passages given, at most
-KEEP, EMBED, DEPTH, SHORT, DAYS = 30000, 2000, 3, 192, 92
+KEEP, EMBED, DEPTH, SHORT, DAYS, PAGES = 30000, 2000, 3, 192, 92, 100
 # A passage that holds a secret, key or account number is never indexed, and is hidden when an original is read.
 SECRET = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY|\b(?:sk|rk)-[A-Za-z0-9_-]{16,}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bAKIA[0-9A-Z]{16}\b"
@@ -27,7 +29,7 @@ SECRET = re.compile(
 )
 _DAY = re.compile(r"^(?:\d{4}-\d{2}-\d{2}|today(?:[+-]\d{1,3})?)$")
 _TICKET, _PROJECT = re.compile(r"^[A-Z][A-Z0-9]+-\d+$"), re.compile(r"^[A-Z][A-Z0-9]+$")
-_V7 = {}  # (workspace, path, mtime) -> [(passage id, page, vector)] of the pages that are not out
+_V7 = {}  # (workspace, path, mtime) -> (nodes {id: (parent id, out)}, [(passage id, page, vector)])
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS listed (ref TEXT PRIMARY KEY, ws TEXT, use TEXT, what TEXT);
 CREATE TABLE IF NOT EXISTS doc (ref TEXT PRIMARY KEY, src TEXT, ws TEXT, title TEXT, edited TEXT, kids TEXT);
@@ -37,8 +39,12 @@ CREATE INDEX IF NOT EXISTS passage_ref ON passage (ref);
 """
 
 
+class _NoRule(Exception):
+    """load.py has no callable rule for the workspace of each item of this source yet."""
+
+
 def _now():
-    return datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")  # noqa: UP017 - runs on 3.10
 
 
 def _small(vector):
@@ -46,10 +52,29 @@ def _small(vector):
     return bytes(round(x * 127 / most) + 128 for x in vector)
 
 
-def _cos(query, stored):
-    v = [b - 128 for b in stored[: len(query)]]
-    size = math.sqrt(sum(x * x for x in v)) * math.sqrt(sum(q * q for q in query[: len(v)]))
-    return max(0.0, sum(q * x for q, x in zip(query, v)) / size) if size else 0.0
+def _ranker(query):
+    """-> score(stored bytes): the cosine with the question, 0 to 1. The sums run in C (map), so 10,000 vectors are fast."""
+    parts = {}
+
+    def score(stored):
+        n = min(len(query), len(stored))
+        if n not in parts:
+            q = query[:n]
+            parts[n] = (q, sum(q), math.sqrt(sum(map(operator.mul, q, q))))
+        q, total, size = parts[n]
+        b = stored[:n]
+        size *= math.sqrt(max(sum(map(operator.mul, b, b)) - 256 * sum(b) + 16384 * n, 0))
+        return max(0.0, (sum(map(operator.mul, q, b)) - 128 * total) / size) if size else 0.0
+
+    return score
+
+
+def _best(rows, query, n, at):
+    """The rows nearest the question, best first; `at` is the index of each row's vector. The first numbers say most (the
+    model is made so): they pick 4n, which are then compared whole."""
+    score = _ranker(query)
+    near = sorted(rows, key=lambda r: -score(r[at][:SHORT]))[: n * 4]
+    return sorted(((score(r[at]), r) for r in near), key=lambda x: -x[0])
 
 
 def _norm(ref):
@@ -64,6 +89,23 @@ def _rich(body):
 def _title(page):
     titles = [v["title"] for v in page.get("properties", {}).values() if v.get("type") == "title"]
     return _rich({"rich_text": titles[0]}) if titles else ""
+
+
+def _props(page):
+    """A table row's text, select, date and title values as 'Name: value' lines."""
+    lines = []
+    for name, p in page.get("properties", {}).items():
+        kind, v = p.get("type"), p.get(p.get("type"))
+        if kind in ("title", "rich_text"):
+            value = _rich({"rich_text": v})
+        elif kind in ("select", "status", "multi_select"):
+            value = ", ".join(o.get("name", "") for o in (v if isinstance(v, list) else [v or {}]))
+        elif kind == "date":
+            value = " to ".join(x for x in ((v or {}).get("start"), (v or {}).get("end")) if x)
+        else:
+            continue
+        lines += [f"{name}: {value}"] if value.strip() else []
+    return lines
 
 
 def _adf(node):
@@ -98,17 +140,17 @@ def _allowed(host, caller, workspace=None):
 def _pages(host, path, body=None):
     """Every result of a Notion listing (GET with a cursor) or query (POST)."""
     cursor = None
-    while True:
+    for _ in range(PAGES):
         more = f"&start_cursor={cursor}" if cursor and body is None else ""
         got = host.notion(path + more, None if body is None else {**body, **({"start_cursor": cursor} if cursor else {})})
         yield from got.get("results", [])
-        if not got.get("has_more"):
+        if not got.get("has_more") or not got.get("next_cursor"):
             return
-        cursor = got.get("next_cursor")
+        cursor = got["next_cursor"]
 
 
 def _blocks(host, ident):
-    return _pages(host, f"/v1/blocks/{ident}/children?page_size=100")
+    return _pages(host, f"blocks/{ident}/children?page_size=100")
 
 
 def _lines(host, ident, depth=0):
@@ -146,98 +188,111 @@ def _file_text(text):  # a file is cut by its markdown headings
     return _cut(("head", x.lstrip("#").strip()) if x.startswith("#") else ("line", x) for x in (text or "").splitlines())[0]
 
 
+def _page(host, ident, meta, row_of_table):
+    """-> (sections, kids) of a page; a table row's properties come first."""
+    props = [("line", x) for x in _props(meta)] if row_of_table else []
+    return _cut([*props, *_lines(host, ident)])
+
+
 # ---------------------------------------------------------------------------------------------- the index
-def _source_list(host):
-    """The rows of the one source list, found by its title and proven by its mark."""
-    hits = host.notion("/v1/search", {"query": SOURCES_TITLE, "filter": {"property": "object", "value": "page"}})
-    mark = lambda p: hashlib.sha256(p["id"].replace("-", "").encode()).hexdigest()[:16]
-    page = next((p for p in hits.get("results", []) if _title(p) == SOURCES_TITLE and mark(p) == SOURCES_MARK), None)
-    for b in _blocks(host, page["id"]) if page else ():
-        if b.get("type") == "table":
-            rows = [[_rich({"rich_text": c}).strip() for c in r["table_row"]["cells"]] for r in _blocks(host, b["id"])]
-            cells = [dict(zip([h.casefold() for h in rows[0]], r)) for r in rows[1:]] if rows else []
-            break
-        if b.get("type") == "child_database":
-            value = lambda v: _rich({"rich_text": v[v["type"]]}) if v["type"] in ("title", "rich_text") else (v.get("select") or {}).get("name", "")
-            sources = host.notion(f"/v1/databases/{b['id']}").get("data_sources", [])
-            query = (p for s in sources for p in _pages(host, f"/v1/data_sources/{s['id']}/query", {"page_size": 100}))
-            cells = [{k.casefold(): value(v) for k, v in p["properties"].items()} for p in query]
-            break
-    else:
-        raise Refused("SOURCE_UNAVAILABLE")
-    spaces = {w.casefold(): w for w in WORKSPACES}
-    return [
-        {"ref": _norm(c.get("ref", "")), "what": c.get("what", ""), "use": c.get("use", "").strip().casefold(),
-         "ws": spaces.get(c.get("workspace", "").strip().casefold(), "")}
-        for c in cells if c.get("ref", "").strip()
-    ]  # fmt: skip
-
-
-def _fresh(db, ref, edited, row):
+def _fresh(db, ref, edited, src, ws):
     old = db.execute("SELECT edited, ws, src, kids FROM doc WHERE ref = ?", (ref,)).fetchone()
-    return old if old and old[:3] == (edited, row["ws"], row["ref"]) else None
+    return old if old and old[:3] == (edited, ws, src) else None
 
 
-def _put(host, db, row, ref, title, edited, sections, kids=()):
+def _put(host, db, src, ws, ref, title, edited, sections, kids=()):
     """Embeds a document's sections, then replaces what was held of it in one step."""
     rows = [
-        (ref, row["ws"], title, heading, text[:KEEP], edited, _small(host.embed(f"{title}\n{heading}\n{text[:EMBED]}", False)))
+        (ref, ws, title, heading, text[:KEEP], edited, _small(host.embed(f"{title}\n{heading}\n{text[:EMBED]}", False)))
         for heading, text in sections
         if text.strip() and not SECRET.search(f"{title}\n{heading}\n{text}")
     ]
     with db:
         db.execute("DELETE FROM passage WHERE ref = ?", (ref,))
         db.executemany("INSERT INTO passage (ref, ws, title, heading, text, edited, vector) VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
-        db.execute("INSERT OR REPLACE INTO doc VALUES (?, ?, ?, ?, ?, ?)", (ref, row["ref"], row["ws"], title, edited, json.dumps(kids)))
+        db.execute("INSERT OR REPLACE INTO doc VALUES (?, ?, ?, ?, ?, ?)", (ref, src, ws, title, edited, json.dumps(kids)))
 
 
-def _tree(host, db, row, ident, out, depth, meta=None):
+def _tree(host, db, row, ident, out, depth, meta=None, ws=None):
     """A Notion page and the pages below it; only what changed is read again. -> the refs held."""
-    ref = f"notion:{ident.replace('-', '')}"
+    ref, ws = f"notion:{ident.replace('-', '')}", ws or row["ws"]
     if ref in out:
         return set()
-    meta = meta or host.notion(f"/v1/pages/{ident}")
+    meta = meta or host.notion(f"pages/{ident}")
     if meta.get("in_trash") or meta.get("archived"):
         return set()
-    old = _fresh(db, ref, meta.get("last_edited_time", ""), row)
+    old = _fresh(db, ref, meta.get("last_edited_time", ""), row["ref"], ws)
     if old:
         kids = json.loads(old[3])
     else:
-        sections, kids = _cut(_lines(host, ident))
-        _put(host, db, row, ref, _title(meta), meta.get("last_edited_time", ""), sections, kids)
-    return {ref}.union(*(_tree(host, db, row, kid, out, depth + 1) for kid, _ in (kids if depth < DEPTH else ())))
+        sections, kids = _page(host, ident, meta, depth == DEPTH)
+        _put(host, db, row["ref"], ws, ref, _title(meta), meta.get("last_edited_time", ""), sections, kids)
+    return {ref}.union(*(_tree(host, db, row, kid, out, depth + 1, None, ws) for kid, _ in (kids if depth < DEPTH else ())))
 
 
-def _source(host, db, row, out):
+def _spaces(host, row, rules):
+    """-> {item: workspace} from load.py for a source whose items can each be another workspace (a Jira project, a table
+    load.py knows by its columns); None when the row's workspace holds for every item."""
+    ref = row["ref"]
+    if not ref.startswith("jira:") and not (ref.startswith("notiondb:") and load._kind(host, ref)):
+        return None
+    rule = getattr(load, "workspaces", None)
+    if not callable(rule):
+        raise _NoRule
+    return {k if _TICKET.match(k) else k.replace("-", ""): ws for k, ws in rule(host, ref, rules).items() if ws in WORKSPACES}
+
+
+def _tickets(host, project):
+    """Every open ticket of a project and every one changed in 90 days, a page at a time."""
+    found, token = [], None
+    jql = f"project = {project} AND (statusCategory != Done OR updated >= -90d) ORDER BY updated DESC"
+    for _ in range(PAGES):
+        params = {"jql": jql, "maxResults": 100, "fields": "summary,description,comment,updated"}
+        got = host.jira("/rest/api/3/search/jql", {**params, **({"nextPageToken": token} if token else {})})
+        found += got.get("issues", [])
+        token = got.get("nextPageToken")
+        if got.get("isLast", not token) or not token:
+            return found
+    raise ValueError("too many tickets")
+
+
+def _source(host, db, row, out, rules):
     kind, _, ident = row["ref"].partition(":")
     if kind == "notion":
         return _tree(host, db, row, ident, out, 0)
-    if kind == "notiondb":
-        rows = _pages(host, f"/v1/data_sources/{ident}/query", {"page_size": 100})
-        return set().union(*(_tree(host, db, row, p["id"], out, DEPTH, p) for p in rows))
     if kind == "drive":
         got, ref = host.drive(ident), row["ref"]
-        if not _fresh(db, ref, got.get("edited", ""), row):
-            _put(host, db, row, ref, got.get("title", ""), got.get("edited", ""), _file_text(got.get("text", "")))
+        if not _fresh(db, ref, got.get("edited", ""), ref, row["ws"]):
+            _put(host, db, ref, row["ws"], ref, got.get("title", ""), got.get("edited", ""), _file_text(got.get("text", "")))
         return {ref}
     project = ident.removeprefix("project").strip()
-    if kind != "jira" or not _PROJECT.match(project):
+    if kind not in ("notiondb", "jira") or (kind == "jira" and not _PROJECT.match(project)):
         raise Refused("UNKNOWN_REF")
-    params = {"jql": f"project = {project} ORDER BY updated DESC", "maxResults": 100, "fields": "summary,description,updated"}
-    held = set()
-    for issue in host.jira("/rest/api/3/search/jql", params).get("issues", []):
-        ref, f = f"jira:{issue['key']}", issue.get("fields", {})
-        if not _fresh(db, ref, f.get("updated", ""), row):
-            title = f"{issue['key']} {f.get('summary', '')}"
-            _put(host, db, row, ref, title, f.get("updated", ""), [("", _adf(f.get("description")) or title)])
-        held.add(ref)
+    spaces, held = _spaces(host, row, rules), set()
+    if kind == "notiondb":  # a row whose workspace load.py does not give is left out
+        for p in _pages(host, f"data_sources/{ident}/query", {"page_size": 100}):
+            ws = row["ws"] if spaces is None else spaces.get(p["id"].replace("-", ""))
+            held |= _tree(host, db, row, p["id"], out, DEPTH, p, ws) if ws else set()
+        return held
+    for issue in _tickets(host, project):
+        key, f = issue["key"], issue.get("fields", {})
+        ref, ws = f"jira:{key}", row["ws"] if spaces is None else spaces.get(key)
+        if ws and not _fresh(db, ref, f.get("updated", ""), row["ref"], ws):
+            notes = [f"{c.get('created', '')[:10]}: {_adf(c.get('body'))}" for c in (f.get("comment") or {}).get("comments", [])]
+            body = [("", _adf(f.get("description")) or f.get("summary", ""))] + ([("Comments", "\n".join(notes))] if notes else [])
+            _put(host, db, row["ref"], ws, ref, f"{key} {f.get('summary', '')}", f.get("updated", ""), body)
+        held |= {ref} if ws else set()
     return held
 
 
 def index(host):
     """Indexes every source list row whose Use is load or text. An out row is never read; what was held of a row that
     turned out, or left the list, is deleted. -> {"status", "documents", "removed", "could_not_read", "as_of"}"""
-    rows, failed, held = _source_list(host), [], set()
+    table, rules = sources.read(host)
+    spaces = {w.casefold(): w for w in WORKSPACES}
+    rows = [{"ref": _norm(r["ref"]), "what": r["what"], "use": r["use"], "ws": spaces.get(r["workspace"].strip().casefold(), "")}
+            for r in table]  # fmt: skip
+    failed, held = [], set()
     with _own(host) as db:
         with db:
             db.execute("DELETE FROM listed")
@@ -247,9 +302,9 @@ def index(host):
             if row["use"] not in ("load", "text") or not row["ws"] or row["ref"] in out:
                 continue
             try:
-                held |= _source(host, db, row, out)
-            except Exception:  # noqa: BLE001 - a source that fails keeps what it held and is named, without any value of it
-                failed.append(f"source list row {n}")
+                held |= _source(host, db, row, out, rules)
+            except Exception as e:  # noqa: BLE001 - a source that fails keeps what it held and is named, with no value of it
+                failed.append(f"source list row {n}" + (" (no workspace rule in load.py)" if isinstance(e, _NoRule) else ""))
                 held |= {r for (r,) in db.execute("SELECT ref FROM doc WHERE src = ?", (row["ref"],))}
         gone = [r for (r,) in db.execute("SELECT ref FROM doc") if r not in held or r in out]
         with db:
@@ -259,23 +314,48 @@ def index(host):
             "could_not_read": failed, "as_of": _now()}  # fmt: skip
 
 
+# ---------------------------------------------------------------------------------------------- V7's section file
+def _v7_rows(host, db):
+    path = host.sections()
+    key = (V7_WS, path, os.path.getmtime(path))
+    if key not in _V7:
+        nodes = {i: ((p or "").partition(":")[2].replace("-", ""), o) for i, p, o in db.execute("SELECT id, parent, out FROM node")}
+        _V7.clear()
+        _V7[key] = (nodes, db.execute("SELECT id, page, vector FROM passage WHERE vector IS NOT NULL").fetchall())
+    return _V7[key]
+
+
+def _owner(nodes, page, listed, docs):
+    """-> ("v7", Personal) when V7's copy of a page may be shown, ("v8", workspace) when V8 holds it or it stands below a
+    listed page, ("out", "") when it or a page above it is out."""
+    chain, ident = [], page
+    while ident and ident not in chain and len(chain) < 30:
+        chain.append(ident)
+        ident = nodes.get(ident, ("", 0))[0]
+    if any(nodes.get(i, ("", 0))[1] or listed.get(f"notion:{i}", ("", ""))[1] == "out" for i in chain):
+        return "out", ""
+    for i in chain:
+        if f"notion:{i}" in docs or f"notion:{i}" in listed:
+            return "v8", docs.get(f"notion:{i}") or listed[f"notion:{i}"][0]
+    return "v7", V7_WS
+
+
+def _held(host):
+    with _own(host) as db:
+        listed = {r: (ws, use) for r, ws, use in db.execute("SELECT ref, ws, use FROM listed")}
+        docs = dict(db.execute("SELECT ref, ws FROM doc"))
+    return listed, docs
+
+
 # ---------------------------------------------------------------------------------------------- brain_search
 def _v7(host, query, n):
-    path = host.sections()
+    listed, docs = _held(host)
     with closing(sqlite3.connect(f"file:{host.sections()}?mode=ro", uri=True, timeout=5)) as db:
-        key = (V7_WS, path, os.path.getmtime(path))
-        if key not in _V7:
-            nodes = {i: (p or "", o) for i, p, o in db.execute("SELECT id, parent, out FROM node")}
-
-            def out(ident, depth=0):
-                parent, flag = nodes.get(ident, ("", 0))
-                return bool(flag) or (depth < 30 and bool(parent) and out(parent.partition(":")[2].replace("-", ""), depth + 1))
-
-            _V7.clear()
-            _V7[key] = [r for r in db.execute("SELECT id, page, vector FROM passage WHERE vector IS NOT NULL") if not out(r[1])]
-        near = sorted(_V7[key], key=lambda r: -_cos(query[:SHORT], r[2][:SHORT]))[: n * 4]
+        nodes, rows = _v7_rows(host, db)
+        shown = {}
+        rows = [r for r in rows if shown.setdefault(r[1], _owner(nodes, r[1], listed, docs))[0] == "v7"]
         found, seen = [], set()
-        for score, ident, page in sorted(((_cos(query, v), i, p) for i, p, v in near), reverse=True):
+        for score, (ident, page, _) in _best(rows, query, n, 2):
             title, heading = db.execute("SELECT title, heading FROM words WHERE rowid = ?", (ident,)).fetchone()
             if (page, heading) in seen or len(found) >= n:
                 continue
@@ -285,26 +365,31 @@ def _v7(host, query, n):
                 (page, heading),
             )
             edited = (db.execute("SELECT edited FROM page WHERE id = ?", (page,)).fetchone() or ("",))[0]
-            text = "\n".join(t for (t,) in parts)
-            found.append(_passage(f"notion:{page}", "notion", V7_WS, title, heading, text, edited, score))
+            found.append(_passage(f"notion:{page}", "notion", V7_WS, title, heading, "\n".join(t for (t,) in parts), edited, score))
     return found
 
 
 def _v8(host, query, allowed, n):
     with _own(host) as db:
+        marks = ",".join("?" * len(allowed))
         rows = db.execute(
-            f"SELECT ref, ws, title, heading, text, edited, vector FROM passage WHERE ws IN ({','.join('?' * len(allowed))}) "
-            "AND ref NOT IN (SELECT ref FROM listed WHERE use = 'out')",
+            f"SELECT id, vector FROM passage WHERE ws IN ({marks}) AND ref NOT IN (SELECT ref FROM listed WHERE use = 'out')",
             sorted(allowed),
         ).fetchall()
-    scored = sorted(((_cos(query, r[6]), r) for r in rows), key=lambda x: -x[0])[:n]
-    return [_passage(r[0], r[0].partition(":")[0], r[1], r[2], r[3], r[4], r[5], s) for s, r in scored]
+        best = _best(rows, query, n, 1)[:n]
+        if not best:
+            return []
+        got = {r[0]: r for r in db.execute(
+            f"SELECT id, ref, ws, title, heading, text, edited FROM passage WHERE id IN ({','.join('?' * len(best))})",
+            [r[0] for _, r in best])}  # fmt: skip
+    return [_passage(g[1], g[1].partition(":")[0], *g[2:], s) for s, (i, _) in best for g in [got[i]]]
 
 
 def _memory(host, caller, question, query, n):
+    score = _ranker(query)
     return [
         _passage(f"memory:{question}", "memory", V7_WS, m.get("source", ""), "", m["text"], m.get("day", ""),
-                 _cos(query, _small(host.embed(m["text"], False))))
+                 score(_small(host.embed(m["text"], False))))
         for m in host.memory(caller, question)[: min(n, 5)]
     ]  # fmt: skip
 
@@ -343,25 +428,24 @@ def _day(text, today):
 def _where(host, ref):
     """The workspace of a ref, from what is held, before anything of it is read."""
     kind, _, ident = ref.partition(":")
-    with _own(host) as db:
-        listed = {r: (ws, use) for r, ws, use in db.execute("SELECT ref, ws, use FROM listed")}
-        doc = db.execute("SELECT ws FROM doc WHERE ref = ?", (ref,)).fetchone()
+    listed, docs = _held(host)
     project = listed.get(f"jira:project {ident.rpartition('-')[0]}", ("", "")) if kind == "jira" else ("", "")
     if "out" in (listed.get(ref, ("", ""))[1], project[1]):
         raise Refused("NOT_ALLOWED")
     if kind == "jira":
-        if _TICKET.match(ident) and (project[0] or doc):
-            return project[0] or doc[0]
+        if _TICKET.match(ident) and ref in docs:  # held: its workspace is the one load.py gave it
+            return docs[ref]
         raise Refused("UNKNOWN_REF")
-    if doc or listed.get(ref, ("",))[0]:  # held in the index, or named in the source list
-        return doc[0] if doc else listed[ref][0]
     if kind == "notion":
-        with closing(sqlite3.connect(f"file:{host.sections()}?mode=ro", uri=True, timeout=5)) as v7:
-            node = v7.execute("SELECT out FROM node WHERE id = ?", (ident,)).fetchone()
-        if node and node[0]:
-            raise Refused("NOT_ALLOWED")
-        if node:
-            return V7_WS
+        with closing(sqlite3.connect(f"file:{host.sections()}?mode=ro", uri=True, timeout=5)) as db:
+            nodes = _v7_rows(host, db)[0]
+        if ident in nodes or ref in docs or ref in listed:
+            owner, ws = _owner(nodes, ident, listed, docs)
+            if owner == "out":
+                raise Refused("NOT_ALLOWED")
+            return ws
+    if ref in docs or listed.get(ref, ("",))[0]:  # held in the index, or named in the source list
+        return docs.get(ref) or listed[ref][0]
     raise Refused("UNKNOWN_REF")
 
 
@@ -403,8 +487,8 @@ def _calendar(host, ident, allowed):
 
 def _original(host, caller, kind, ident, allowed):
     if kind == "notion":
-        meta = host.notion(f"/v1/pages/{ident}")
-        sections, kids = _cut(_lines(host, ident))
+        meta = host.notion(f"pages/{ident}")
+        sections, kids = _page(host, ident, meta, meta.get("parent", {}).get("type") in ("data_source_id", "database_id"))
         text = "\n\n".join(f"## {h}\n{t}" if h else t for h, t in sections)
         children = [{"ref": f"notion:{k}", "title": t} for k, t in kids]
         return {"source": "notion", "title": _title(meta), "edited": meta.get("last_edited_time", ""), "text": text, "children": children}

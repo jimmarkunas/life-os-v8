@@ -15,7 +15,7 @@ You do the thinking. The brain gives you exact facts with sources; it never gues
 3. **Follow the links.** A person leads to a company, the company to a role, the role to a goal. Ask again until the chain is whole.
 4. **Nothing found?** Ask a second way: other words in `brain_search`, a wider kind or date in `brain_find`. Only then say it is not there, and name where you looked.
 5. **Judging or ranking?** Read `saturn` and `goals` with `brain_read` first, then weigh what you found by those rules.
-6. **Answer:** the conclusion first, then the facts, each with its source and date. Mark an inferred link as inferred. Say what is missing (`not_recorded`, `could_not_read`, `cut`).
+6. **Answer every part of the question.** The conclusion first, then the facts, each with its source and date. When he asks which, who or what, give all that you found, not a few; name his own role, the rule and its exceptions, the date and the state, when the source has them. Mark an inferred link as inferred. Say what is missing (`not_recorded`, `could_not_read`, `cut`).
 
 **On a conflict:** the original (Notion, Jira, calendar) beats the graph, and the graph beats memory. A newer date beats an older one from the same kind of source. Say that they differ.
 

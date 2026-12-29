@@ -251,6 +251,14 @@ class Text(unittest.TestCase):
             text.index(self.host)
         self.assertEqual(text._where(self.host, f"notion:{GUIDE}")[0], "Bytalos")
 
+    def test_search_gives_a_v7_page_that_names_tgp_only_to_who_holds_tgp(self):
+        with sqlite3.connect(self.host.sections()) as db:
+            db.execute("INSERT INTO passage VALUES (9, ?, ?)", ("a" * 32, text._small(self.host.embed("TGP flies", False))))
+            db.execute("INSERT INTO words (rowid, title, heading, text) VALUES (9, 'Field notes', 'Late', 'TGP flies')")
+        self.host.grants["tia"] = {"Personal", "TGP"}
+        self.assertNotIn("needs wind", str(text.brain_search(self.host, "pat", "a kite needs wind")))
+        self.assertIn("needs wind", str(text.brain_search(self.host, "tia", "a kite needs wind")))
+
     def test_a_number_that_is_no_account_stays_and_a_secret_is_hidden_with_all_of_its_text(self):
         self.assertEqual(text._adf({"type": "date", "attrs": {"timestamp": "1804896000000"}}), "2027-03-13")
         dash, name = "-" * 5, "PRIVATE" + " KEY"

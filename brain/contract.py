@@ -108,7 +108,7 @@ TOOLS = {
 
 # brain_find: query = NODE, where
 # NODE = {"kind": "Person", "where": [[field, op, value], ...], "links": [LINK, ...],
-#         "sort": [field, "asc" | "desc"], "limit": 1-100 (25), "count": true, "by": field}      <- the last four: top only
+#         "sort": [field or "links", "asc" | "desc"], "limit": 1-100 (25), "count": true, "by": field}      <- the last four: top only
 # LINK = {"link": "WORKS_AT", "dir": "out" | "in", "to": NODE, "none": true}   "none": there is NO such link
 # All conditions of a NODE must hold. "id" names one record. At most 5 links deep.
 OPS = ("is", "not", "contains", "has", "before", "after", "exists", "missing")

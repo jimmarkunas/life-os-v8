@@ -228,6 +228,83 @@ class Host(Readers):
             for m in memory_honcho.live_texts(self._honcho, what)
         ]
 
+    def memory_history(self, caller, what):
+        """Current memories and their superseded versions; a revoked/missing version contributes no text."""
+        def day(value):
+            return str(value).split("T", 1)[0] if value else None
+
+        if "Personal" not in self.scope(caller) or self._honcho is None:
+            return []
+        ws = memory_honcho.WORKSPACES["Personal"]
+        recalled = memory_honcho.run(
+            "memory_recall",
+            {"workspace": "Personal", "query": what, "top_k": 10, "_client": caller},
+            {"client": self._honcho},
+        )
+        current = [row for row in recalled["items"] if row.get("status") == "active"]
+        if not current:
+            self.scope(caller)
+            return []
+
+        quarantined = {}
+        for row in self._honcho.listing(ws, memory_honcho.QUARANTINE):
+            envelope = memory_honcho._envelope(row)
+            if not envelope or envelope.get("kind") != "quarantined":
+                continue
+            old = envelope.get("of")
+            if isinstance(old, str):
+                quarantined[old] = envelope.get("fact")
+
+        chains = []
+        for row in current:
+            chain = [{"id": row["id"], "status": "in force", "text": row["text"],
+                      "source": row.get("source"), "day": day(row.get("stored_at_ct"))}]
+            old = row.get("supersedes")
+            seen = {row.get("id")}
+            while old:
+                if old in seen:
+                    chain.append({"missing": True})
+                    break
+                seen.add(old)
+                fact = quarantined.get(old)
+                if not isinstance(fact, dict):
+                    chain.append({"id": old, "missing": True})
+                    break
+                chain.append({"id": old, "status": "replaced", "text": fact.get("text", ""),
+                              "source": fact.get("source"), "day": day(fact.get("ct"))})
+                old = fact.get("supersedes")
+            chains.append(chain)
+
+        # Read all tombstones once, after the quarantine read, so a revoke during this read is included.
+        reasons = {}
+        for row in self._honcho.listing(ws):
+            envelope = memory_honcho._envelope(row)
+            if envelope and envelope.get("kind") == "tombstone" and isinstance(envelope.get("of"), str):
+                reasons.setdefault(envelope["of"], set()).add(envelope.get("why"))
+
+        safe = []
+        for chain in chains:
+            current_id = chain[0]["id"]
+            if reasons.get(current_id):  # the version in force stopped being live; show no chain
+                continue
+            missing = any(version.get("missing") for version in chain)
+            versions = []
+            for version in chain[1:]:
+                if version.get("missing"):
+                    continue
+                why = reasons.get(version["id"], set())
+                if "revoked" in why:
+                    missing = True
+                elif "superseded" in why:
+                    versions.append({k: v for k, v in version.items() if k != "id"})
+                else:
+                    missing = True
+            safe.extend([{k: v for k, v in chain[0].items() if k != "id"}, *versions])
+            if missing:
+                safe.append({"missing": True})
+        self.scope(caller)
+        return safe
+
 
 def jira_login(base, email, token):
     pair = f"{(email or '').strip()}:{(token or '').strip()}"

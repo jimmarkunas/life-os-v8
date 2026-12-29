@@ -27,6 +27,7 @@ def para(s, kind="paragraph"):
 class Host:
     def __init__(self, folder):
         self.folder, self.calls, self.grants = folder, [], {"pat": {"Personal"}, "bea": {"Personal", "Bytalos"}}
+        self.history = []
         cells = [["Ref", "What", "Workspace", "Use"], [f"notion:{GUIDE}", "kite guide", "Personal", "text"],
                  [f"notion:{OLD}", "old notes", "Personal", "out"], ["drive:file1", "kite file", "Bytalos", "text"],
                  ["jira:project KITE", "kite tickets", "Bytalos", "text"], [f"notiondb:{DB}", "kite log", "Personal", "text"],
@@ -96,6 +97,9 @@ class Host:
 
     def memory(self, caller, what):
         raise OSError("down")
+
+    def memory_history(self, caller, what):
+        return self.history
 
     def sections(self):
         return f"{self.folder}/v7.sqlite"
@@ -173,6 +177,25 @@ class Text(unittest.TestCase):
         self.assertEqual((self.host.calls[-1], "(today+1)" in day["text"], "Hidden" in day["text"]), (("2027-03-10", "2027-03-12"), True, False))
         page = text.brain_read(self.host, "pat", f"notion:{GUIDE}")
         self.assertEqual(page["children"], [{"ref": f"notion:{KID}", "title": "Kite knots"}, {"ref": f"notion:{MAP}", "title": "Kite map"}])
+
+    def test_history_is_newest_first_and_never_shows_a_revoked_version(self):
+        self.host.history = [
+            {"status": "in force", "day": "2027-03-05", "source": "fixture", "text": "The current kite plan."},
+            {"status": "replaced", "day": "2027-03-04", "source": "fixture", "text": "The older kite plan."},
+            {"status": "revoked", "day": "2027-03-03", "source": "fixture", "text": "Synthetic revoked text."},
+        ]
+        got = text.brain_read(self.host, "pat", "history:kite plan")
+        self.assertLess(got["text"].index("in force"), got["text"].index("replaced"))
+        self.assertIn("2027-03-05 (fixture): The current kite plan.", got["text"])
+        self.assertIn("2027-03-04 (fixture): The older kite plan.", got["text"])
+        self.assertIn("A prior version is missing.", got["text"])
+        self.assertNotIn("Synthetic revoked text.", got["text"])
+
+    def test_normal_memory_ref_does_not_read_history(self):
+        self.host.memory = lambda caller, what: [{"day": "2027-03-05", "source": "fixture", "text": "Only current."}]
+        self.host.memory_history = lambda caller, what: (_ for _ in ()).throw(AssertionError("history called"))
+        got = text.brain_read(self.host, "pat", "memory:kite plan")
+        self.assertEqual(got["text"], "2027-03-05 (fixture): Only current.")
 
     def test_hidden_and_unknown_look_the_same_and_a_v7_page_opens_only_with_page_and_passage_rows(self):
         free = "a" * 32

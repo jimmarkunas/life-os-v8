@@ -131,6 +131,20 @@ class Block(unittest.TestCase):
         self.assertEqual({(m, b) for m, b, _ in page.writes}, {("PATCH", b) for b in "hsrn"})
         self.assertIn("Q1 2027", str(page.writes[0]))
 
+    def test_a_lane_keeps_its_name_for_the_same_goal_and_the_setting_wins(self):
+        def lane(shown, lanes=""):
+            page = Page()
+            page.kids["t"][1]["table_row"]["cells"][0] = [goals.piece(shown)]
+            goals.paint(page, "c", 2027, 1, self.ROWS, "note", datetime(2027, 1, 7, 13, 5), "https://jira.example", lanes=lanes)
+            cell = next(b for _, i, b in page.writes if i == "r")["table_row"]["cells"][0]
+            return goals.shown(cell)[0][:2]
+
+        link = "https://jira.example/browse/X-1"
+        self.assertEqual(lane("Alpha and its long made-up name"), ("Alpha and its long made-up name", link))
+        self.assertEqual(lane("Gamma lane"), ("Alpha", link))  # a row matched to another goal
+        for shown in ("Alpha", "Gamma lane"):
+            self.assertEqual(lane(shown, "X-2=Other; X-1 = Alpha, set by hand")[0], "Alpha, set by hand")
+
     def test_another_shape_is_refused_before_any_write(self):
         page = Page()
         page.kids["c"].pop()
@@ -165,6 +179,16 @@ class Words(unittest.TestCase):
             record = goals.load(folder)[goals.name_of("X", 2026, 4)]
             self.assertEqual([(v["words"], v["caller"]) for v in [*record["earlier"], record]],
                              [("approved", "chat"), ("this replaces the old list", "chat")])
+
+    def test_a_saved_list_for_the_next_quarter_is_shown_as_approved_and_not_as_a_draft(self):
+        jira = Jira([issue("X-5", "X-1")])
+        jira.epics = {}
+        saved = {"approved": "2026-12-20T09:00-06:00", "goals": [{"key": "X-1", "name": "Alpha", "tasks": ["X-5", "X-6"]}]}
+        text = goals.review(jira, "X", 2026, 4, [], True, saved)
+        self.assertIn("Q1 2027 list (approved 2026-12-20)\nAlpha:\n- X-5", text)
+        self.assertIn("- X-6", text)
+        self.assertNotIn("not approved", text)
+        self.assertIn("Draft for Q1 2027 (not approved)", goals.review(jira, "X", 2026, 4, [], True))
 
     def test_review_section_is_added_once_and_an_edit_inside_it_is_kept(self):
         kids, writes = {"p": [block("paragraph", "a", "their page")]}, []

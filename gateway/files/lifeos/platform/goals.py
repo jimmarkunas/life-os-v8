@@ -369,13 +369,13 @@ def self_check(jira, project, year, n):
     ]
 
 
-def review(jira, project, year, n, rows, results):
+def review(jira, project, year, n, rows, results, saved=None):
     """The text of the review page's section: the self-check, and from the last week on also the results, the
-    carry-overs and a draft for the next quarter."""
+    carry-overs and the next quarter's saved list, or without one a draft."""
     out = []
     if results:
         coming = after(year, n)
-        next_goals = epics(jira, project, *coming)
+        next_goals = saved["goals"] if saved else epics(jira, project, *coming)
         keys = [g["key"] for g in next_goals]
         under = {i["key"]: state(i) for i in children(jira, keys + [r["key"] for r in rows])}
         named = lambda key: f"{key} {under[key]['title']}".strip() if key in under else key
@@ -384,10 +384,12 @@ def review(jira, project, year, n, rows, results):
         out += ["", "Carry-overs"]
         for r in rows:
             out += [f"{r['name']}:"] + ([f"- {named(k)}" for k in r["open"]] or ["- none"])
-        out += ["", f"Draft for Q{coming[1]} {coming[0]} (not approved)"]
+        at = f"Q{coming[1]} {coming[0]}"
+        out += ["", f"{at} list (approved {saved['approved'][:10]})" if saved else f"Draft for {at} (not approved)"]
         for goal in next_goals:
             out += [f"{goal['name']}:"]
-            tasks = [k for k, s in under.items() if s["parent"] == goal["key"] and s["task"] and not s["done"]]
+            drafted = (k for k, s in under.items() if s["parent"] == goal["key"] and s["task"] and not s["done"])
+            tasks = goal["tasks"] if saved else list(drafted)
             out += [f"- {named(k)}" for k in tasks] or ["- no tasks yet"]
         out += ["" if next_goals else "- no goals yet", ""]
     return "\n".join(out + ["Self-check"] + [f"- {line}" for line in self_check(jira, project, year, n)])
@@ -430,14 +432,19 @@ def stamp(now):
     return f"Last refreshed {now.month}/{now.day} · {now.hour % 12 or 12}:{now:%M} {now:%p} CT"
 
 
-def assign(labels, rows):
-    """Each table row's goal: by the first word of its name, then the rest in order. Never drops or adds a goal."""
+def first_word(value):
+    return (re.findall(r"\w+", value.lower()) or [""])[0]
+
+
+def assign(labels, rows, lanes={}):
+    """Each table row's goal: by the first word of its name (or of its set lane name), then the rest in order. Never
+    drops or adds a goal."""
     if len(labels) != len(rows):
         raise Refused("block_shape")
-    word = lambda value: (re.findall(r"\w+", value.lower()) or [""])[0]
     left, out = list(rows), [None] * len(labels)
     for i, shown_name in enumerate(labels):
-        match = next((r for r in left if word(r["name"]) == word(shown_name)), None)
+        words = lambda r: {first_word(name) for name in (r["name"], lanes.get(r["key"])) if name}
+        match = next((r for r in left if first_word(shown_name) in words(r)), None)
         if match:
             left.remove(match)
             out[i] = match
@@ -516,9 +523,11 @@ def person_in(heading):
     return found.group(1) if found else ""
 
 
-def paint(notion, block_id, year, n, rows, note, now, site, index=None):
+def paint(notion, block_id, year, n, rows, note, now, site, index=None, lanes=""):
     """Rewrite the words of one callout in place. Blocks are never made, moved or removed; a block of another shape is
-    refused before the first write. With no review index the toggle is left as it is."""
+    refused before the first write. With no review index the toggle is left as it is. A lane keeps the name it shows
+    for the same goal; `lanes` ("KEY=name;KEY=name") names a goal's lane over that."""
+    lanes = {k.strip(): v.strip() for k, _, v in (p.partition("=") for p in lanes.split(";")) if v.strip()}
     found = blocks(notion, block_id)
     kinds = [b["type"] for b in found]
     if len(found) != 5 or not kinds[0].startswith("heading") or kinds[1:] != ["paragraph", "table", "paragraph", "toggle"]:
@@ -537,9 +546,11 @@ def paint(notion, block_id, year, n, rows, note, now, site, index=None):
     if title != text_of(heading):
         changed.append((heading, {heading["type"]: {"rich_text": [piece(title)]}}))
     changed.append((stamped, {"paragraph": {"rich_text": [piece(stamp(now), color="gray")]}}))
-    for line, goal in zip(body, assign(labels, rows)):
+    for line, shown_name, goal in zip(body, labels, assign(labels, rows, lanes)):
+        same = first_word(shown_name) == first_word(goal["name"])
+        name = lanes.get(goal["key"]) or (shown_name if same else goal["name"])
         cells = [
-            [piece(goal["name"], f"{site}/browse/{goal['key']}")],
+            [piece(name, f"{site}/browse/{goal['key']}")],
             bar(goal["done"], goal["all"]),
             [piece(f"{goal['done']} / {goal['all']}")],
             [piece(goal["status"], color=COLOR[goal["status"]])],
@@ -620,7 +631,8 @@ def review_pages(folder, jira, notion, once, index, project, person, today):
             out.append("no_review_page")
             continue
         rows = figures(folder, jira, project, y, q, today)
-        text = review(jira, project, y, q, rows, (bounds(y, q)[1] - today).days < 7)
+        saved = load(folder).get(name_of(project, *after(y, q)))
+        text = review(jira, project, y, q, rows, (bounds(y, q)[1] - today).days < 7, saved)
         out.append(write_section(folder, notion, once, page.group(), text))
     return " ".join(out)
 
@@ -644,7 +656,8 @@ def publish(folder, jira, notion, fetch, environ, now, people=PEOPLE, once=None)
     for project in people:
         rows = figures(folder, jira, project, year, n, today)
         note = note_for(unattached(jira, project, {r["key"] for r in rows}), rows)
-        out[project] = paint(notion, callouts[project], year, n, rows, note, now, site, index)
+        names = environ.get("GOALS_LANES") or ""
+        out[project] = paint(notion, callouts[project], year, n, rows, note, now, site, index, names)
         person = person_in(blocks(notion, callouts[project])[0])
         out[f"{project} review"] = (
             review_pages(folder, jira, notion, once or notion, index, project, person, today) if index else "no_index"

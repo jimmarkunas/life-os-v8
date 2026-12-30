@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import pathlib
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -19,6 +20,29 @@ class Server(unittest.TestCase):
         cut = server.fit(whole, "rows")
         self.assertTrue(0 < cut["shown"] == len(cut["rows"]) < 100 and cut["total"] == 100)
         self.assertEqual(server.fit({"rows": [1]}, "rows"), {"rows": [1]})
+
+    def test_a_failed_refresh_is_tried_again_soon_and_the_goals_hook_keeps_its_four_hours(self):
+        waits, hooks, state = [], [], {}
+        host = types.SimpleNamespace(after_index=lambda: hooks.append(sum(waits)))
+        limited = Refused("SOURCE_UNAVAILABLE")
+        limited.__context__ = RuntimeError("NOTION_HTTP_429")
+        outcomes = [limited, sqlite3.OperationalError("made up"), *[{"status": "partial"}] * 5, {"status": "ok"}, {"status": "ok"}]
+        state["stop"] = types.SimpleNamespace(is_set=lambda: len(waits) == len(outcomes), wait=waits.append)
+        seen = []
+
+        def index(_):
+            seen.append(state.get("index", {}).get("failure"))
+            got = outcomes[len(waits)]
+            if isinstance(got, Exception):
+                raise got
+            return got
+
+        with mock.patch.object(server.text, "index", side_effect=index):
+            server._index(host, state)
+        self.assertEqual(seen[1:3], ["rate_limited", "database"])
+        self.assertEqual(waits, [300, 900, 3600, 3600, 3600, 2400, 3600, 14400, 14400])
+        self.assertEqual(hooks[:2], [0, 14400])
+        self.assertTrue(all(b - a >= 14400 for a, b in zip(hooks, hooks[1:])), hooks)
 
     def test_no_caller_and_a_broken_source_give_a_fixed_code_only(self):
         with self.assertRaisesRegex(Refused, "NOT_ALLOWED"):

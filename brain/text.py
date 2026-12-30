@@ -33,8 +33,9 @@ PIECE, DEPTH, NEST, SHORT, DAYS, PAGES = 2000, 3, 8, 192, 92, 100
 SPLIT, NAV, SECTIONS, LEVELS = "reconstruction/v1", "Source navigation:", 64, 3  # a split page: its block, its pointer line
 RECENT, PROVED = 7, 40  # days that brain_read "recent" covers; entries it reads live, newest first
 CHECKED = "A reviewed Career Evidence record exists for this employer. Open it, and take its facts over this passage."
-# a list row's What that names a career document; "career" or "portfolio" alone may head goals or a review
+# a list row's What that names a career document, unless it also names what never gets the mark ("CV review")
 _CAREER = re.compile(r"\b(?:resume|cv|candidate experience|career (?:highlights|history|evidence))\b|^portfolio(?:,|$)", re.IGNORECASE)
+_NEVER = re.compile(r"\b(?:goals?|reviews?|vision|tickets?|decisions?|rules?|plans?)\b", re.IGNORECASE)
 _JOINED = re.compile(r"\s*[—–/,]\s*|\s+-\s+|\s+and\s+")
 _GENERAL = graph._WIDE | {"the", "and", "inc", "ltd", "llc", "plc", "company", "client", "clients", "agency", "consulting",
             "services", "digital", "media", "marketing", "health", "healthcare", "research", "development", "design",
@@ -666,8 +667,8 @@ def _mark(host, found, allowed):
               f"AND p.ws IN ({marks}) ORDER BY p.id")  # fmt: skip
     rows = {}
     with _own(host) as db:
-        under = db.execute("SELECT d.ref, l.what FROM doc d JOIN listed l ON l.ref = d.src")
-        career = {ref for ref, what in under if _CAREER.search(what or "")}
+        under = db.execute("SELECT d.ref, l.what FROM doc d JOIN listed l ON l.ref = d.src WHERE d.src LIKE 'notion:%' OR d.src LIKE 'drive:%'")
+        career = {ref for ref, what in under if _CAREER.search(what or "") and not _NEVER.search(what)}
         for ref, title, body in db.execute(picked, sorted(allowed)):
             if ref not in shut:
                 rows.setdefault(ref, [title, ""])[1] += f"\n{body}"

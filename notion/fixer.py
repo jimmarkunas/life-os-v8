@@ -645,7 +645,7 @@ def replacement(gone_id: str, recs: dict) -> str:
 
 def _still_fits(client: Client, pid: str, gone: dict) -> bool:
     """The scan's record of a replacement may be a day old: it must open now, not be in the trash, and still have the
-    gone page's title and parent. A parent that cannot be matched directly is left for Jim."""
+    gone page's title and parent. A replacement that sits under a block is left for Jim."""
     try:
         page = client.call("GET", f"/pages/{pid}")
     except NotionError as error:
@@ -656,7 +656,7 @@ def _still_fits(client: Client, pid: str, gone: dict) -> bool:
         return False
     parent = page.get("parent") or {}
     words = " ".join(page_title(page).split()).casefold()  # the scan's own rule for a title key
-    return _digest(words) == gone.get("title_key") and _id(parent.get(parent.get("type"))) == _parent_of(gone)
+    return parent.get("type") != "block_id" and _digest(words) == gone.get("title_key") and _id(parent.get(parent.get("type"))) == _parent_of(gone)
 
 
 def _lost_subpages(client: Client, trees: list) -> list:

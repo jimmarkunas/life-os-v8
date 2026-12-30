@@ -429,6 +429,13 @@ class LongBlockAndDeadLinkTests(unittest.TestCase):
             fake.pages[ident(5)].update(since_the_scan)
             self.assertEqual(self.run_on(manifest, policy, fake)["for_jim"], {"for_jim_dead_link": 1})
             self.assertEqual(fake.writes, [])
+        manifest, policy, fake = world()  # both under one block that the scan never traced to its page
+        manifest["pages"][ident(2)]["chars"] = 0
+        for n in (3, 5):
+            manifest["pages"][ident(n)].update(parent=["block_id", ident(50)], parent_page="")
+        fake.pages[ident(5)]["parent"] = {"type": "block_id", "block_id": ident(50)}
+        self.assertEqual(self.run_on(manifest, policy, fake)["for_jim"], {"for_jim_dead_link": 1})
+        self.assertEqual(fake.writes, [])
 
     def test_a_system_page_holds_itself_and_not_the_pages_below_it(self):
         manifest, policy, fake = world()

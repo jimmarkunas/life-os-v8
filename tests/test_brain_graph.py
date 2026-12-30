@@ -3,7 +3,7 @@ import unittest
 from unittest import mock
 
 from brain import contract as c
-from brain import graph
+from brain import graph, server
 
 TODAY = "2026-12-29"
 
@@ -305,6 +305,11 @@ class Graph(unittest.TestCase):
         self.assertEqual((shown["links"]["PART_OF"]["count"], shown["refs"]), (3, c.REFS))
         totals = [graph.brain_find(Host(P), "caller", q)["total"] for q in shown["how_to_ask"]["examples"].values()]
         self.assertEqual(totals, [0, 2, 2, 1])
+
+    def test_the_answer_rule_is_in_the_map_once_and_as_a_line_beside_found_records(self):
+        ask = lambda op, **args: server.run(op, {**args, "_client": "caller"}, {"host": Host(P)})
+        self.assertEqual(json.dumps(ask("brain_map")).count(c.ADVISE), 1)
+        self.assertEqual(ask("brain_find", query='{"kind": "Task"}')["advise"], c.ADVISE_LINE)
 
 
 if __name__ == "__main__":

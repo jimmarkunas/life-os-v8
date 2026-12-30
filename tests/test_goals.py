@@ -150,5 +150,43 @@ class Block(unittest.TestCase):
         self.assertEqual(page.writes, [])
 
 
+class Words(unittest.TestCase):
+    def test_a_saved_list_changes_only_when_the_words_say_replace_and_the_old_one_stays(self):
+        jira, now = Jira([issue("X-10", "X-1")]), datetime(2026, 11, 2, 9, 0)
+        goals.PEOPLE, people = ("X",), goals.PEOPLE
+        self.addCleanup(setattr, goals, "PEOPLE", people)
+        with tempfile.TemporaryDirectory() as folder:
+            say = lambda words: goals.approve(folder, jira, "X", 2026, 4, words, "chat", now)
+            self.assertEqual(say("approved")["goals"], [{"name": "Alpha", "tasks": 1}])
+            for words in ("approved again", "do not replace the list"):
+                with self.assertRaises(goals.Refused):
+                    say(words)
+            self.assertTrue(say("this replaces the old list")["replaced"])
+            record = goals.load(folder)[goals.name_of("X", 2026, 4)]
+            self.assertEqual([(v["words"], v["caller"]) for v in [*record["earlier"], record]],
+                             [("approved", "chat"), ("this replaces the old list", "chat")])
+
+    def test_review_section_is_added_once_and_an_edit_inside_it_is_kept(self):
+        kids, writes = {"p": [block("paragraph", "a", "their page")]}, []
+
+        def notion(method, path, body):
+            name = path.split("/")[2]
+            if method == "GET":
+                return {"results": kids.get(name, [])}
+            writes.append(name)
+            if "children" in body:
+                kids["p"].append(block("toggle", "s", goals.SECTION))
+                kids["s"] = [block("paragraph", "i", "one")]
+            else:
+                kids["s"] = [{"id": name, "type": "paragraph", **body}]
+
+        with tempfile.TemporaryDirectory() as folder:
+            write = lambda text: goals.write_section(folder, notion, notion, "p", text)
+            self.assertEqual([write("one"), write("one"), write("two")], ["added", "same", "written"])
+            kids["s"] = [block("paragraph", "i", "two, and my own note")]
+            self.assertEqual(write("three"), "edited")
+        self.assertEqual(writes, ["p", "i"])
+
+
 if __name__ == "__main__":
     unittest.main()

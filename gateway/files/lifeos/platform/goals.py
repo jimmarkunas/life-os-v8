@@ -1,18 +1,24 @@
-"""Quarterly goals (LOS8-24): a saved list per person and quarter, the score counted from it, and the writer of the
-Quarterly Goals & Review block. The block keeps V7's look; only the words in it change.
+"""Quarterly goals (LOS8-24): a saved list per person and quarter, the score counted from it, and the writers of the
+Quarterly Goals & Review block and of one section of each review page. The block keeps V7's look.
 
 A person is a Jira project key. `jira(path, params)` is a GET on /rest/api/3, `notion(method, path, body)` one Notion
 call. The record holds task keys and goal names, so it stays in the gateway's own folder and is never logged."""
 
+import hashlib
 import json
 import os
 import re
 import threading
+import urllib.parse
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 CT = ZoneInfo("America/Chicago")
-RECORD = "record.json"
+RECORD, SECTIONS = "record.json", "sections.json"
+INDEX_TITLE = "V3 quarterly review index"  # the page V7 builds the Quarterly Reviews toggle from
+SECTION = "Goals review (filled automatically)"  # the one part of a review page that is ours
+REPLACE = re.compile(r"\breplac(e[sd]?|ing|ement)\b", re.I)
+KEEP = re.compile(r"(\bnot\b|n't|\bnever\b|\bno\b)[^.;]{0,30}\breplac", re.I)
 FIELDS = "summary,parent,status,resolution,resolutiondate,labels,issuetype,created"
 # The two lists approved before this code existed. Each is rebuilt once from Jira history, at the moment given.
 BEFORE = (("JFM", 2026, 4, "2026-12-29T16:14:00-06:00"), ("JFM", 2027, 1, "2026-12-29T23:59:00-06:00"))
@@ -99,6 +105,7 @@ def state(issue):
         "labels": f.get("labels") or [],
         "created": f.get("created") or "",
         "task": not kind.get("subtask") and kind.get("name") != "Epic",
+        "title": f.get("summary") or "",
     }
 
 
@@ -179,42 +186,57 @@ def rebuild(jira, project, year, n, cut_text):
 # ---- the saved record ----
 
 
-def load(folder):
+def load(folder, file=RECORD):
     try:
-        with open(os.path.join(folder, RECORD), encoding="utf-8") as found:
+        with open(os.path.join(folder, file), encoding="utf-8") as found:
             return json.load(found)
     except FileNotFoundError:
         return {}  # any other failure stops: a damaged record is never written over
 
 
-def store(folder, records):
+def store(folder, records, file=RECORD):
     os.makedirs(folder, mode=0o700, exist_ok=True)
-    temp = os.path.join(folder, RECORD + ".new")
+    temp = os.path.join(folder, file + ".new")
     with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as out:
         json.dump(records, out)
-    os.replace(temp, os.path.join(folder, RECORD))
+    os.replace(temp, os.path.join(folder, file))
 
 
 def name_of(project, year, n):
     return f"{project} {year}-Q{n}"
 
 
-def save(folder, project, year, n, goals, approved, words):
-    """One list per person and quarter, never replaced."""
+def save(folder, project, year, n, goals, approved, words, caller="history", replace=False):
+    """One list per person and quarter. A replaced list moves under `earlier`; nothing is ever removed."""
     with LOCK:
         records = load(folder)
         key = name_of(project, year, n)
-        if key in records:
+        old = records.get(key)
+        if old and not replace:
             raise Refused("list_already_saved")
-        records[key] = {"approved": approved, "words": words, "goals": goals}
+        records[key] = {"approved": approved, "words": words, "caller": caller, "goals": goals}
+        if old:
+            records[key]["earlier"] = [*old.pop("earlier", []), old]
         store(folder, records)
+        return bool(old)
 
 
-def approve(folder, jira, project, year, n, words, now):
-    """A person says a quarter's list is approved: what is under its goals now is saved at once."""
+def quarter_of(value):
+    """"Q1 2027" or "2027-Q1" -> (2027, 1)."""
+    found = re.fullmatch(r"\s*(?:Q([1-4])\s*(20\d\d)|(20\d\d)[- ]?Q([1-4]))\s*", value, re.I)
+    if not found:
+        raise Refused("bad_quarter")
+    a, year, other_year, b = found.groups()
+    return int(year or other_year), int(a or b)
+
+
+def approve(folder, jira, project, year, n, words, caller, now):
+    """A person says a quarter's list is approved: what is under its goals now is saved at once, with his words."""
     if project not in PEOPLE or not words.strip():
         raise Refused("bad_request")
     first, last = bounds(year, n)
+    if now.date() > last:
+        raise Refused("quarter_over")
     found = epics(jira, project, year, n)
     under = [(i["key"], state(i)) for i in children(jira, [g["key"] for g in found])]
     goals = [
@@ -227,8 +249,13 @@ def approve(folder, jira, project, year, n, words, now):
     ]
     if not goals:
         raise Refused("no_goals")
-    save(folder, project, year, n, goals, now.isoformat(timespec="minutes"), words.strip())
-    return {"goals": len(goals), "tasks": sum(len(g["tasks"]) for g in goals)}
+    replace = bool(REPLACE.search(words)) and not KEEP.search(words)
+    replaced = save(folder, project, year, n, goals, now.isoformat(timespec="minutes"), words.strip(), caller, replace)
+    return {
+        "goals": [{"name": g["name"], "tasks": len(g["tasks"])} for g in goals],
+        "tasks": sum(len(g["tasks"]) for g in goals),
+        "replaced": replaced,
+    }
 
 
 # ---- the score ----
@@ -342,19 +369,28 @@ def self_check(jira, project, year, n):
     ]
 
 
-def review(jira, project, year, n, rows):
-    """Results, carry-overs and a draft for the next quarter, as plain text."""
-    coming = after(year, n)
-    next_goals = epics(jira, project, *coming)
-    under = [(i["key"], state(i)) for i in children(jira, [g["key"] for g in next_goals])]
-    out = [f"Q{n} {year} results"]
-    out += [f"- {r['name']}: {r['done']} / {r['all']}, {r['dropped']} dropped, {r['added']} added" for r in rows]
-    out += ["", "Carry-overs"] + [f"- {r['name']}: {', '.join(r['open']) or 'none'}" for r in rows]
-    out += ["", f"Draft for Q{coming[1]} {coming[0]} (not approved)"]
-    for goal in next_goals:
-        tasks = [k for k, s in under if s["parent"] == goal["key"] and s["task"] and not s["done"]]
-        out.append(f"- {goal['name']}: {', '.join(tasks) or 'no tasks yet'}")
-    return "\n".join(out + ["", "Self-check"] + [f"- {line}" for line in self_check(jira, project, year, n)])
+def review(jira, project, year, n, rows, results):
+    """The text of the review page's section: the self-check, and from the last week on also the results, the
+    carry-overs and a draft for the next quarter."""
+    out = []
+    if results:
+        coming = after(year, n)
+        next_goals = epics(jira, project, *coming)
+        keys = [g["key"] for g in next_goals]
+        under = {i["key"]: state(i) for i in children(jira, keys + [r["key"] for r in rows])}
+        named = lambda key: f"{key} {under[key]['title']}".strip() if key in under else key
+        out += [f"Q{n} {year} results"]
+        out += [f"- {r['name']}: {r['done']} / {r['all']}, {r['dropped']} dropped, {r['added']} added" for r in rows]
+        out += ["", "Carry-overs"]
+        for r in rows:
+            out += [f"{r['name']}:"] + ([f"- {named(k)}" for k in r["open"]] or ["- none"])
+        out += ["", f"Draft for Q{coming[1]} {coming[0]} (not approved)"]
+        for goal in next_goals:
+            out += [f"{goal['name']}:"]
+            tasks = [k for k, s in under.items() if s["parent"] == goal["key"] and s["task"] and not s["done"]]
+            out += [f"- {named(k)}" for k in tasks] or ["- no tasks yet"]
+        out += ["" if next_goals else "- no goals yet", ""]
+    return "\n".join(out + ["Self-check"] + [f"- {line}" for line in self_check(jira, project, year, n)])
 
 
 # ---- the block ----
@@ -408,23 +444,95 @@ def assign(labels, rows):
     return [found or left.pop(0) for found in out]
 
 
-def paint(notion, block_id, year, n, rows, note, now, site):
+def blocks(notion, parent):
+    out, cursor = [], ""
+    while True:
+        got = notion("GET", f"/blocks/{parent}/children?page_size=100{cursor}", None)
+        out += got["results"]
+        if not got.get("has_more"):
+            return out
+        cursor = f"&start_cursor={got['next_cursor']}"
+
+
+def link_of(block):
+    for p in (block.get(block.get("type")) or {}).get("rich_text") or []:
+        mention = ((p.get("mention") or {}).get("page") or {}).get("id")
+        url = p.get("href") or ((p.get("text") or {}).get("link") or {}).get("url")
+        if url or mention:
+            return url or "https://www.notion.so/" + mention.replace("-", "")
+
+
+def review_index(notion):
+    """[(person, "Qn YYYY", current | upcoming | past, url)] from the one index page; None when it cannot be told."""
+    query = {"query": INDEX_TITLE, "filter": {"property": "object", "value": "page"}, "page_size": 100}
+    title = lambda page: "".join(
+        p.get("plain_text") or ""
+        for prop in (page.get("properties") or {}).values()
+        if prop.get("type") == "title"
+        for p in prop.get("title") or []
+    ).strip()
+    hits = [
+        page["id"]
+        for page in notion("POST", "/search", query).get("results") or []
+        if title(page) == INDEX_TITLE and not page.get("archived") and not page.get("in_trash")
+    ]
+    if len(hits) != 1:
+        return None
+    out = []
+    for block in blocks(notion, hits[0]):
+        cells = [c.strip() for c in text_of(block).split(" | ")]
+        if block["type"] == "bulleted_list_item" and len(cells) == 3 and link_of(block):
+            out.append((cells[0], cells[1], cells[2].split(" ")[0], link_of(block)))
+    return out
+
+
+def reviews(index, person):
+    """The toggle's lines, ordered and labelled as V7's index.py does it."""
+
+    def order(row):
+        quarters = [int(value) for value in re.findall(r"Q([1-4])", row[1])]
+        years = re.findall(r"\b(20\d{2})\b", row[1])
+        rank = {"current": 0, "upcoming": 1, "past": 2}.get(row[2], 3)
+        return rank, -(int(years[-1]) if years else 0), -max(quarters, default=0), row[1].lower()
+
+    mine = sorted((r for r in index if r[0].lower() == person.lower()), key=order)
+    return [(q + {"current": " (current)", "upcoming": " (upcoming)"}.get(status, ""), url) for _, q, status, url in mine]
+
+
+def linked(rich):
+    """Text and link of rich text, neighbours with one link joined, so Notion's splitting does not count."""
+    out = []
+    for content, url, _ in shown(rich):
+        url = urllib.parse.unquote(url) if url else url
+        if out and out[-1][1] == url:
+            out[-1] = (out[-1][0] + content, url)
+        else:
+            out.append((content, url))
+    return out
+
+
+def person_in(heading):
+    found = re.search(r"\u2014 (.+?) \u00b7 Q[1-4]", text_of(heading))
+    return found.group(1) if found else ""
+
+
+def paint(notion, block_id, year, n, rows, note, now, site, index=None):
     """Rewrite the words of one callout in place. Blocks are never made, moved or removed; a block of another shape is
-    refused before the first write. The reviews toggle is left as it is."""
-
-    def kids(parent):
-        return notion("GET", f"/blocks/{parent}/children?page_size=100", None)["results"]
-
-    found = kids(block_id)
+    refused before the first write. With no review index the toggle is left as it is."""
+    found = blocks(notion, block_id)
     kinds = [b["type"] for b in found]
     if len(found) != 5 or not kinds[0].startswith("heading") or kinds[1:] != ["paragraph", "table", "paragraph", "toggle"]:
         raise Refused("block_shape")
-    heading, stamped, table, noted, _ = found
-    lines = kids(table["id"])
+    heading, stamped, table, noted, toggle = found
+    lines = blocks(notion, table["id"])
     if not lines or len(lines[0]["table_row"]["cells"]) != 4:
         raise Refused("block_shape")
     body = lines[1:]
     labels = ["".join(shown_text for shown_text, _, _ in shown(r["table_row"]["cells"][0])) for r in body]
+    links = reviews(index, person_in(heading)) if index else []
+    inner = blocks(notion, toggle["id"]) if links else []
+    if links and [b["type"] for b in inner] != ["paragraph"]:
+        raise Refused("block_shape")
     title, changed = re.sub(r"Q[1-4] \d{4}", f"Q{n} {year}", text_of(heading)), []
     if title != text_of(heading):
         changed.append((heading, {heading["type"]: {"rich_text": [piece(title)]}}))
@@ -440,6 +548,12 @@ def paint(notion, block_id, year, n, rows, note, now, site):
             changed.append((line, {"table_row": {"cells": cells}}))
     if text_of(noted) != note:
         changed.append((noted, {"paragraph": {"rich_text": [piece(note)]}}))
+    if links:
+        parts = []
+        for name, url in links:
+            parts += ([piece("\n")] if parts else []) + [piece(name, url)]
+        if linked(inner[0]["paragraph"].get("rich_text") or []) != linked(parts):
+            changed.append((inner[0], {"paragraph": {"rich_text": parts}}))
     for block, body_ in changed:
         notion("PATCH", f"/blocks/{block['id']}", body_)
     return len(changed)
@@ -460,13 +574,88 @@ def v7_still_writes(fetch):
         return True
 
 
+# ---- the review page ----
+
+
+def write_section(folder, notion, once, page, text):
+    """Our one toggle on a review page: added at the end when missing, rewritten only while it still holds what we
+    last wrote. -> added | written | same | edited | two_sections"""
+    digest = lambda value: hashlib.sha256(value.encode()).hexdigest()
+    text = text[:200_000]
+    body = {"rich_text": [piece(text[i : i + 2000]) for i in range(0, len(text), 2000)]}
+    found = [b for b in blocks(notion, page) if b["type"] == "toggle" and text_of(b) == SECTION]
+    if len(found) > 1:
+        return "two_sections"
+    if not found:
+        inner = [{"object": "block", "type": "paragraph", "paragraph": body}]
+        new = {"object": "block", "type": "toggle", "toggle": {"rich_text": [piece(SECTION)], "children": inner}}
+        once("PATCH", f"/blocks/{page}/children", {"children": [new]})
+        out = "added"
+    else:
+        inner = blocks(notion, found[0]["id"])
+        if [b["type"] for b in inner] != ["paragraph"] or inner[0].get("has_children"):
+            return "edited"
+        have = text_of(inner[0])
+        if have != text:
+            if load(folder, SECTIONS).get(page) != digest(have):
+                return "edited"  # someone's words: kept, and nothing is written
+            notion("PATCH", f"/blocks/{inner[0]['id']}", {"paragraph": body})
+        out = "same" if have == text else "written"
+    with LOCK:
+        written = load(folder, SECTIONS)
+        written[page] = digest(text)
+        store(folder, written, SECTIONS)
+    return out
+
+
+def review_pages(folder, jira, notion, once, index, project, person, today):
+    """This quarter's review page, and in a quarter's first week also the one that just ended."""
+    year, n = quarter(today)
+    todo = [(year, n)] + ([after(year, n, -1)] if (today - bounds(year, n)[0]).days < 7 else [])
+    out = []
+    for y, q in todo:
+        url = next((u for who, at, _, u in index if who.lower() == person.lower() and at == f"Q{q} {y}"), "")
+        page = re.search(r"[0-9a-f]{32}", url.split("?")[0].replace("-", ""))
+        if not page:
+            out.append("no_review_page")
+            continue
+        rows = figures(folder, jira, project, y, q, today)
+        text = review(jira, project, y, q, rows, (bounds(y, q)[1] - today).days < 7)
+        out.append(write_section(folder, notion, once, page.group(), text))
+    return " ".join(out)
+
+
 # ---- the job ----
 
 
-def tick(folder, jira, notion, fetch, environ, now):
-    """One pass: keep the lists approved earlier, close quarters that are over, write the last week's review to the
-    private folder, and paint the block when it is switched on. -> fixed codes and counts only."""
+def publish(folder, jira, notion, fetch, environ, now, people=PEOPLE, once=None):
+    """Write each person's block and review section, when switched on and V7 no longer writes the block."""
+    if (environ.get("GOALS_BLOCK") or "").strip().lower() != "on":
+        return {"block": "off"}
+    if v7_still_writes(fetch):
+        return {"block": "v7_still_writes"}
+    callouts = dict(p.strip().split("=", 1) for p in (environ.get("GOALS_CALLOUTS") or "").split(",") if "=" in p)
+    site = (environ.get("JIRA_BASE_URL") or "").strip().rstrip("/")
+    if not site or any(project not in callouts for project in people):
+        return {"block": "not_configured"}
     today, out = now.date(), {}
+    year, n = quarter(today)
+    index = review_index(notion)
+    for project in people:
+        rows = figures(folder, jira, project, year, n, today)
+        note = note_for(unattached(jira, project, {r["key"] for r in rows}), rows)
+        out[project] = paint(notion, callouts[project], year, n, rows, note, now, site, index)
+        person = person_in(blocks(notion, callouts[project])[0])
+        out[f"{project} review"] = (
+            review_pages(folder, jira, notion, once or notion, index, project, person, today) if index else "no_index"
+        )
+    return {**out, "block": "written"}
+
+
+def tick(folder, jira, notion, fetch, environ, now, once=None):
+    """One pass: keep the lists approved earlier, close quarters that are over, and publish. -> fixed codes and counts
+    only."""
+    today = now.date()
     for project, year, n, cut in BEFORE:
         if name_of(project, year, n) not in load(folder):
             goals, _ = rebuild(jira, project, year, n, cut)
@@ -477,25 +666,4 @@ def tick(folder, jira, notion, fetch, environ, now):
         year, n = int(at[:4]), int(at[-1])
         if "final" not in record and today > bounds(year, n)[1]:
             figures(folder, jira, project, year, n, today)
-    year, n = quarter(today)
-    if (bounds(year, n)[1] - today).days < 7:
-        os.makedirs(folder, mode=0o700, exist_ok=True)
-        for project in PEOPLE:
-            written = review(jira, project, year, n, figures(folder, jira, project, year, n, today))
-            path = os.path.join(folder, f"review-{project}-{year}-Q{n}.txt")
-            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as file:
-                file.write(written)
-        out["review"] = "saved"
-    if (environ.get("GOALS_BLOCK") or "").strip().lower() != "on":
-        return {**out, "block": "off"}
-    if v7_still_writes(fetch):
-        return {**out, "block": "v7_still_writes"}
-    callouts = dict(p.strip().split("=", 1) for p in (environ.get("GOALS_CALLOUTS") or "").split(",") if "=" in p)
-    site = (environ.get("JIRA_BASE_URL") or "").strip().rstrip("/")
-    for project in PEOPLE:
-        if project not in callouts or not site:
-            return {**out, "block": "not_configured"}
-        rows = figures(folder, jira, project, year, n, today)
-        note = note_for(unattached(jira, project, {r["key"] for r in rows}), rows)
-        out[project] = paint(notion, callouts[project], year, n, rows, note, now, site)
-    return {**out, "block": "written"}
+    return publish(folder, jira, notion, fetch, environ, now, once=once)

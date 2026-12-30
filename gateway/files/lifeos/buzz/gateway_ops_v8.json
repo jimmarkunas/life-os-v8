@@ -1,0 +1,21 @@
+[
+ {
+  "name": "goals_save",
+  "kind": "read",
+  "summary": "Save a quarter's approved goals. person: JFM or MEJ. quarter: like Q1 2027. words: the exact words of approval. A saved quarter changes only if the words say this replaces the old list.",
+  "parameters": {
+   "person": {
+    "type": "str",
+    "required": true
+   },
+   "quarter": {
+    "type": "str",
+    "required": true
+   },
+   "words": {
+    "type": "str",
+    "required": true
+   }
+  }
+ }
+]

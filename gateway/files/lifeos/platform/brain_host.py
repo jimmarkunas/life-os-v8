@@ -14,6 +14,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from lifeos.buzz import gateway_ops
 from lifeos.platform import drive_text, google_read, memory_honcho
 from lifeos.platform.clock import CT
 from lifeos.platform.gate import authorization_gate, mcp_access
@@ -35,8 +36,8 @@ USE_INSTEAD = (
 MAX_POINTED = 250_000  # characters; the gateway refuses a reply over 262,144, so an answer near that goes out as it is
 OPS = {
     row["name"]: (row["summary"], {k: (v["type"], v["required"]) for k, v in row["parameters"].items()})
-    for row in json.loads((Path(__file__).parents[1] / "buzz" / "gateway_ops.json").read_text())["operations"]
-    if row["name"].startswith("brain_")
+    for row in gateway_ops.load()["operations"]
+    if row["name"].startswith("brain_") or row["name"] == "goals_save"
 }
 
 
@@ -188,26 +189,57 @@ class Host(Readers):
     def sections(self):
         return os.path.join(self._folder, "notion-search.db")
 
-    def after_index(self):
-        """The quarterly goals job (LOS8-24), in the brain's four-hour pass. Logs fixed codes and counts only."""
+    def _goals(self, work):
+        """Run `work(goals, folder, ports)` with this gateway's own Jira and Notion logins."""
         from lifeos.platform import goals
 
-        def write(method, path, body=None):
+        def notion(method, path, body=None):
             return self._notion.call(method, path, body)
 
         def fetch(url):
             with self._opener(url, timeout=20) as reply:
                 return reply.read(1_000_000).decode()
 
+        ports = {"jira": self.jira, "notion": notion, "once": self._notion.call_once, "fetch": fetch}
+        return work(goals, os.path.join(self._folder, "goals"), ports)
+
+    def after_index(self):
+        """The quarterly goals job (LOS8-24), in the brain's four-hour pass. Logs fixed codes and counts only."""
+
+        def work(goals, folder, ports):
+            try:
+                return goals.tick(folder, environ=self._environ, now=datetime.now(CT), **ports)
+            except goals.Refused as refusal:
+                return {"refused": str(refusal)}
+
         try:
-            out = goals.tick(
-                os.path.join(self._folder, "goals"), self.jira, write, fetch, self._environ, datetime.now(CT)
-            )
-        except goals.Refused as refusal:
-            out = {"refused": str(refusal)}
+            out = self._goals(work)
         except Exception as error:  # noqa: BLE001  its text may hold a name
             out = {"failed": type(error).__name__}
         print("goals:", json.dumps(out), flush=True)
+
+    def goals_save(self, args):
+        """Keep a quarter's approved list with the words, the time and the caller, then write that block at once."""
+
+        def work(goals, folder, ports):
+            now, project = datetime.now(CT), args["person"].strip().upper()
+            try:
+                year, n = goals.quarter_of(args["quarter"])
+                saved = goals.approve(
+                    folder, ports["jira"], project, year, n, args["words"], args.get("_client") or "unknown", now
+                )
+            except goals.Refused as refusal:
+                raise BrainError(str(refusal)) from None
+            except Exception:  # noqa: BLE001  its text may hold a name
+                raise BrainError("source_unavailable") from None
+            try:  # the list is kept whatever happens to the page
+                ports.pop("once")
+                block = goals.publish(folder, environ=self._environ, now=now, people=(project,), **ports)["block"]
+            except Exception:  # noqa: BLE001  the next pass writes it
+                block = "failed"
+            return {"person": project, "quarter": f"Q{n} {year}", **saved, "block": block}
+
+        return self._goals(work)
 
     def state_dir(self):
         path = os.path.join(self._folder, "brain")
@@ -334,7 +366,7 @@ def jira_login(base, email, token):
 
 
 def route(op, args, tenant):
-    return "personal", "read", "buzz", "buzz"
+    return "personal", "write" if op == "goals_save" else "read", "buzz", "buzz"
 
 
 def pointing(ask, state):
@@ -356,13 +388,16 @@ def pointing(ask, state):
 def wire(environ, state=STATE):
     """Start the brain when the release holds it and its tools are the ones registered here. Off with BRAIN=off."""
     state.pop("server", None)
+    state.pop("host", None)
     if (environ.get("BRAIN") or "").strip().lower() == "off":
         return
     try:
         brain = v8()
-        if {k: v[1] for k, v in brain.contract.TOOLS.items()} != {k: v[1] for k, v in OPS.items()}:
+        brain_ops = {k: v[1] for k, v in OPS.items() if k.startswith("brain_")}
+        if {k: v[1] for k, v in brain.contract.TOOLS.items()} != brain_ops:
             return
-        brain.server.wire(Host(environ, brain.contract.STATEMENTS, brain.contract.Refused))
+        state["host"] = Host(environ, brain.contract.STATEMENTS, brain.contract.Refused)
+        brain.server.wire(state["host"])
         state["server"] = brain.server
         from lifeos.platform.graph import graph_tools  # here, so the refresh job does not load it
 
@@ -372,6 +407,10 @@ def wire(environ, state=STATE):
 
 
 def run(op, args, state):
+    if op == "goals_save":
+        if state.get("host") is None:
+            raise BrainError("source_unavailable")
+        return state["host"].goals_save(args)
     server = state.get("server")
     if server is None:
         raise BrainError("source_unavailable")

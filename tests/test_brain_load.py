@@ -1,6 +1,8 @@
 import hashlib
+import os
 import types
 import unittest
+from unittest import mock
 
 from brain import load, sources
 from brain import text as brain_text
@@ -188,6 +190,16 @@ class LoadTest(unittest.TestCase):
             with self.assertRaises(Refused) as ctx:
                 sources.read(readers)
             self.assertEqual((ctx.exception.detail["step"], brain_text.failure(ctx.exception)), (step, step))
+
+    def test_the_setting_is_read_when_the_readers_bring_no_page(self):
+        class Plain(Readers):
+            def notion(self, path, body=None):
+                if path == "search":
+                    raise OSError("searched")
+                return page(PAGE, name=prop("title", text(SOURCES_TITLE))) if path == f"pages/{PAGE}" else super().notion(path, body)
+
+        with mock.patch.dict(os.environ, {"BRAIN_SOURCES_PAGE": f" {PAGE}\n"}):
+            self.assertEqual(len(sources.read(Plain())[0]), 6)
 
     def test_bad_columns_refuse(self):
         with self.assertRaises(Refused):

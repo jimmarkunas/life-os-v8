@@ -116,7 +116,6 @@ class Readers:
             {"NOTION_READONLY_TOKEN": notion_token}, token_name="NOTION_READONLY_TOKEN", allow_missing_source=True
         )
         self._google, self._jira, self._opener = {"creds": google}, jira, opener
-        self.sources_page = (os.environ.get("BRAIN_SOURCES_PAGE") or "").strip()  # the source list's id, else it is searched for
 
     def notion(self, path, body=None):
         path = "/" + path.removeprefix("/v1").lstrip("/")

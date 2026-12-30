@@ -11,6 +11,7 @@ Still cut: images, files, embeds and equations; the rows of a table inside a pag
 nested deeper than NEST; a Jira table or media is flattened to its text."""
 
 import datetime
+import hashlib
 import itertools
 import json
 import math
@@ -254,9 +255,30 @@ def _page(host, ident, meta, row_of_table):
 
 
 # ---------------------------------------------------------------------------------------------- what is held
-def _shut(listed, kids):
-    """The refs that are out, and every page below one by the stored list of what is below each page."""
+def _under(listed, parents, ref):
+    """Is a page above this one out, by the parents V7's section file holds? A page with a row of its own included."""
+    seen, ident = set(), parents.get(ref.partition(":")[2], "")
+    while ident and ident not in seen:
+        seen.add(ident)
+        if any(listed.get(f"{kind}:{ident}", ("", ""))[1] == "out" for kind in ("notion", "notiondb")):
+            return True
+        ident = parents.get(ident, "")
+    return False
+
+
+def _parents(db):
+    return {i: (p or "").partition(":")[2].replace("-", "") for i, p in db.execute("SELECT id, parent FROM node")}
+
+
+def _is_list(page):
+    """The source list page names what is out, so search never gives it."""
+    return hashlib.sha256(page.replace("-", "").encode()).hexdigest()[:16] == sources.SOURCES_MARK
+
+
+def _shut(listed, kids, parents=None):
+    """The refs that are out, and every page below one: by V7's parents and by the stored list of what is below each page."""
     shut = {r for r, (_, use) in listed.items() if use in ("out", "people")}
+    shut |= {r for r in kids if r.startswith("notion:") and _under(listed, parents or {}, r)}
     todo = list(shut)
     while todo:
         for kid, _ in kids.get(todo.pop(), ()):
@@ -279,7 +301,7 @@ def _v7_rows(host, db):
     path = host.sections()
     stamp = tuple(x for p in (path, path + "-wal") for x in ((os.stat(p).st_mtime_ns, os.stat(p).st_size) if os.path.exists(p) else (0, 0)))
     if (V7_WS, path, stamp) not in _V7:
-        parents = {i: (p or "").partition(":")[2].replace("-", "") for i, p in db.execute("SELECT id, parent FROM node")}
+        parents = _parents(db)
         _V7.clear()
         served = "SELECT id, page, vector FROM passage WHERE vector IS NOT NULL AND page IN (SELECT id FROM page)"
         _V7[(V7_WS, path, stamp)] = (parents, db.execute(served).fetchall())
@@ -328,12 +350,14 @@ def _put(host, db, src, ws, ref, title, edited, sections, kids=()):
         db.execute("INSERT OR REPLACE INTO doc VALUES (?, ?, ?, ?, ?, ?, ?)", (ref, src, ws, title, edited, json.dumps(kids), given))
 
 
-def _tree(host, db, row, ident, listed, depth, meta=None, ws=None, top=True):
+def _tree(host, db, row, ident, listed, parents, depth, meta=None, ws=None, top=True):
     """A Notion page and the pages below it; a page with a row of its own in the list is left to that row. Only what
     changed is read again. -> the refs held."""
     ident = ident.replace("-", "")
     ref, ws = f"notion:{ident}", ws or row["ws"]
     if not top and (ref in listed or f"notiondb:{ident}" in listed):
+        return set()
+    if _under(listed, parents, ref):  # below an out page: never read
         return set()
     meta = meta or host.notion(f"pages/{ident}")
     if meta.get("in_trash") or meta.get("archived"):
@@ -344,7 +368,7 @@ def _tree(host, db, row, ident, listed, depth, meta=None, ws=None, top=True):
     else:
         sections, kids = _page(host, ident, meta, depth == DEPTH)
         _put(host, db, row["ref"], ws, ref, _title(meta), meta.get("last_edited_time", ""), sections, kids)
-    below = (_tree(host, db, row, kid, listed, depth + 1, None, ws, False) for kid, _ in (kids if depth < DEPTH else ()))
+    below = (_tree(host, db, row, kid, listed, parents, depth + 1, None, ws, False) for kid, _ in (kids if depth < DEPTH else ()))
     return {ref}.union(*below)
 
 
@@ -374,10 +398,10 @@ def _tickets(host, project, every=False):
     raise ValueError("too many tickets")
 
 
-def _source(host, db, row, listed, rules):
+def _source(host, db, row, listed, parents, rules):
     kind, _, ident = row["ref"].partition(":")
     if kind == "notion":
-        return _tree(host, db, row, ident, listed, 0)
+        return _tree(host, db, row, ident, listed, parents, 0)
     if kind == "drive":
         got, ref = host.drive(ident), row["ref"]
         if not _fresh(db, ref, got.get("edited", ""), ref, row["ws"]):
@@ -390,7 +414,7 @@ def _source(host, db, row, listed, rules):
     if kind == "notiondb":  # a row whose workspace load.py does not give is left out
         for p in _pages(host, f"data_sources/{ident}/query", {"page_size": 100}):
             ws = row["ws"] if spaces is None else spaces.get(p["id"].replace("-", ""))
-            held |= _tree(host, db, row, p["id"], listed, DEPTH, p, ws, False) if ws else set()
+            held |= _tree(host, db, row, p["id"], listed, parents, DEPTH, p, ws, False) if ws else set()
         return held
     for issue in _tickets(host, project, spaces is None):
         key, f = issue["key"], issue.get("fields", {})
@@ -412,6 +436,11 @@ def index(host):
     rows = [{"ref": _norm(r["ref"]), "what": r["what"], "use": r["use"], "ws": spaces.get(r["workspace"].strip().casefold(), "")}
             for r in table]  # fmt: skip
     listed, failed, held = {r["ref"]: (r["ws"], r["use"]) for r in rows}, [], set()
+    try:
+        with _v7db(host) as v7:
+            parents = _parents(v7)
+    except sqlite3.Error:  # no section file: only what is below by V8's own reading is known
+        parents = {}
     with _own(host) as db:
         with db:
             db.execute("DELETE FROM listed")
@@ -420,12 +449,12 @@ def index(host):
             if row["use"] not in ("load", "text") or not row["ws"]:
                 continue
             try:
-                held |= _source(host, db, row, listed, rules)
+                held |= _source(host, db, row, listed, parents, rules)
             except Exception:  # noqa: BLE001 - a source that fails keeps what it held and is named, with no value of it
                 failed.append(f"source list row {n}")
                 held |= {r for (r,) in db.execute("SELECT ref FROM doc WHERE src = ?", (row["ref"],))}
         kids = {r: json.loads(k or "[]") for r, k in db.execute("SELECT ref, kids FROM doc")}
-        shut = _shut(listed, kids)
+        shut = _shut(listed, kids, parents)
         gone = [r for r in kids if r not in held or r in shut]
         with db:
             db.executemany("DELETE FROM passage WHERE ref = ?", [(r,) for r in gone])
@@ -440,7 +469,7 @@ def _v7(host, query, allowed, n):
     with _v7db(host) as db:
         parents, rows, marked = _v7_rows(host, db)
         shown = {}
-        rows = [r for r in rows if shown.setdefault(r[1], _owner(parents, marked, r[1], held))[0] == "v7"]
+        rows = [r for r in rows if not _is_list(r[1]) and shown.setdefault(r[1], _owner(parents, marked, r[1], held))[0] == "v7"]
         named = "SELECT p.page FROM words w JOIN passage p ON p.id = w.rowid WHERE words MATCH 'tgp'"  # as brain_read decides
         tgp = {page for (page,) in db.execute(named)}
         rows = [r for r in rows if ("TGP" if r[1] in tgp else V7_WS) in allowed]  # before the best are picked
@@ -468,7 +497,7 @@ def _v8(host, query, allowed, n, records):
         kind = "IN" if records else "NOT IN"  # records are tickets and table rows; the rest are whole documents
         kept = "SELECT ref FROM doc WHERE src LIKE 'jira:%' OR src LIKE 'notiondb:%'"
         picked = f"SELECT id, vector, ref FROM passage WHERE ws IN ({marks}) AND ref {kind} ({kept})"
-        rows = [r for r in db.execute(picked, sorted(allowed)) if r[2] not in shut]
+        rows = [r for r in db.execute(picked, sorted(allowed)) if r[2] not in shut and not _is_list(r[2].partition(":")[2])]
         found, seen = [], set()
         for score, (ident, _, _) in _best(rows, query, n, 1):
             ref, ws, title, heading, edited, section, part = db.execute(

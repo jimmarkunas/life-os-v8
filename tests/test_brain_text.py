@@ -239,6 +239,49 @@ class Text(unittest.TestCase):
         held.listed["notiondb:d"] = ("Personal", "out")  # the table form of a listed id counts too
         self.assertEqual(text._owner(parents, set(), "c", held)[0], "out")
 
+    def v7_page(self, ident, parent, said=None):
+        """A page (or, without text, a block) as V7's section file holds it."""
+        with sqlite3.connect(self.host.sections()) as db:
+            db.execute("INSERT OR REPLACE INTO node VALUES (?, 'page', ?, 0, '')", (ident, parent))
+            if said:
+                db.execute("INSERT INTO page VALUES (?, '2027-02-01', 1)", (ident,))
+                n = db.execute("SELECT max(id) + 1 FROM passage").fetchone()[0]
+                db.execute("INSERT INTO passage VALUES (?, ?, ?)", (n, ident, text._small(self.host.embed(said, False))))
+                db.execute("INSERT INTO words (rowid, title, heading, text) VALUES (?, 'Sheet', 'Wind', ?)", (n, said))
+
+    def reindex(self):
+        with mock.patch("brain.sources.SOURCES_MARK", MARK), mock.patch.object(load, "workspaces", rule, create=True):
+            return text.index(self.host)
+
+    def test_no_page_below_an_out_page_is_found_or_read_also_two_levels_down_and_when_v7_holds_it(self):
+        one, block, two, three = "c" * 32, "d" * 32, "e" * 32, "f" * 32
+        self.v7_page(one, "page_id:" + OLD, "Made-up answer one: a kite needs rope.")
+        self.v7_page(block, "page_id:" + one)  # a column or toggle between the two pages
+        self.v7_page(two, "block_id:" + block, "Made-up answer two: a kite needs rope.")
+        for listed in ((), (two,)):  # the second time the lower page has a row of its own as well
+            self.host.list([*self.host.cells, *([f"notion:{i}", "sheet", "Personal", "text"] for i in listed)])
+            self.host.blocks[two] = [para("Made-up answer two: a kite needs rope."), {"id": three, "type": "child_page", "child_page": {"title": "Deeper"}}]
+            self.host.blocks[three] = [para("Made-up answer three: a kite needs rope.")]
+            self.host.calls.clear()
+            self.reindex()
+            self.assertNotIn("answer", str(text.brain_search(self.host, "pat", "a kite needs rope")))
+            self.assertFalse([c for c in self.host.calls if f"blocks/{two}" in str(c) or three in str(c)])
+            for ref in (one, two, three):
+                with self.assertRaisesRegex(Refused, "UNKNOWN_REF"):
+                    text.brain_read(self.host, "pat", f"notion:{ref}")
+
+    def test_the_source_list_page_is_never_a_search_result_and_is_still_read_as_the_list(self):
+        self.v7_page(LIST, "", "Made-up list: a kite needs a test page.")
+        self.host.blocks[GUIDE] = [*self.host.blocks[GUIDE], {"id": LIST, "type": "child_page", "child_page": {"title": SOURCES_TITLE}}]
+        self.host.blocks[LIST] = [*self.host.blocks[LIST], para("Made-up rule: a kite needs a test page.")]
+        with sqlite3.connect(f"{self.host.folder}/text.sqlite") as db:
+            db.execute("DELETE FROM doc")  # read everything again
+        self.assertEqual(self.reindex()["status"], "ok")
+        with mock.patch("brain.sources.SOURCES_MARK", MARK):
+            got = text.brain_search(self.host, "pat", "a kite needs a test page", limit=20)["passages"]
+        self.assertNotIn(f"notion:{LIST}", [p["ref"] for p in got])
+        self.assertNotIn("Made-up list", str(got))
+
     def test_his_listed_documents_keep_their_share_when_other_pages_score_higher(self):
         with sqlite3.connect(self.host.sections()) as db:
             for n in range(100, 130):

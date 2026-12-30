@@ -206,7 +206,12 @@ class FixerTests(unittest.TestCase):
                                     "bookmark": {"url": f"https://www.notion.so/Big-{ident(2)}"}})
         summary = self.run_fixer(fake, manifest, policy)
         self.assertFalse(summary["links_by_address"]["splits_wait"])
-        self.assertEqual(summary["skipped"].get("linked_from_other_pages"), 1)
+        self.assertEqual(summary["would_change"].get("split_at_headings"), 1)  # the whole page keeps its address
+        manifest, policy, fake = world()
+        fake.kids[ident(4)].append({"id": ident(21), "type": "bookmark", "has_children": False,
+                                    "bookmark": {"url": f"https://www.notion.so/Big-{ident(2)}#{ident(13)}"}})
+        summary = self.run_fixer(fake, manifest, policy, NOTION_FIXER_STATE=os.path.join(self.dir, "block"))
+        self.assertEqual(summary["skipped"].get("linked_at_a_block"), 1)
 
     def test_apply_saves_a_copy_splits_puts_back_a_failed_proof_and_keeps_the_day_limit(self):
         on = {fixer.SWITCH: "on", "NOTION_FIXER_BACKUP_DIR": self.backups}
@@ -221,7 +226,7 @@ class FixerTests(unittest.TestCase):
         manifest, policy, fake = world()
         summary = self.run_fixer(fake, manifest, policy, True, **on)
         self.assertEqual(summary["changed"], {"split": 1, "relinked": 1})
-        self.assertEqual([b["child_page"]["title"] for b in fake.kids[ident(2)]], ["One", "Two"])
+        self.assertEqual(main_page(fake), ["One", "[One]", "Two", "[Two]"])
         state = Path(self.env["NOTION_FIXER_STATE"])
         state.write_text(json.dumps({**json.loads(state.read_text()), "changed": fixer.MAX_PER_DAY}))
         manifest, policy, fake = world()
@@ -305,6 +310,14 @@ class FixerTests(unittest.TestCase):
         self.assertNotIn("POST", fake.writes)
 
 
+def main_page(fake):
+    return [f"[{b['child_page']['title']}]" if b["type"] == "child_page" else fixer._text(b) for b in fake.kids[ident(2)]]
+
+
+def subpages(fake):
+    return [b for child in fake.kids[ident(2)] if child["type"] == "child_page" for b in fake.kids[child["id"]]]
+
+
 def long_world(kind="paragraph", words="word " * 900):
     """The long page with one block too long to write: bold words with a link in the middle of it."""
     manifest, policy, fake = split_only()
@@ -331,7 +344,7 @@ class LongBlockAndDeadLinkTests(unittest.TestCase):
         manifest, policy, fake = long_world()
         before = fixer._runs(self.trees(fake.kids[ident(2)]))
         self.assertEqual(self.run_on(manifest, policy, fake)["changed"], {"split": 1})
-        after = [b for child in fake.kids[ident(2)] for b in fake.kids[child["id"]]]
+        after = subpages(fake)
         self.assertEqual(fixer._runs(self.trees(after)), before)
         cut = [fixer._text(b) for b in after[1:-2]]
         self.assertGreater(len(cut), 1)
@@ -342,7 +355,7 @@ class LongBlockAndDeadLinkTests(unittest.TestCase):
         manifest, policy, fake = long_world(words="\U0001F600\U0001F600 " * 900)
         before = fixer._runs(self.trees(fake.kids[ident(2)]))
         self.assertEqual(self.run_on(manifest, policy, fake)["changed"], {"split": 1})
-        after = [b for child in fake.kids[ident(2)] for b in fake.kids[child["id"]]]
+        after = subpages(fake)
         self.assertEqual(fixer._runs(self.trees(after)), before)
         units = [len(p["plain_text"].encode("utf-16-le")) // 2 for b in after for p in fixer._parts(b)]
         self.assertLessEqual(max(units), fixer.TEXT_PIECE_MAX)
@@ -392,7 +405,7 @@ class LongBlockAndDeadLinkTests(unittest.TestCase):
     def test_a_kill_after_a_long_block_was_copied_is_still_put_back(self):
         manifest, policy, fake = long_world()
         before = [(b["id"], fixer._text(b)) for b in fake.kids[ident(2)]]
-        fake.kill = (2, True)
+        fake.kill = (3, True)
         with self.assertRaises(Killed):
             self.run_on(manifest, policy, fake)
         fake.kill, fake.writes = None, []
@@ -476,6 +489,67 @@ class LongBlockAndDeadLinkTests(unittest.TestCase):
         self.assertFalse(fake.pages[ident(30)]["in_trash"])
 
 
+class SplitRuleTests(unittest.TestCase):
+    """One test per rule, and one for a page outside the work areas."""
+
+    def split(self, blocks, areas=True):
+        manifest, policy, fake = split_only()
+        if areas:
+            policy["work_areas"] = {ident(1): "Product & Development"}
+        fake.kids[ident(2)] = list(blocks)
+        where = tempfile.mkdtemp()
+        os.mkdir(os.path.join(where, "saved"))
+        env = {fixer.SWITCH: "on", "NOTION_FIXER_BACKUP_DIR": os.path.join(where, "saved"),
+               "NOTION_FIXER_STATE": os.path.join(where, "state.json")}
+        report = []
+        fixer.run(manifest, policy, fake, False, env, report=report, fill_seconds=60)
+        would = next((r for r in report if "rule" in r), {})
+        summary = fixer.run(manifest, policy, fake, True, env, fill_seconds=60)
+        return fake, would, summary
+
+    def check(self, blocks, rule, headings, intro):
+        fake, would, summary = self.split(blocks)
+        self.assertEqual((would.get("rule"), would.get("parts"), would.get("headings")), (rule, len(headings), headings))
+        self.assertEqual(summary["changed"], {"split": 1})
+        self.assertEqual(main_page(fake), intro + [row for h in headings for row in (h, f"[{h}]")])
+        self.assertEqual([fixer._line(b) for b in blocks[len(intro):]], [fixer._line(b) for b in subpages(fake)])
+
+    def test_headings_keep_the_text_before_them_as_introduction_and_number_repeats(self):
+        blocks = [block(10, "paragraph", text("why this exists")), block(11, "heading_2", text("Notes")),
+                  block(12, "paragraph", text("first")), block(13, "heading_2", text("Notes")),
+                  block(14, "paragraph", text("second"))]
+        self.check(blocks, "headings", ["Notes (1)", "Notes (2)"], ["why this exists"])
+
+    def test_the_pages_own_marks_become_the_headings(self):
+        bold = lambda words: {**text(words), "annotations": {"bold": True}}  # noqa: E731
+        blocks = [block(10, "paragraph", text("intro")), block(11, "paragraph", bold("Where we are")),
+                  block(12, "paragraph", text("first")), block(13, "paragraph", bold("What is next")),
+                  block(14, "paragraph", text("second"))]
+        self.check(blocks, "marks", ["Where we are", "What is next"], ["intro"])
+        kinds = [fixer._mark_kind(block(1, kind, text(words))) for kind, words in (
+            ("paragraph", "2. Scope"), ("paragraph", "March 3, 2026 — call"), ("toggle", "Details"),
+            ("callout", "Note"), ("paragraph", "Marathon 3"), ("paragraph", "1. We did it."))]
+        self.assertEqual(kinds + [fixer._mark_kind(block(1, "divider"))],
+                         ["numbered", "date", "toggle", "callout", "", "", "divider"])
+
+    def test_a_page_without_marks_is_cut_by_size_and_never_inside_a_list(self):
+        blocks = [block(10, "paragraph", text("alpha " * 500)),
+                  *[block(11 + n, "bulleted_list_item", text("item " * 600)) for n in range(4)],
+                  block(15, "paragraph", text("omega " * 1500))]
+        headings = [f"Part 1 of 2: {' '.join(['alpha'] * 8)}", f"Part 2 of 2: {' '.join(['omega'] * 8)}"]
+        fake, would, summary = self.split(blocks)
+        self.assertEqual((would["rule"], would["headings"], summary["changed"]), ("size", headings, {"split": 1}))
+        self.assertEqual([len(fake.kids[b["id"]]) for b in fake.kids[ident(2)] if b["type"] == "child_page"], [10, 5])  # long blocks cut too
+        runs = lambda found: fixer._runs([{"block": b, "kids": []} for b in found])  # noqa: E731
+        self.assertEqual(runs(blocks), runs(subpages(fake)))
+
+    def test_a_long_page_outside_the_work_areas_is_left_and_asked_about(self):
+        blocks = [block(10, "paragraph", text("chapter " * 2000)), block(11, "paragraph", text("more " * 2000))]
+        fake, would, summary = self.split(blocks, areas=False)
+        self.assertEqual((would, fake.writes, summary["changed"]), ({}, [], {}))
+        self.assertEqual(summary["for_jim"], {"for_jim_ask_creative": 1})
+
+
 def split_only():
     manifest, policy, fake = world()
     manifest["pages"][ident(4)]["links"] = []
@@ -524,7 +598,8 @@ class KilledSplitTests(unittest.TestCase):
                     state = json.loads(Path(self.env["NOTION_FIXER_STATE"]).read_text())
                     self.assertEqual((state["changed"], self.open_entry()), (3, True))  # the page and its two new ones
                     summary = self.run_on(fake)
-                    if method == "POST" and after:  # a page was made and its id never came back: a person looks
+                    # a page, or the heading appended before it, was made and its id never came back: a person looks
+                    if after and (method == "POST" or writes[nth:nth + 1] == ["POST"]):
                         self.assertEqual((summary["why"], fake.writes), ("unknown_block_on_page", []))
                         self.assertEqual(self.page(fake)[:4], self.original)
                         self.assertEqual(self.run_on(fake)["reason"], "split_not_settled")
@@ -554,7 +629,7 @@ class KilledSplitTests(unittest.TestCase):
 
     def test_words_added_after_a_kill_are_kept_and_nothing_more_is_changed(self):
         for edit, why in (("copy", "copy_was_edited"), ("page", "page_was_edited")):
-            fake = self.killed((2, True))  # one new page made and filled, the source not yet touched
+            fake = self.killed((3, True))  # one new page made and filled, the source not yet touched
             child = next(b["id"] for b in fake.kids[ident(2)] if b["type"] == "child_page")
             target = fake.kids[child][1] if edit == "copy" else fake.kids[ident(2)][1]
             target["paragraph"]["rich_text"].append(text(" and more"))

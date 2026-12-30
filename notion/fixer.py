@@ -12,13 +12,19 @@ copies and empty pages only go on a list for Jim, one entry per page with his ye
     untitled         gives a page with content its first heading as title (an empty, unlinked page is listed for Jim)
     duplicate_title  lists for Jim the unlinked copy of two pages under one parent that are equal in every block, nesting,
                      property, icon and cover and have no comments
-    size             splits a page over 30,000 characters that starts with a heading into one subpage per heading. The
-                     page needs no comments, no links to its own headings and no page linking to it by mention, link
-                     block or Notion web address. A paragraph, bulleted item, quote, callout or code block with a text too
-                     long to write is written as several blocks of its kind, cut between words. Each subpage's words,
-                     formatting, links, mentions and block settings (colour, icon, language, tick) are proved equal to
-                     its part before the old blocks go, and the page is proved to read the same after; a failed proof
-                     puts the page back.
+    size             splits a page over 30,000 characters into 2 to 9 subpages, cut by the first rule that fits:
+                     "headings" the highest level with at least two; "marks" two or more of one kind of the page's own
+                     section marks (an all-bold short line, a short numbered title line, a divider, a date line, a toggle
+                     or callout with a short first line); "size" parts of about 15,000 characters between top-level
+                     blocks, never inside a list. Text before the first cut stays on the page as its introduction. The
+                     page gets one added heading above each subpage, made only of its own words ("Part 2 of 5: " and
+                     the first words for a size cut). "marks" and "size" apply only under a policy "work_areas" page;
+                     any other long page without headings goes on Jim's list with the question whether it is creative.
+                     The page needs no comments and no link to a block inside it (links to the whole page are fine).
+                     A paragraph, bulleted item, quote, callout or code block with a text too long to write is written
+                     as several blocks of its kind, cut between words. Each subpage's words, formatting, links, mentions
+                     and block settings (colour, icon, language, tick) are proved equal to its part before the old
+                     blocks go, and the page is proved to read the same after; a failed proof puts the page back.
 
 Safety: a page changes only when its whole parent chain was read live up to the workspace and no step is protected or
 creative, and the page itself is not a system page; any gap, unsupported block, database row or credential flag is a
@@ -32,10 +38,11 @@ is counts only; page ids go only to --report FILE (mode 0600).
 
 The policy file may also hold "system" ({page id: name}: canon and rule pages, never changed; a listed database's rows
 are held too, the pages further below are not) and "report_page" (the page that is told, by name, what changed and what
-newly waits for Jim). "protected" and "creative" hold the page and everything under it.
+newly waits for Jim), and "work_areas" ({page id: name}: non-creative areas, see size above). "protected" and
+"creative" hold the page and everything under it.
 
---restore SAVED_COPY puts one changed page back and keeps the fixer off it from then on. A split's subpages go to the
-trash, with anything written in them since. A run killed in the middle of a split leaves the copies where they are.
+--restore SAVED_COPY puts one changed page back and keeps the fixer off it from then on. A split's subpages and added
+headings go to the trash, with anything written in them since. A run killed in the middle of a split leaves the copies where they are.
 
 Web links: the scan does not record links by Notion web address, so each run reads up to --fill-seconds of pages and
 keeps the pages each one links to by address in the state file, until every live page is read at its current edit.
@@ -70,8 +77,14 @@ INSPECT_MAX = 100  # candidates read live per run; the rest wait
 COMMENT_CHECK_MAX = 400  # blocks whose comments are read before a page is listed or split; more is a skip
 TEXT_PIECE_MAX = 1900  # a longer text piece would be cut in two on write: skip
 TITLE_MAX = 120
-RULES = "3"  # raised when a page skipped under the old rules has to be looked at again
+RULES = "4"  # raised when a page skipped under the old rules has to be looked at again
 CHAIN_MAX = 40
+MAX_PARTS = MAX_PER_DAY - 1  # the source page counts too
+PART_CHARS = 15_000  # a "size" cut aims at parts of about this
+NEAR = 3_000  # how far from that aim an empty line or the end of a list is still preferred
+MARK_MAX = 80  # a section mark is a short line
+MARKS = ("bold", "numbered", "divider", "date", "toggle", "callout")
+LISTS = ("bulleted_list_item", "numbered_list_item", "to_do")
 DEPTH_MAX = 12
 SWITCH = "NOTION_FIXER_SWITCH"
 SIZE = {"size_critical": 100_000, "size_remediation": 30_000}
@@ -101,7 +114,7 @@ MOVABLE = {
 }
 WRITER_MARKS = ("v7-", "Source: Granola transcript")  # blocks an automated writer finds again: never moved
 PARENT_PATHS = {"page_id": "pages", "database_id": "databases", "data_source_id": "data_sources", "block_id": "blocks"}
-FOR_JIM = ("for_jim_trash_copy", "for_jim_trash_empty", "for_jim_dead_link")
+FOR_JIM = ("for_jim_trash_copy", "for_jim_trash_empty", "for_jim_dead_link", "for_jim_ask_creative")
 VOLATILE = frozenset(
     {"id", "created_time", "last_edited_time", "created_by", "last_edited_by", "parent", "request_id", "expiry_time"}
 )
@@ -114,6 +127,12 @@ _SECRET = (
 )
 _ADDRESS = re.compile(r"^https?://([a-z0-9-]+\.)?(notion\.so|notion\.site|notion\.com)/", re.I)
 _ADDRESS_ID = re.compile(r"(?:^|[^0-9a-f])([0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$", re.I)
+_MONTH = r"(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec)\.?"
+_DATE = re.compile(
+    rf"(?:(?:mon|tues|wednes|thurs|fri|satur|sun)day,? )?"
+    rf"(?:{_MONTH} \d{{1,2}}(?:st|nd|rd|th)?(?:,? \d{{4}})?|\d{{1,2}} {_MONTH} \d{{4}}|\d{{4}}-\d\d-\d\d|\d{{1,2}}/\d{{1,2}}/\d{{2,4}})"
+    rf"(?:\s*[—–·|:,-].*)?", re.I)
+_NUMBERED = re.compile(r"(?:\d{1,3}[.):]|(?:part|section|chapter) \d{1,3}[.):]?)\s+\S.*(?<![.!?;,])", re.I)
 SCRIPT = Path(__file__).resolve() if not __file__.startswith("<") else None
 REPO = SCRIPT.parents[1] if SCRIPT else None
 
@@ -315,13 +334,13 @@ def candidates(manifest: dict, policy: dict, held: set, known: dict | None = Non
     return found, skipped
 
 
-def _chain(client: Client, found: dict, never: set) -> None:
+def _chain(client: Client, found: dict, never: set) -> set:
     """Read every parent live up to the workspace; a protected step or any gap is a skip."""
     seen, parent = set(), found.get("parent") or {}
     for _ in range(CHAIN_MAX):
         kind = parent.get("type") if isinstance(parent, dict) else None
         if kind == "workspace":
-            return
+            return seen
         if kind not in PARENT_PATHS or not isinstance(parent.get(kind), str):
             raise Skip("parent_chain_incomplete")
         if {_id(v) for k, v in parent.items() if k.endswith("_id") and isinstance(v, str)} & never:
@@ -338,7 +357,7 @@ def _chain(client: Client, found: dict, never: set) -> None:
     raise Skip("parent_chain_incomplete")
 
 
-def _fresh(client: Client, pid: str, rec: dict, never: Holds) -> dict:
+def _fresh(client: Client, pid: str, rec: dict, never: Holds, above: set | None = None) -> dict:
     if pid in never or pid in never.single:
         raise Skip("protected_or_creative")
     page = client.call("GET", f"/pages/{pid}")
@@ -357,7 +376,9 @@ def _fresh(client: Client, pid: str, rec: dict, never: Holds) -> dict:
             holders.append(source.get("parent") or {})
         if {_id(v) for h in holders for k, v in h.items() if k.endswith("_id") and isinstance(v, str)} & never.single:
             raise Skip("protected_or_creative")  # a row of a system database
-    _chain(client, page, never)
+    seen = _chain(client, page, never)
+    if above is not None:
+        above |= seen
     return page
 
 
@@ -472,19 +493,25 @@ def address_id(address: str) -> str:
     return _id(found.group(1)) if found else ""
 
 
-def addresses_in(value) -> set:
-    """Every page a block tree links to by Notion web address (text links, bookmarks, embeds, link previews)."""
+def addresses_in(value, at_a_block: bool = False) -> set:
+    """Every page a block tree links to by Notion web address (text links, bookmarks, embeds, link previews); with
+    at_a_block, only the pages an address opens at one of their blocks."""
     found = set()
     if isinstance(value, dict):
         for name in ("url", "href"):
-            ident = address_id(value.get(name))
+            url = value.get(name)
+            if at_a_block:
+                if not (isinstance(url, str) and "#" in url):
+                    continue
+                url = "https://www.notion.so" + url if url.startswith("/") else url
+            ident = address_id(url)
             if ident:
                 found.add(ident)
         value = list(value.values())
     if isinstance(value, list):
         for item in value:
             if isinstance(item, (dict, list)):
-                found |= addresses_in(item)
+                found |= addresses_in(item, at_a_block)
     return found
 
 
@@ -802,12 +829,88 @@ def _untitled(client: Client, pid: str, rec: dict, inbound: dict, never: set) ->
     return {**plan, "action": "title_from_heading", "title": title}
 
 
-def _split(client: Client, pid: str, rec: dict, inbound: dict, never: set, addresses_done: bool) -> dict:
+def _first_words(trees: list) -> str:
+    """The first words under these blocks, as they stand on the page."""
+    for block in _walk(trees):
+        words = _text(block).split()
+        if words:
+            return " ".join(words[:8])[:TITLE_MAX]
+    return ""
+
+
+def _first_line(block: dict) -> str:
+    return " ".join(_text(block).strip().split("\n")[0].split())
+
+
+def _mark_kind(block: dict) -> str:
+    """Which of the page's own section marks a top-level block is, "" for none."""
+    kind, words, line = block.get("type"), _text(block).strip(), _first_line(block)
+    if kind == "divider":
+        return "divider"
+    if not line or len(line) > MARK_MAX:
+        return ""
+    if kind in ("toggle", "callout"):
+        return kind
+    if kind != "paragraph" or "\n" in words:
+        return ""
+    if _DATE.fullmatch(line):
+        return "date"
+    if _NUMBERED.fullmatch(line):
+        return "numbered"
+    bold = all((p.get("annotations") or {}).get("bold") for p in _parts(block) if str(p.get("plain_text") or "").strip())
+    return "bold" if bold else ""
+
+
+def _by_marks(top: list):
+    """-> (starts, headings) from the first kind of mark that gives 2 to MAX_PARTS parts, else None."""
+    kinds = [_mark_kind(t["block"]) for t in top]
+    for kind in MARKS:
+        starts = [n for n, k in enumerate(kinds) if k == kind]
+        if kind == "divider":  # it has no words: it cuts only where words follow, and they name the part
+            starts = [a for a, b in zip(starts, starts[1:] + [len(top)]) if _first_words(top[a:b])]
+        if 2 <= len(starts) <= MAX_PARTS:
+            ends = starts[1:] + [len(top)]
+            return starts, [_first_words(top[a:b]) if kind == "divider" else _first_line(top[a]["block"])[:TITLE_MAX]
+                            for a, b in zip(starts, ends)]
+    return None
+
+
+def _by_size(top: list):
+    """-> (starts, headings): parts of about PART_CHARS cut between top-level blocks, never inside a list, at an empty
+    line or the end of a list where one is near."""
+    sizes = [sum(len(_text(b)) for b in _walk([t])) for t in top]
+    total = sum(sizes)
+    count = max(2, round(total / PART_CHARS))
+    if count > MAX_PARTS:
+        raise Skip("too_many_parts")
+    listed = [t["block"]["type"] in LISTS for t in top]
+    empty = [t["block"]["type"] == "paragraph" and not _text(t["block"]).strip() and not t["kids"] for t in top]
+    places, before = {}, 0  # index a part may start at -> (characters before it, a natural break)
+    for n in range(1, len(top)):
+        before += sizes[n - 1]
+        if not (listed[n - 1] and listed[n]):
+            places[n] = (before, listed[n - 1] or empty[n - 1] or empty[n])
+    starts = [0]
+    for k in range(1, count):
+        aim = total * k / count
+        left = [n for n in places if n > starts[-1] and _first_words(top[starts[-1]:n]) and _first_words(top[n:])]
+        if left:
+            near = [n for n in left if places[n][1] and abs(places[n][0] - aim) <= NEAR]
+            starts.append(min(near or left, key=lambda n: abs(places[n][0] - aim)))
+    if len(starts) < 2:
+        raise Skip("no_cut_point")
+    ends = starts[1:] + [len(top)]
+    return starts, [f"Part {n} of {len(starts)}: {_first_words(top[a:b])}"[:TITLE_MAX]
+                    for n, (a, b) in enumerate(zip(starts, ends), 1)]
+
+
+def _split(client: Client, pid: str, rec: dict, at_block: set, never: set, addresses_done: bool, areas: set) -> dict:
     if not addresses_done:
         raise Skip("links_by_address_not_scanned")  # a page linked by web address is not known yet
-    if inbound.get(pid):
-        raise Skip("linked_from_other_pages")  # a link to one of its headings would open the page at its top
-    page, top = _fresh(client, pid, rec, never), _read(client, pid)
+    if pid in at_block:
+        raise Skip("linked_at_a_block")  # the link would open the page at its top
+    above: set = set()
+    page, top = _fresh(client, pid, rec, never, above), _read(client, pid)
     blocks = list(_walk(top))
     if any(b.get("type") in LEAF for b in blocks):
         raise Skip("already_split")
@@ -820,26 +923,32 @@ def _split(client: Client, pid: str, rec: dict, inbound: dict, never: set, addre
     if any((p.get("mention") or {}).get("type") in ("link_preview", "link_mention") for b in blocks for p in _parts(b)):
         raise Skip("part_cannot_be_written")
     level = next((h for h in HEADINGS if sum(t["block"]["type"] == h for t in top) >= 2), None)
-    if level is None:
-        raise Skip("no_headings")
-    if top[0]["block"]["type"] != level:
-        raise Skip("text_before_first_heading")
-    anchors = {_id(t["block"]["id"]) for t in top if t["block"]["type"] in HEADINGS}
+    if level:
+        rule, starts = "headings", [n for n, t in enumerate(top) if t["block"]["type"] == level]
+        titles = [" ".join(_text(top[a]["block"]).split())[:TITLE_MAX] for a in starts]
+        if len(starts) > MAX_PARTS:
+            raise Skip("too_many_parts")
+    elif not above & areas:  # whether it is creative writing is Jim's to say, never guessed from the words
+        return {"case": "size", "action": "for_jim_ask_creative", "pages": [pid], "page": page, "trees": top}
+    else:
+        marked = _by_marks(top)
+        rule, (starts, titles) = ("marks", marked) if marked else ("size", _by_size(top))
+    if not all(titles) or any(secret_shaped(t) for t in titles):
+        raise Skip("headings_not_usable")
+    titles = [f"{t} ({titles[:n].count(t) + 1})" if titles.count(t) > 1 else t for n, t in enumerate(titles)]
+    moved = {_id(b["id"]) for b in _walk(top[starts[0]:])}  # a moved block gets a new id
     for b in blocks:
         for p in _parts(b):
             href = str(p.get("href") or ((p.get("text") or {}).get("link") or {}).get("url") or "")
-            if "#" in href and _id(href.rsplit("#", 1)[1]) in anchors:
-                raise Skip("links_to_its_headings")
-    starts = [n for n, t in enumerate(top) if t["block"]["type"] == level] + [len(top)]
-    parts = [{"title": " ".join(_text(top[a]["block"]).split())[:TITLE_MAX], "trees": top[a:b]} for a, b in zip(starts, starts[1:])]
-    titles = [p["title"] for p in parts]
-    if not all(titles) or len(set(titles)) != len(titles) or any(secret_shaped(t) for t in titles):
-        raise Skip("headings_not_usable")
+            if "#" in href and _id(href.rsplit("#", 1)[1]) in moved:
+                raise Skip("linked_at_a_block")
+    parts = [{"title": t, "trees": top[a:b]} for t, a, b in zip(titles, starts, starts[1:] + [len(top)])]
     for part in parts:
         part["copy"] = _cut(part["trees"])
     if _has_comments(client, pid, top):
         raise Skip("has_comments")
-    return {"case": "size", "action": "split_at_headings", "pages": [pid], "page": page, "trees": top, "parts": parts}
+    return {"case": "size", "action": "split_at_headings", "rule": rule, "intro": starts[0], "pages": [pid],
+            "page": page, "trees": top, "parts": parts}
 
 
 def _payload(tree: dict, with_kids: bool) -> dict:
@@ -882,13 +991,21 @@ def _quiet(client: Client, method: str, path: str, body: dict) -> bool:
 
 
 def _split_apply(client: Client, plan: dict) -> str:
-    pid, made, gone, lost = plan["pages"][0], [], [], []
-    plan["made"] = made
+    pid, made, gone, lost, headings = plan["pages"][0], [], [], [], []
+    plan["made"], plan["headings"] = made, headings
+    intro, moving = plan["trees"][:plan["intro"]], plan["trees"][plan["intro"]:]
     note = plan.get("note") or (lambda step: None)  # keeps the journal current; a failure there stops the split
     try:
         for part in plan["parts"]:
             note("creating")
-            lost.append(part["title"])  # until the reply comes, a page may have been made; it is never searched for
+            lost.append(part["title"])  # until a reply comes, a block or page may exist; it is never searched for
+            heading = {"object": "block", "type": "heading_2",
+                       "heading_2": {"rich_text": [{"type": "text", "text": {"content": part["title"]}}]}}
+            added = client.call("PATCH", f"/blocks/{pid}/children", {"children": [heading]}, tries=1).get("results") or []
+            if len(added) != 1:
+                raise NotionError("append_mismatch")
+            headings.append(added[0]["id"])
+            note("creating")
             child = client.call("POST", "/pages", {"parent": {"page_id": pid}, "properties": {"title": {"title": [{"type": "text", "text": {"content": part["title"]}}]}}}, tries=1)
             made.append(child["id"])
             lost.pop()
@@ -897,19 +1014,22 @@ def _split_apply(client: Client, plan: dict) -> str:
             copied = read_tree(client, child["id"])
             if not _same(part["copy"], copied) or _runs(part["trees"]) != _runs(copied):
                 raise NotionError("copy_differs")
-        mine = {_id(m) for m in made}
+        mine = {_id(m) for m in made + headings}
         if _canon(_shape([t for t in read_tree(client, pid) if _id(t["block"]["id"]) not in mine])) != _canon(_shape(plan["trees"])):
             return _put_back(client, plan, made, [], lost, changed=True)  # someone edited it while it was copied: theirs stays
         note("removing")
-        for tree in plan["trees"]:
+        for tree in moving:
             gone.append(tree["block"]["id"])  # before the call: a reply lost on the way may follow a done delete
             client.call("DELETE", f"/blocks/{_id(tree['block']['id'])}", tries=1)
         after = read_tree(client, pid)
-        index = [((t["block"].get("child_page") or {}).get("title"), _id(t["block"]["id"])) for t in after]
-        if index != [(p["title"], _id(i)) for p, i in zip(plan["parts"], made)]:
+        index = [(t["block"]["type"], (t["block"].get("child_page") or {}).get("title") or _text(t["block"]),
+                  _id(t["block"]["id"])) for t in after[len(intro):]]
+        want = [row for p, h, i in zip(plan["parts"], headings, made)
+                for row in (("heading_2", p["title"], _id(h)), ("child_page", p["title"], _id(i)))]
+        if index != want or _canon(_shape(after[:len(intro)])) != _canon(_shape(intro)):
             raise NotionError("index_differs")
         copied = [t for i in made for t in read_tree(client, i)]
-        if not _same([t for p in plan["parts"] for t in p["copy"]], copied) or _runs(plan["trees"]) != _runs(copied):
+        if not _same([t for p in plan["parts"] for t in p["copy"]], copied) or _runs(moving) != _runs(copied):
             raise NotionError("text_differs")
         return "split"
     except Exception:  # noqa: BLE001 - any failure puts the page back
@@ -917,12 +1037,14 @@ def _split_apply(client: Client, plan: dict) -> str:
 
 
 def _put_back(client: Client, plan: dict, made: list, gone: list, lost: list, changed: bool = False) -> str:
-    """Only pages whose id this run got back from its own create call are trashed."""
+    """Only pages and headings whose id this run got back from its own create call are trashed."""
     ok = True
     for block in gone:
         ok = _quiet(client, "PATCH", f"/blocks/{_id(block)}", {"in_trash": False}) and ok
     for child in made:
         ok = _quiet(client, "PATCH", f"/pages/{_id(child)}", {"in_trash": True}) and ok
+    for heading in plan.get("headings") or []:
+        ok = _quiet(client, "DELETE", f"/blocks/{_id(heading)}", None) and ok
     if changed:
         return "page_changed_while_staging" if ok else "put_back_unverified"
     back = ok and _restore_order(client, plan)
@@ -967,19 +1089,23 @@ def _settle(client: Client, entry: dict, saved: dict) -> str:
     """Put a page a run left mid-split back, and prove it. Nothing is written unless it can still read as before.
     -> settled, or why not."""
     pid, trees, made = entry["page"], saved["blocks"], [_id(m) for m in entry["made"]]
+    heads = [_id(h) for h in entry.get("headings") or []]
     live = {_id(t["block"]["id"]): t for t in read_tree(client, pid)}
     old = {_id(t["block"]["id"]): t for t in trees}
-    if any(i not in old and i not in made for i in live):
+    if any(i not in old and i not in made and i not in heads for i in live):
         return "unknown_block_on_page"  # perhaps a copy whose id never came back: a person looks
     if any(not _same([old[i]], [live[i]]) for i in live if i in old):
         return "page_was_edited"
+    if any(h in live and _text(live[h]["block"]) != title for h, title in zip(heads, entry.get("titles") or [])):
+        return "heading_was_edited"
     copies = [i for i in made if i in live]
     for i in copies:
         a, b = entry["parts"][made.index(i)]
         if not _within(_lines(read_tree(client, i)), _lines(_cut(trees[a:b]))):
             return "copy_was_edited"
     gone = [t["block"]["id"] for t in trees if _id(t["block"]["id"]) not in live]
-    out = _put_back(client, {"pages": [pid], "trees": trees}, copies, gone, [])
+    plan = {"pages": [pid], "trees": trees, "headings": [h for h in heads if h in live]}
+    out = _put_back(client, plan, copies, gone, [])
     return "settled" if out == "put_back" else out
 
 
@@ -1033,7 +1159,8 @@ def _change(client: Client, plan: dict) -> str:
 
 def _saved(plan: dict) -> dict:
     return {"page_id": plan["pages"][0], "action": plan["action"], "page": plan["page"], "blocks": plan["trees"],
-            "edits": plan.get("edits") or [], "made": plan.get("made") or []}
+            "edits": plan.get("edits") or [], "made": plan.get("made") or [],
+            "headings": plan.get("headings") or []}
 
 
 def _rewrite(path: str, plan: dict) -> None:
@@ -1073,7 +1200,8 @@ def _put_old(client: Client, saved: dict) -> str:
         live = {_id(t["block"]["id"]) for t in read_tree(client, pid)}
         made = [m for m in saved["made"] if _id(m) in live]
         gone = [t["block"]["id"] for t in saved["blocks"] if _id(t["block"]["id"]) not in live]
-        plan = {"pages": [pid], "trees": saved["blocks"]}
+        plan = {"pages": [pid], "trees": saved["blocks"],
+                "headings": [h for h in saved.get("headings") or [] if _id(h) in live]}
         return "restored" if _put_back(client, plan, made, gone, []) == "put_back" else "restore_unverified"
     done = [_quiet(client, "PATCH", f"/blocks/{_id(e['block'])}", {e["kind"]: {e["field"]: e["old"]}}) for e in saved["edits"]]
     return "restored" if all(done) else "restore_unverified"
@@ -1113,6 +1241,7 @@ def restore(saved_path: str, client, state_path: str) -> dict:
         entry = _journal(state_path)
         if entry.get("page") == saved["page_id"]:  # a killed run: the journal knows subpages the copy does not yet
             saved["made"] = sorted({*saved.get("made", []), *entry["made"]})
+            saved["headings"] = sorted({*saved.get("headings", []), *(entry.get("headings") or [])})
         result = _undo(client, saved)
         if result == "restored" and entry.get("page") == saved["page_id"]:
             os.remove(state_path + ".journal")
@@ -1184,7 +1313,7 @@ def fill_links(client: Client, recs: dict, known: dict, seconds: float) -> dict:
     live = {k: v for k, v in recs.items() if not v.get("trashed") and not v.get("archived")}
     for pid in [k for k in known if k not in live]:
         del known[pid]
-    current = lambda p: (known.get(p) or [None])[0] == live[p].get("edited")  # noqa: E731
+    current = lambda p: len(known.get(p) or []) == 3 and known[p][0] == live[p].get("edited")  # noqa: E731
     stale = sorted(p for p in live if not current(p))
     failed = sorted(p for p in live if current(p) and known[p][1] is None)
     end = time.monotonic() + seconds
@@ -1192,12 +1321,13 @@ def fill_links(client: Client, recs: dict, known: dict, seconds: float) -> dict:
         if time.monotonic() >= end:
             break
         if live[pid].get("blocks") == 0:
-            known[pid] = [live[pid].get("edited"), []]
+            known[pid] = [live[pid].get("edited"), [], []]
             continue
         try:
-            known[pid] = [live[pid].get("edited"), sorted(addresses_in(read_tree(client, pid)) - {pid})]
+            trees = read_tree(client, pid)
+            known[pid] = [live[pid].get("edited"), sorted(addresses_in(trees) - {pid}), sorted(addresses_in(trees, True))]
         except (NotionError, Skip):
-            known[pid] = [live[pid].get("edited"), None]
+            known[pid] = [live[pid].get("edited"), None, None]
     read = sum(current(p) and known[p][1] is not None for p in live)
     unread = sum(current(p) and known[p][1] is None for p in live)
     return {"pages_read": read, "unreadable": unread, "live_pages": len(live), "splits_wait": read < len(live)}
@@ -1286,6 +1416,8 @@ def _run(manifest, policy, client, apply, now, report, system, known_system, fol
         os.remove(state_path + ".journal")
         settled = 1
     found, skipped = candidates(manifest, policy, held, known, system)
+    areas = {_id(k) for k in policy.get("work_areas") or {}}
+    at_block = {_id(i) for p, v in known.items() if p in recs and p not in gone and len(v) == 3 for i in v[2] or []}
     remembered = {m: d for m, d in (state.get("skipped") or {}).items() if m in {_mark(c, i, recs) for c, i in found}}
     count = lambda box, key, n=1: box.__setitem__(key, box.get(key, 0) + n)  # noqa: E731
     by_case, would, for_jim, changed = {}, {}, {}, {}
@@ -1316,7 +1448,7 @@ def _run(manifest, policy, client, apply, now, report, system, known_system, fol
             elif case == "untitled":
                 plan = _untitled(client, ids[0], recs.get(ids[0]) or {}, inbound, never)
             else:
-                plan = _split(client, ids[0], recs.get(ids[0]) or {}, inbound, never, not links["splits_wait"])
+                plan = _split(client, ids[0], recs.get(ids[0]) or {}, at_block, never, not links["splits_wait"], areas)
         except Skip as why:
             count(skipped, why.reason)
             if why.reason != "links_by_address_not_scanned":
@@ -1330,7 +1462,8 @@ def _run(manifest, policy, client, apply, now, report, system, known_system, fol
         action, dead = plan["action"], plan.get("dead") or {}
         for listed in [action] if action in FOR_JIM else ["for_jim_dead_link"] if dead else []:
             count(for_jim, listed)
-            waiting[plan["pages"][0]] = _name(plan) + _dead_words(dead)
+            asked = " (long, without headings: is it creative writing?)" if listed == "for_jim_ask_creative" else ""
+            waiting[plan["pages"][0]] = _name(plan) + _dead_words(dead) + asked
             if report is not None:
                 links_kept = [{"target": t, "title": title, "state": state} for t, (title, state) in dead.items()]
                 report.append({"case": case, "pages": plan["pages"], "for_jim": listed, "jim_yes": "",
@@ -1344,7 +1477,9 @@ def _run(manifest, policy, client, apply, now, report, system, known_system, fol
         count(would, plan["action"])
         if not apply:
             if report is not None:
-                report.append({"case": case, "pages": plan["pages"], "would": plan["action"]})
+                shown = {"title": _name(plan), "rule": plan["rule"], "parts": len(plan["parts"]),
+                         "headings": [p["title"] for p in plan["parts"]]} if "parts" in plan else {}
+                report.append({"case": case, "pages": plan["pages"], "would": plan["action"], **shown})
             continue
         writer = getattr(client, "writer", None)
         if writer is not None:
@@ -1359,10 +1494,12 @@ def _run(manifest, policy, client, apply, now, report, system, known_system, fol
         split = plan["action"] == "split_at_headings"
         if split:
             starts = [plan["trees"].index(part["trees"][0]) for part in plan["parts"]] + [len(plan["trees"])]
-            entry = {"page": plan["pages"][0], "saved": backup, "parts": list(zip(starts, starts[1:])), "made": []}
+            entry = {"page": plan["pages"][0], "saved": backup, "parts": list(zip(starts, starts[1:])), "made": [],
+                     "titles": [part["title"] for part in plan["parts"]]}
 
             def note(step, entry=entry, plan=plan):
-                save_state(state_path + ".journal", {**entry, "made": list(plan.get("made") or []), "step": step})
+                save_state(state_path + ".journal", {**entry, "made": list(plan.get("made") or []),
+                                                     "headings": list(plan.get("headings") or []), "step": step})
 
             note("saved")
             plan["note"] = note
@@ -1371,7 +1508,7 @@ def _run(manifest, policy, client, apply, now, report, system, known_system, fol
         except Exception as error:  # noqa: BLE001 - one page fails alone; the saved copy stays
             outcome = f"failed_{type(error).__name__}"
         count(changed, outcome)
-        if plan.get("made"):  # the copy also names the subpages, so a restore can find them
+        if plan.get("made") or plan.get("headings"):  # the copy also names what was added, so a restore can find it
             _rewrite(backup, plan)
         unsettled = split and outcome not in ("split", "put_back", "page_changed_while_staging")
         if split and not unsettled:

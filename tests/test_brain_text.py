@@ -223,12 +223,16 @@ class Text(unittest.TestCase):
     def test_a_passage_that_names_an_employer_of_a_checked_record_is_marked(self):
         self.change("UPDATE passage SET text = 'Employer or client: Kite Works Ltd\nStatus: Reviewed' WHERE ref = ?", f"notion:{ROW}")
         self.change("UPDATE passage SET text = 'At Kite Works two people launch a kite.' WHERE ref = ?", f"notion:{GUIDE}")
-        found = {p["ref"]: p for p in text.brain_search(self.host, "pat", "kite works")["passages"]}
+        search = lambda: {p["ref"]: p for p in text.brain_search(self.host, "pat", "kite works")["passages"]}
+        self.assertNotIn("checked", search()[f"notion:{GUIDE}"])  # its list row does not call it career history
+        self.change("UPDATE listed SET what = 'kite resume' WHERE ref = ?", f"notion:{GUIDE}")
+        found = search()
         self.assertEqual([r["ref"] for r in found[f"notion:{GUIDE}"]["checked"]["refs"]], [f"notion:{ROW}"])
         self.assertNotIn("checked", found[f"notion:{ROW}"])
 
     def test_each_company_of_a_compound_employer_is_marked_and_a_general_word_is_not(self):
         self.change("UPDATE passage SET text = 'Employer or client: Kite Works — Loft / Sail Yard, a b, Digital\nStatus: Reviewed' WHERE ref = ?", f"notion:{ROW}")
+        self.change("UPDATE listed SET what = 'kite resume' WHERE ref = ?", f"notion:{GUIDE}")
         for body, marked in (("At Sail Yard two people launch a kite.", True), ("Two people launch a digital kite, plan a b.", False)):
             self.change(f"UPDATE passage SET text = '{body}' WHERE ref = ?", f"notion:{GUIDE}")
             found = {p["ref"]: p for p in text.brain_search(self.host, "pat", "launch a kite")["passages"]}

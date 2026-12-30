@@ -469,8 +469,9 @@ def link_of(block):
             return url or "https://www.notion.so/" + mention.replace("-", "")
 
 
-def review_index(notion):
-    """[(person, "Qn YYYY", current | upcoming | past, url)] from the one index page; None when it cannot be told."""
+def review_index(notion, known=""):
+    """[(person, "Qn YYYY", current | upcoming | past, url)] from the one index page; None when it cannot be told.
+    `known` is the page's id (a private server setting), read instead of searching; the same proof holds."""
     query = {"query": INDEX_TITLE, "filter": {"property": "object", "value": "page"}, "page_size": 100}
     title = lambda page: "".join(
         p.get("plain_text") or ""
@@ -478,9 +479,15 @@ def review_index(notion):
         if prop.get("type") == "title"
         for p in prop.get("title") or []
     ).strip()
+    try:
+        found = [notion("GET", f"/pages/{known}", None)] if known else notion("POST", "/search", query).get("results") or []
+    except Exception:  # noqa: BLE001  its text may hold the id
+        if not known:
+            raise
+        return None
     hits = [
         page["id"]
-        for page in notion("POST", "/search", query).get("results") or []
+        for page in found
         if title(page) == INDEX_TITLE and not page.get("archived") and not page.get("in_trash")
     ]
     if len(hits) != 1:
@@ -652,7 +659,7 @@ def publish(folder, jira, notion, fetch, environ, now, people=PEOPLE, once=None)
         return {"block": "not_configured"}
     today, out = now.date(), {}
     year, n = quarter(today)
-    index = review_index(notion)
+    index = review_index(notion, (environ.get("GOALS_INDEX_PAGE") or "").strip())
     for project in people:
         rows = figures(folder, jira, project, year, n, today)
         note = note_for(unattached(jira, project, {r["key"] for r in rows}), rows)

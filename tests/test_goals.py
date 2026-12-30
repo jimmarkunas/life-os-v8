@@ -152,6 +152,19 @@ class Block(unittest.TestCase):
             self.paint(page)
         self.assertEqual(page.writes, [])
 
+    def test_a_set_index_page_is_read_by_id_and_still_needs_its_title(self):
+        def notion(title):
+            def call(method, path, body):
+                self.assertNotEqual(path, "/search")
+                if path.startswith("/pages/"):
+                    return {"id": "i", "properties": {"t": {"type": "title", "title": [{"plain_text": title}]}}}
+                return {"results": []}
+
+            return call
+
+        self.assertEqual(goals.review_index(notion(goals.INDEX_TITLE), "i"), [])
+        self.assertIsNone(goals.review_index(notion("Another page"), "i"))
+
     def test_off_by_default_and_refused_while_v7_writes(self):
         jira, page = Jira([]), Page()
         jira.epics = {}

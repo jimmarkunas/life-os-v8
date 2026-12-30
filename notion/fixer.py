@@ -2,6 +2,7 @@
 
 It reads the scan's saved manifest as V7 writes it today and changes nothing by default. It never trashes a page:
 copies and empty pages only go on a list for Jim, one entry per page with his yes left blank. By itself it only:
+(The one exception: putting a split back trashes the subpages that split's own run created, never any other page.)
 
     broken_link      repoints a mention or a text link to a page that is now in the trash to its one replacement (a live
                      page with the same title under the same parent, never a numbered section page), else keeps its plain
@@ -14,8 +15,9 @@ copies and empty pages only go on a list for Jim, one entry per page with his ye
                      page needs no comments, no links to its own headings and no page linking to it by mention, link
                      block or Notion web address. A paragraph, bulleted item, quote, callout or code block with a text too
                      long to write is written as several blocks of its kind, cut between words. Each subpage's words,
-                     formatting and links are proved equal to its part before the old blocks go, and the page is proved to
-                     read the same after; a failed proof puts the page back.
+                     formatting, links, mentions and block settings (colour, icon, language, tick) are proved equal to
+                     its part before the old blocks go, and the page is proved to read the same after; a failed proof
+                     puts the page back.
 
 Safety: a page changes only when its whole parent chain was read live up to the workspace and no step is protected,
 creative or a system page; any gap, unsupported block, database row or credential flag is a skip. Preview is the
@@ -368,9 +370,50 @@ def _text(block: dict) -> str:
     return "".join(str(p.get("plain_text") or "") for p in _parts(block))
 
 
+def _what(part: dict) -> str:
+    """What one piece of rich text says: its words, or which page, person, date or formula it is."""
+    kind = part.get("type")
+    if kind == "mention":
+        mention = part.get("mention") or {}
+        sort = mention.get("type")
+        named = mention.get(sort) or {}
+        return f"{sort}:{_id(named.get('id')) or _goes(named.get('url')) or json.dumps(named, sort_keys=True)}"
+    if kind == "equation":
+        return str((part.get("equation") or {}).get("expression"))
+    return str(part.get("plain_text") or "")
+
+
+def _merge(out: list, parts: list) -> list:
+    """Add rich text to a list of [what, kind, formatting, link]; text that differs only by where it is cut joins."""
+    for p in parts or []:
+        marks = [p.get("type"), json.dumps(p.get("annotations") or {}, sort_keys=True),
+                 _goes(((p.get("text") or {}).get("link") or {}).get("url"))]
+        if out and p.get("type") == "text" and out[-1][1:] == marks:
+            out[-1][0] += _what(p)
+        else:
+            out.append([_what(p), *marks])
+    return out
+
+
+def _icon(icon: dict) -> list:
+    kind = icon.get("type")
+    value = icon.get(kind)
+    if kind in ("external", "file"):
+        return [kind, _goes(_canon((value or {}).get("url")))]  # without a file's signed query
+    if kind == "custom_emoji":
+        return [kind, _id((value or {}).get("id"))]
+    return [kind, value]
+
+
 def _line(b: dict) -> list:
-    """What a reader sees of one block: kind, words and tick."""
-    return [b.get("type"), _text(b), bool((b.get(b.get("type")) or {}).get("checked"))]
+    """What a reader sees of one block: its kind, the settings a copy is written with, and its words with their
+    formatting, links and mentions."""
+    kind = b.get("type")
+    body = b.get(kind) or {}
+    settings = {k: _icon(body[k]) if k == "icon" else body[k] for k in MOVABLE.get(kind, ())
+                if k not in ("rich_text", "cells", "caption") and body.get(k) not in (None, False, "default")}
+    return [kind, settings, _merge([], body.get("rich_text")), [_merge([], cell) for cell in body.get("cells") or []],
+            _merge([], body.get("caption"))]
 
 
 def _lines(trees: list) -> list:
@@ -378,7 +421,7 @@ def _lines(trees: list) -> list:
 
 
 def _same(originals: list, copies: list) -> bool:
-    """Each block paired with its copy by position at every nesting level: same kind, words, tick and blocks under it."""
+    """Each block paired with its copy by position at every nesting level: reads the same, with the same under it."""
     return len(originals) == len(copies) and all(
         _line(a["block"]) == _line(b["block"]) and _same(a["kids"], b["kids"]) for a, b in zip(originals, copies))
 
@@ -430,19 +473,23 @@ def _runs(trees: list) -> list:
     """Every word of a block tree in order with its formatting and link, however it is cut into blocks and pieces."""
     out = []
     for block in _walk(trees):
-        for p in [*_parts(block), *((block.get(block.get("type")) or {}).get("caption") or [])]:
-            words = _target(p) or str(p.get("plain_text") or "")
-            marks = [p.get("type"), json.dumps(p.get("annotations") or {}, sort_keys=True),
-                     _goes(((p.get("text") or {}).get("link") or {}).get("url"))]
-            if out and p.get("type") == "text" and out[-1][1:] == marks:
-                out[-1][0] += words
-            else:
-                out.append([words, *marks])
+        _merge(out, [*_parts(block), *((block.get(block.get("type")) or {}).get("caption") or [])])
     return out
 
 
+def _reach(words: str, start: int = 0) -> int:
+    """Where one write can end: Notion counts UTF-16 units, so most emoji count twice."""
+    units = 0
+    for i in range(start, len(words)):
+        units += 2 if ord(words[i]) > 0xFFFF else 1
+        if units > TEXT_PIECE_MAX:
+            return i
+    return len(words)
+
+
 def _long(block: dict) -> bool:
-    return any(len(str((p.get("text") or {}).get("content") or "")) > TEXT_PIECE_MAX for p in _parts(block))
+    words = (str((p.get("text") or {}).get("content") or "") for p in _parts(block))
+    return any(_reach(w) < len(w) for w in words)
 
 
 def _pieces(parts: list) -> list:
@@ -455,8 +502,8 @@ def _pieces(parts: list) -> list:
             solid.append((len(full), len(full) + len(words)))  # a mention or formula is never cut
         full += words
     cuts = [0]
-    while len(full) - cuts[-1] > TEXT_PIECE_MAX:
-        at = next((i for i in range(cuts[-1] + TEXT_PIECE_MAX, cuts[-1], -1)
+    while (end := _reach(full, cuts[-1])) < len(full):
+        at = next((i for i in range(end, cuts[-1], -1)
                    if full[i - 1].isspace() and not any(a < i < b for a, b in solid)), 0)
         if not at:
             raise Skip("long_text_piece")
@@ -481,6 +528,9 @@ def _cut(trees: list) -> list:
     out = []
     for tree in trees:
         block = tree["block"]
+        caption = (block.get(block["type"]) or {}).get("caption") or []
+        if _long({"type": "caption", "caption": {"rich_text": caption}}):
+            raise Skip("long_text_piece")  # a caption is never cut
         if not _long(block):
             out.append({"block": block, "kids": _cut(tree["kids"])})
             continue
@@ -690,6 +740,10 @@ def _split(client: Client, pid: str, rec: dict, inbound: dict, never: set, addre
         raise Skip("blocks_that_stay")
     if any(_text(b).startswith(WRITER_MARKS) or "reconstruction/v1" in _text(b) for b in blocks):
         raise Skip("blocks_that_stay")
+    if any(((b.get(b["type"]) or {}).get("icon") or {}).get("type") == "file" for b in blocks):
+        raise Skip("blocks_that_stay")  # an uploaded icon cannot be written again
+    if any((p.get("mention") or {}).get("type") in ("link_preview", "link_mention") for b in blocks for p in _parts(b)):
+        raise Skip("part_cannot_be_written")
     level = next((h for h in HEADINGS if sum(t["block"]["type"] == h for t in top) >= 2), None)
     if level is None:
         raise Skip("no_headings")
@@ -993,7 +1047,7 @@ def _tell(client: Client, page_id: str, today: str, fixed: list, waiting: list) 
     if waiting:
         words += f" Waiting for you {len(waiting)}: {', '.join(waiting)}."
     body = {"children": [{"object": "block", "type": "paragraph", "paragraph": {
-        "rich_text": [{"type": "text", "text": {"content": words[:TEXT_PIECE_MAX]}}]}}]}
+        "rich_text": [{"type": "text", "text": {"content": words[:_reach(words)]}}]}}]}
     client.call("PATCH", f"/blocks/{page_id}/children", body, tries=1)
 
 

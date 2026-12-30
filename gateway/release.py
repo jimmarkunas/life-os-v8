@@ -9,6 +9,7 @@ gateway/files/, which replaces the frozen file of the same path. The rest is the
 again: base.txt names its commit and the sha256 of each file, and nothing else is accepted. To move a part of the gateway
 to V8, write it below gateway/files/ and take its line out of base.txt."""
 
+import ast
 import hashlib
 import io
 import pathlib
@@ -56,13 +57,40 @@ def own(commit):
     return {path: git("show", f"{commit}:{name}") for path, name in placed.items()}
 
 
+def unmet(files):
+    """The imports of the brain, inside a function too, that {release path: bytes} holds no module for."""
+    out = set()
+    for path, data in files.items():
+        if not (path.startswith("vendor/brain/") and path.endswith(".py")):
+            continue
+        for node in ast.walk(ast.parse(data)):
+            if isinstance(node, ast.Import):
+                wanted = [(alias.name, None) for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                wanted = [(node.module, alias.name) for alias in node.names]
+            else:
+                continue
+            for module, name in wanted:
+                top = {"lifeos": "", "brain": "vendor/"}.get(module.split(".")[0])
+                if top is None:
+                    continue
+                stem = top + module.replace(".", "/")
+                under = f"{stem}/{name}" if name else stem
+                if f"{under}.py" not in files and f"{under}/__init__.py" not in files and not (name and f"{stem}.py" in files):
+                    out.add(f"{module}.{name}" if name else module)
+    return sorted(out)
+
+
 def release(commit, opener=urllib.request.urlopen):
     """{release path: bytes} of the whole gateway at this commit."""
     mine = own(commit)
     if "vendor/brain/server.py" not in mine:
         raise SystemExit("brain_missing")
     old, files = base(git("show", f"{commit}:gateway/base.txt").decode())
-    return {**{p: frozen(old, p, d, opener) for p, d in files.items() if p not in mine}, **mine}
+    whole = {**{p: frozen(old, p, d, opener) for p, d in files.items() if p not in mine}, **mine}
+    if unmet(whole):
+        raise SystemExit("brain_import_missing " + " ".join(unmet(whole)))
+    return whole
 
 
 def build(commit, out):

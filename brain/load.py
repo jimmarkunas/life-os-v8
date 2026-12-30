@@ -24,6 +24,10 @@ SHAPES = {
     "skills": ("Name", "Tag", "Featured", "Overview text"),
     "evidence": ("Employer or client", "Role and level", "Programs delivered", "Systems and tools", "Status", "On resume"),
 }
+# the columns a Career Evidence table must have before any of its rows is used, as V7 requires them
+_EVIDENCE = frozenset(("Employer or client", "Role and level", "Industry", "Programs delivered", "Outcomes", "Source links",
+                       "Systems and tools", "Status", "On resume", "Dates (start and end)", "Scale (team size, budget, users)",
+                       "Jim's review"))  # fmt: skip
 # two tables that career.py loads, under the source names V7 gives them, so that both areas hold one and the same record
 CAREER = {"skills": "notion:skills-and-tools", "evidence": "notion:career-evidence"}
 NO_ROUTE = "other / unknown"
@@ -247,11 +251,41 @@ def _prop(p):
     return (value or {}).get("start", "") if kind == "date" else str(value) if kind in ("number", "url") else ""
 
 
-def vetted(page, day):
-    """V7's own rules say which Career Evidence row may be used: reviewed, on the resume, nothing private. Without V7 it fails."""
-    from lifeos.sources.pipeline import graph_workspace_career
+def _words(value):
+    """The words of a Notion value, as V7 collects them for its exclusion rules: texts, option names, column names,
+    formula results and the words inside links and addresses. Never its ids."""
+    from lifeos.platform.graph import graph_workspace_exclude as exclude
 
-    return bool(graph_workspace_career.records([page], day)[0])
+    if isinstance(value, list):
+        return [word for item in value for word in _words(item)]
+    if not isinstance(value, dict):
+        return []
+    found = [exclude.address_words(value[n]) for n in ("plain_text", "name", "string", "url", "href", "email") if isinstance(value.get(n), str)]
+    found += [str(name) for name, item in value.items() if isinstance(item, dict) and "type" in item]
+    return found + [word for item in value.values() if isinstance(item, (dict, list)) for word in _words(item)]
+
+
+def vetted(page, day):
+    """Which Career Evidence row may be used: reviewed, on the resume, with an employer, nothing private and nothing of
+    Bytalos. V7's exclusion rules decide the last two. A row or a table of another shape fails."""
+    from lifeos.platform.graph import graph_workspace_exclude as exclude
+
+    props = page.get("properties") if isinstance(page, dict) else None
+    if not isinstance(props, dict) or not isinstance(page.get("id"), str):
+        raise ValueError("SOURCE_INCOMPLETE")
+    words = _words(page)
+    if exclude.names_bytalos(words) or exclude.career_left_out(words):
+        return False
+    if not _EVIDENCE.issubset(props):
+        raise ValueError("SOURCE_INCOMPLETE")
+    choice = lambda cell: str(((cell or {}).get("select") or (cell or {}).get("status") or {}).get("name") or "").strip().casefold()
+    if choice(props["Status"]) != "reviewed" or choice(props["On resume"]) == "no":
+        return False
+    cell = props["Employer or client"]
+    text = cell if isinstance(cell, str) else "".join(
+        str(part.get("plain_text") or "") for part in (cell or {}).get("title") or (cell or {}).get("rich_text") or ()
+    )
+    return bool(text.strip())
 
 
 def _pages(readers, source_id):

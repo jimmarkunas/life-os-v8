@@ -5,10 +5,11 @@ its id without dashes) and returns (rows, rules): the table's rows as {ref, what
 below the table. A table that cannot be read or proved is Refused('SOURCE_UNAVAILABLE'), never an empty list; its
 `step` is the fixed word for where it stopped: search, proof, table, columns or rows.
 
-With `readers.sources_page` (a private server setting) the page is read by that id instead of searched for, and proved
-the same way."""
+With `readers.sources_page`, else the private server setting BRAIN_SOURCES_PAGE, the page is read by that id instead of
+searched for, and proved the same way."""
 
 import hashlib
+import os
 import re
 
 from brain.contract import SOURCES_MARK, SOURCES_TITLE, Refused
@@ -38,7 +39,7 @@ def _children(readers, block_id):
 def read(readers):
     step = "search"
     try:
-        known = getattr(readers, "sources_page", "")
+        known = getattr(readers, "sources_page", "") or (os.environ.get("BRAIN_SOURCES_PAGE") or "").strip()
         if known:
             found = [readers.notion(f"pages/{known}")]
         else:

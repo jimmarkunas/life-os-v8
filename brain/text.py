@@ -319,7 +319,16 @@ def _blocked(listed, chains):
 
 
 def _chains(db):
-    return {r: json.loads(c) for r, c in db.execute("SELECT ref, chain FROM above")}
+    """The stored chains. One that cannot be read counts as none for its page only."""
+    out = {}
+    for ref, stored in db.execute("SELECT ref, chain FROM above"):
+        try:
+            chain = json.loads(stored)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(chain, list) and all(isinstance(ident, str) for ident in chain):
+            out[ref] = chain
+    return out
 
 
 def failure(error):

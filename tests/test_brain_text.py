@@ -334,6 +334,12 @@ class Text(unittest.TestCase):
             self.reindex()
         opens()
 
+    def test_one_stored_chain_that_cannot_be_read_counts_for_its_own_page_only(self):
+        with sqlite3.connect(":memory:") as db:
+            db.execute("CREATE TABLE above (ref TEXT, chain TEXT)")
+            db.executemany("INSERT INTO above VALUES (?, ?)", [("a", "["), ("b", "5"), ("c", None), ("d", "[[]]"), ("e", '["x"]')])
+            self.assertEqual(text._chains(db), {"e": ["x"]})
+
     def test_the_source_list_page_is_never_a_search_result_and_is_still_read_as_the_list(self):
         self.v7_page(LIST, "", "Made-up list: a kite needs a test page.")
         self.host.blocks[GUIDE] = [*self.host.blocks[GUIDE], {"id": LIST, "type": "child_page", "child_page": {"title": SOURCES_TITLE}}]

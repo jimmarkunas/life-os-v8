@@ -430,14 +430,19 @@ def stamp(now):
     return f"Last refreshed {now.month}/{now.day} · {now.hour % 12 or 12}:{now:%M} {now:%p} CT"
 
 
-def assign(labels, rows):
-    """Each table row's goal: by the first word of its name, then the rest in order. Never drops or adds a goal."""
+def first_word(value):
+    return (re.findall(r"\w+", value.lower()) or [""])[0]
+
+
+def assign(labels, rows, lanes={}):
+    """Each table row's goal: by the first word of its name (or of its set lane name), then the rest in order. Never
+    drops or adds a goal."""
     if len(labels) != len(rows):
         raise Refused("block_shape")
-    word = lambda value: (re.findall(r"\w+", value.lower()) or [""])[0]
     left, out = list(rows), [None] * len(labels)
     for i, shown_name in enumerate(labels):
-        match = next((r for r in left if word(r["name"]) == word(shown_name)), None)
+        words = lambda r: {first_word(name) for name in (r["name"], lanes.get(r["key"])) if name}
+        match = next((r for r in left if first_word(shown_name) in words(r)), None)
         if match:
             left.remove(match)
             out[i] = match
@@ -516,9 +521,11 @@ def person_in(heading):
     return found.group(1) if found else ""
 
 
-def paint(notion, block_id, year, n, rows, note, now, site, index=None):
+def paint(notion, block_id, year, n, rows, note, now, site, index=None, lanes=""):
     """Rewrite the words of one callout in place. Blocks are never made, moved or removed; a block of another shape is
-    refused before the first write. With no review index the toggle is left as it is."""
+    refused before the first write. With no review index the toggle is left as it is. A lane keeps the name it shows
+    for the same goal; `lanes` ("KEY=name;KEY=name") names a goal's lane over that."""
+    lanes = {k.strip(): v.strip() for k, _, v in (p.partition("=") for p in lanes.split(";")) if v.strip()}
     found = blocks(notion, block_id)
     kinds = [b["type"] for b in found]
     if len(found) != 5 or not kinds[0].startswith("heading") or kinds[1:] != ["paragraph", "table", "paragraph", "toggle"]:
@@ -537,9 +544,11 @@ def paint(notion, block_id, year, n, rows, note, now, site, index=None):
     if title != text_of(heading):
         changed.append((heading, {heading["type"]: {"rich_text": [piece(title)]}}))
     changed.append((stamped, {"paragraph": {"rich_text": [piece(stamp(now), color="gray")]}}))
-    for line, goal in zip(body, assign(labels, rows)):
+    for line, shown_name, goal in zip(body, labels, assign(labels, rows, lanes)):
+        same = first_word(shown_name) == first_word(goal["name"])
+        name = lanes.get(goal["key"]) or (shown_name if same else goal["name"])
         cells = [
-            [piece(goal["name"], f"{site}/browse/{goal['key']}")],
+            [piece(name, f"{site}/browse/{goal['key']}")],
             bar(goal["done"], goal["all"]),
             [piece(f"{goal['done']} / {goal['all']}")],
             [piece(goal["status"], color=COLOR[goal["status"]])],
@@ -644,7 +653,8 @@ def publish(folder, jira, notion, fetch, environ, now, people=PEOPLE, once=None)
     for project in people:
         rows = figures(folder, jira, project, year, n, today)
         note = note_for(unattached(jira, project, {r["key"] for r in rows}), rows)
-        out[project] = paint(notion, callouts[project], year, n, rows, note, now, site, index)
+        names = environ.get("GOALS_LANES") or ""
+        out[project] = paint(notion, callouts[project], year, n, rows, note, now, site, index, names)
         person = person_in(blocks(notion, callouts[project])[0])
         out[f"{project} review"] = (
             review_pages(folder, jira, notion, once or notion, index, project, person, today) if index else "no_index"

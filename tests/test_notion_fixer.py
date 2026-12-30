@@ -543,6 +543,30 @@ class SplitRuleTests(unittest.TestCase):
         runs = lambda found: fixer._runs([{"block": b, "kids": []} for b in found])  # noqa: E731
         self.assertEqual(runs(blocks), runs(subpages(fake)))
 
+    def test_one_line_and_one_very_long_code_block_is_cut_inside_the_block(self):
+        lines = "".join(f"[step_{n}] = run(value)\\nthen check the result\n" for n in range(1000))[:50_000]
+        code = block(11, "code", *[text(lines[n:n + 2000]) for n in range(0, len(lines), 2000)])
+        code["code"]["language"] = "python"
+        blocks = [block(10, "paragraph", text("the prompt")), code]
+        fake, would, summary = self.split(blocks)
+        self.assertEqual((would["rule"], would["parts"], summary["changed"]), ("size", 4, {"split": 1}))
+        for heading in would["headings"]:
+            self.assertRegex(heading, r"^Part \d of 4: \w")
+            self.assertLessEqual(len(heading), 60)
+            self.assertNotIn("\\", heading)
+        pages = [fake.kids[b["id"]] for b in fake.kids[ident(2)] if b["type"] == "child_page"]
+        self.assertLessEqual(max(sum(len(fixer._text(b)) for b in page) for page in pages), fixer.PART_CHARS)
+        copies = [b for b in subpages(fake) if b["type"] == "code"]
+        self.assertEqual({b["code"]["language"] for b in copies}, {"python"})
+        self.assertEqual("".join(fixer._text(b) for b in copies), lines)
+        self.assertTrue(all(fixer._ends_line(fixer._text(b)) for b in copies[:-1]))
+
+    def test_a_split_that_would_leave_a_part_too_long_is_not_made(self):
+        blocks = [block(10 + n, "bulleted_list_item", text("item " * 300)) for n in range(30)]
+        blocks.append(block(50, "paragraph", text("after the list " * 100)))
+        fake, would, summary = self.split(blocks)
+        self.assertEqual((would, fake.writes, summary["for_jim"]), ({}, [], {"for_jim_part_too_long": 1}))
+
     def test_a_long_page_outside_the_work_areas_is_left_and_asked_about(self):
         blocks = [block(10, "paragraph", text("chapter " * 2000)), block(11, "paragraph", text("more " * 2000))]
         fake, would, summary = self.split(blocks, areas=False)

@@ -16,13 +16,15 @@ copies and empty pages only go on a list for Jim, one entry per page with his ye
                      "headings" the highest level with at least two; "marks" two or more of one kind of the page's own
                      section marks (an all-bold short line, a short numbered title line, a divider, a date line, a toggle
                      or callout with a short first line); "size" parts of about 15,000 characters between top-level
-                     blocks, never inside a list. Text before the first cut stays on the page as its introduction. The
+                     blocks, never inside a list, after long blocks are cut into pieces. Text before the first cut stays on the page as its introduction. The
                      page gets one added heading above each subpage, made only of its own words ("Part 2 of 5: " and
-                     the first words for a size cut). "marks" and "size" apply only under a policy "work_areas" page;
+                     the first readable words, about 60 characters in all, for a size cut). A backslash-n typed into the text stays
+                     there; it counts as a line end for cuts and is left out of headings. A split that would leave a part
+                     over 30,000 characters is not made: the page goes on Jim's list with that reason. "marks" and "size" apply only under a policy "work_areas" page;
                      any other long page without headings goes on Jim's list with the question whether it is creative.
                      The page needs no comments and no link to a block inside it (links to the whole page are fine).
                      A paragraph, bulleted item, quote, callout or code block with a text too long to write is written
-                     as several blocks of its kind, cut between words. Each subpage's words, formatting, links, mentions
+                     or a block longer than a part, as several blocks of its kind, cut at a line end or else between words. Each subpage's words, formatting, links, mentions
                      and block settings (colour, icon, language, tick) are proved equal to its part before the old
                      blocks go, and the page is proved to read the same after; a failed proof puts the page back.
 
@@ -77,10 +79,11 @@ INSPECT_MAX = 100  # candidates read live per run; the rest wait
 COMMENT_CHECK_MAX = 400  # blocks whose comments are read before a page is listed or split; more is a skip
 TEXT_PIECE_MAX = 1900  # a longer text piece would be cut in two on write: skip
 TITLE_MAX = 120
-RULES = "4"  # raised when a page skipped under the old rules has to be looked at again
+RULES = "5"  # raised when a page skipped under the old rules has to be looked at again
 CHAIN_MAX = 40
 MAX_PARTS = MAX_PER_DAY - 1  # the source page counts too
 PART_CHARS = 15_000  # a "size" cut aims at parts of about this
+HEADING_MAX = 60  # a heading made from a part's first words
 NEAR = 3_000  # how far from that aim an empty line or the end of a list is still preferred
 MARK_MAX = 80  # a section mark is a short line
 MARKS = ("bold", "numbered", "divider", "date", "toggle", "callout")
@@ -114,7 +117,8 @@ MOVABLE = {
 }
 WRITER_MARKS = ("v7-", "Source: Granola transcript")  # blocks an automated writer finds again: never moved
 PARENT_PATHS = {"page_id": "pages", "database_id": "databases", "data_source_id": "data_sources", "block_id": "blocks"}
-FOR_JIM = ("for_jim_trash_copy", "for_jim_trash_empty", "for_jim_dead_link", "for_jim_ask_creative")
+FOR_JIM = ("for_jim_trash_copy", "for_jim_trash_empty", "for_jim_dead_link", "for_jim_ask_creative",
+           "for_jim_part_too_long")
 VOLATILE = frozenset(
     {"id", "created_time", "last_edited_time", "created_by", "last_edited_by", "parent", "request_id", "expiry_time"}
 )
@@ -133,6 +137,8 @@ _DATE = re.compile(
     rf"(?:{_MONTH} \d{{1,2}}(?:st|nd|rd|th)?(?:,? \d{{4}})?|\d{{1,2}} {_MONTH} \d{{4}}|\d{{4}}-\d\d-\d\d|\d{{1,2}}/\d{{1,2}}/\d{{2,4}})"
     rf"(?:\s*[—–·|:,-].*)?", re.I)
 _NUMBERED = re.compile(r"(?:\d{1,3}[.):]|(?:part|section|chapter) \d{1,3}[.):]?)\s+\S.*(?<![.!?;,])", re.I)
+_TYPED = re.compile(r"\\[ntr]")  # a backslash and a letter typed into the text: read as a line end, never changed
+_WORD = re.compile(r"[^\W_]+(?:['’.\-][^\W_]+)*")
 SCRIPT = Path(__file__).resolve() if not __file__.startswith("<") else None
 REPO = SCRIPT.parents[1] if SCRIPT else None
 
@@ -549,8 +555,13 @@ def _long(block: dict) -> bool:
     return any(_reach(w) < len(w) for w in words)
 
 
+def _ends_line(words: str) -> bool:
+    return words.endswith(("\n", "\\n"))
+
+
 def _pieces(parts: list) -> list:
-    """One block's rich text as several, each short enough to write, cut after a space or line end."""
+    """One block's rich text as several, each short enough to write, cut at a line end (typed or real) where one is in
+    the second half of what fits, else between words."""
     spans, solid, full = [], [], ""
     for p in parts:
         words = str((p.get("text") or {}).get("content") if p.get("type") == "text" else p.get("plain_text") or "")
@@ -560,8 +571,10 @@ def _pieces(parts: list) -> list:
         full += words
     cuts = [0]
     while (end := _reach(full, cuts[-1])) < len(full):
-        at = next((i for i in range(end, cuts[-1], -1)
-                   if full[i - 1].isspace() and not any(a < i < b for a, b in solid)), 0)
+        free = [i for i in range(end, cuts[-1], -1) if not any(a < i < b for a, b in solid)]
+        half = cuts[-1] + (end - cuts[-1]) // 2
+        at = (next((i for i in free if i > half and _ends_line(full[cuts[-1]:i])), 0)
+              or next((i for i in free if full[i - 1].isspace() or _ends_line(full[cuts[-1]:i])), 0))
         if not at:
             raise Skip("long_text_piece")
         cuts.append(at)
@@ -581,14 +594,16 @@ def _pieces(parts: list) -> list:
 
 
 def _cut(trees: list) -> list:
-    """The blocks as a split writes them: a long one becomes several of its kind, or the page is skipped."""
+    """The blocks as a split writes them: one with a text too long to write, or longer than a part, becomes several of
+    its kind. A text too long to write that cannot be cut skips the page."""
     out = []
     for tree in trees:
         block = tree["block"]
         caption = (block.get(block["type"]) or {}).get("caption") or []
         if _long({"type": "caption", "caption": {"rich_text": caption}}):
             raise Skip("long_text_piece")  # a caption is never cut
-        if not _long(block):
+        oversize = block["type"] in CUTTABLE and not tree["kids"] and len(_text(block)) > PART_CHARS
+        if not (_long(block) or oversize):
             out.append({"block": block, "kids": _cut(tree["kids"])})
             continue
         kind = block["type"]
@@ -829,17 +844,25 @@ def _untitled(client: Client, pid: str, rec: dict, inbound: dict, never: set) ->
     return {**plan, "action": "title_from_heading", "title": title}
 
 
-def _first_words(trees: list) -> str:
-    """The first words under these blocks, as they stand on the page."""
+def _first_words(trees: list, room: int = HEADING_MAX) -> str:
+    """The first readable words under these blocks: the page's own, without brackets, code signs or typed line marks."""
     for block in _walk(trees):
-        words = _text(block).split()
+        words = _WORD.findall(_TYPED.sub(" ", _text(block)))[:8]
         if words:
-            return " ".join(words[:8])[:TITLE_MAX]
+            while len(words) > 1 and len(" ".join(words)) > room:
+                words.pop()
+            return " ".join(words)[:room]
     return ""
 
 
 def _first_line(block: dict) -> str:
-    return " ".join(_text(block).strip().split("\n")[0].split())
+    return " ".join(_TYPED.sub("\n", _text(block)).strip().split("\n")[0].split())
+
+
+def _size(trees: list) -> int:
+    """Characters a reader sees under these blocks, captions included."""
+    return sum(len(_text(b)) + sum(len(str(p.get("plain_text") or ""))
+                                   for p in (b.get(b["type"]) or {}).get("caption") or []) for b in _walk(trees))
 
 
 def _mark_kind(block: dict) -> str:
@@ -851,7 +874,7 @@ def _mark_kind(block: dict) -> str:
         return ""
     if kind in ("toggle", "callout"):
         return kind
-    if kind != "paragraph" or "\n" in words:
+    if kind != "paragraph" or "\n" in _TYPED.sub("\n", words):
         return ""
     if _DATE.fullmatch(line):
         return "date"
@@ -876,32 +899,35 @@ def _by_marks(top: list):
 
 
 def _by_size(top: list):
-    """-> (starts, headings): parts of about PART_CHARS cut between top-level blocks, never inside a list, at an empty
-    line or the end of a list where one is near."""
-    sizes = [sum(len(_text(b)) for b in _walk([t])) for t in top]
+    """-> (starts, headings): parts of at most about PART_CHARS cut between these blocks (long ones already in pieces),
+    never inside a list, at an empty line, a line end or the end of a list where one is near."""
+    sizes = [_size([t]) for t in top]
     total = sum(sizes)
-    count = max(2, round(total / PART_CHARS))
-    if count > MAX_PARTS:
+    if round(total / PART_CHARS) > MAX_PARTS:
         raise Skip("too_many_parts")
+    count = min(MAX_PARTS, max(2, -(-total // PART_CHARS)))
     listed = [t["block"]["type"] in LISTS for t in top]
     empty = [t["block"]["type"] == "paragraph" and not _text(t["block"]).strip() and not t["kids"] for t in top]
-    places, before = {}, 0  # index a part may start at -> (characters before it, a natural break)
+    places, before = {0: (0, False)}, 0  # index a part may start at -> (characters before it, a natural break)
     for n in range(1, len(top)):
         before += sizes[n - 1]
         if not (listed[n - 1] and listed[n]):
-            places[n] = (before, listed[n - 1] or empty[n - 1] or empty[n])
+            places[n] = (before, listed[n - 1] or empty[n - 1] or empty[n] or _ends_line(_text(top[n - 1]["block"])))
     starts = [0]
     for k in range(1, count):
         aim = total * k / count
         left = [n for n in places if n > starts[-1] and _first_words(top[starts[-1]:n]) and _first_words(top[n:])]
-        if left:
-            near = [n for n in left if places[n][1] and abs(places[n][0] - aim) <= NEAR]
-            starts.append(min(near or left, key=lambda n: abs(places[n][0] - aim)))
+        if left:  # where possible, neither this part nor any still to come is over PART_CHARS
+            fit = [n for n in left if places[n][0] - places[starts[-1]][0] <= PART_CHARS
+                   and total - places[n][0] <= (count - k) * PART_CHARS]
+            near = [n for n in fit or left if places[n][1] and abs(places[n][0] - aim) <= NEAR]
+            starts.append(min(near or fit or left, key=lambda n: abs(places[n][0] - aim)))
     if len(starts) < 2:
         raise Skip("no_cut_point")
     ends = starts[1:] + [len(top)]
-    return starts, [f"Part {n} of {len(starts)}: {_first_words(top[a:b])}"[:TITLE_MAX]
-                    for n, (a, b) in enumerate(zip(starts, ends), 1)]
+    heads = [f"Part {n} of {len(starts)}" for n in range(1, len(starts) + 1)]
+    words = [_first_words(top[a:b], HEADING_MAX - len(h) - 2) for h, a, b in zip(heads, starts, ends)]
+    return starts, [f"{h}: {w}" if w else h for h, w in zip(heads, words)]
 
 
 def _split(client: Client, pid: str, rec: dict, at_block: set, never: set, addresses_done: bool, areas: set) -> dict:
@@ -925,29 +951,41 @@ def _split(client: Client, pid: str, rec: dict, at_block: set, never: set, addre
     level = next((h for h in HEADINGS if sum(t["block"]["type"] == h for t in top) >= 2), None)
     if level:
         rule, starts = "headings", [n for n, t in enumerate(top) if t["block"]["type"] == level]
-        titles = [" ".join(_text(top[a]["block"]).split())[:TITLE_MAX] for a in starts]
+        titles = [" ".join(_TYPED.sub(" ", _text(top[a]["block"])).split())[:TITLE_MAX] for a in starts]
         if len(starts) > MAX_PARTS:
             raise Skip("too_many_parts")
     elif not above & areas:  # whether it is creative writing is Jim's to say, never guessed from the words
         return {"case": "size", "action": "for_jim_ask_creative", "pages": [pid], "page": page, "trees": top}
     else:
         marked = _by_marks(top)
-        rule, (starts, titles) = ("marks", marked) if marked else ("size", _by_size(top))
+        if marked:
+            rule, (starts, titles) = "marks", marked
+        else:  # long blocks are cut first, so a part can start inside one
+            rule, flat = "size", _cut(top)
+            starts, titles = _by_size(flat)
+    intro = 0 if rule == "size" else starts[0]
+    if rule != "size":
+        groups = [_cut([t]) for t in top[intro:]]
+        flat = [piece for group in groups for piece in group]
+        starts = [sum(len(g) for g in groups[:a - intro]) for a in starts]
+    if _runs(top[intro:]) != _runs(flat):
+        raise Skip("text_differs")
     if not all(titles) or any(secret_shaped(t) for t in titles):
         raise Skip("headings_not_usable")
     titles = [f"{t} ({titles[:n].count(t) + 1})" if titles.count(t) > 1 else t for n, t in enumerate(titles)]
-    moved = {_id(b["id"]) for b in _walk(top[starts[0]:])}  # a moved block gets a new id
+    moved = {_id(b["id"]) for b in _walk(top[intro:])}  # a moved block gets a new id
     for b in blocks:
         for p in _parts(b):
             href = str(p.get("href") or ((p.get("text") or {}).get("link") or {}).get("url") or "")
             if "#" in href and _id(href.rsplit("#", 1)[1]) in moved:
                 raise Skip("linked_at_a_block")
-    parts = [{"title": t, "trees": top[a:b]} for t, a, b in zip(titles, starts, starts[1:] + [len(top)])]
-    for part in parts:
-        part["copy"] = _cut(part["trees"])
+    parts = [{"title": t, "copy": flat[a:b], "span": (a, b)}
+             for t, a, b in zip(titles, starts, starts[1:] + [len(flat)])]
+    if max(_size(top[:intro]), *(_size(p["copy"]) for p in parts)) > SIZE["size_remediation"]:
+        return {"case": "size", "action": "for_jim_part_too_long", "pages": [pid], "page": page, "trees": top}
     if _has_comments(client, pid, top):
         raise Skip("has_comments")
-    return {"case": "size", "action": "split_at_headings", "rule": rule, "intro": starts[0], "pages": [pid],
+    return {"case": "size", "action": "split_at_headings", "rule": rule, "intro": intro, "pages": [pid],
             "page": page, "trees": top, "parts": parts}
 
 
@@ -1012,7 +1050,7 @@ def _split_apply(client: Client, plan: dict) -> str:
             note("copying")  # the new page's id is on disk before anything is put into it
             _append(client, child["id"], part["copy"])
             copied = read_tree(client, child["id"])
-            if not _same(part["copy"], copied) or _runs(part["trees"]) != _runs(copied):
+            if not _same(part["copy"], copied) or _runs(part["copy"]) != _runs(copied):
                 raise NotionError("copy_differs")
         mine = {_id(m) for m in made + headings}
         if _canon(_shape([t for t in read_tree(client, pid) if _id(t["block"]["id"]) not in mine])) != _canon(_shape(plan["trees"])):
@@ -1099,9 +1137,10 @@ def _settle(client: Client, entry: dict, saved: dict) -> str:
     if any(h in live and _text(live[h]["block"]) != title for h, title in zip(heads, entry.get("titles") or [])):
         return "heading_was_edited"
     copies = [i for i in made if i in live]
+    pieces = _cut(trees[entry["intro"]:]) if copies else []
     for i in copies:
         a, b = entry["parts"][made.index(i)]
-        if not _within(_lines(read_tree(client, i)), _lines(_cut(trees[a:b]))):
+        if not _within(_lines(read_tree(client, i)), _lines(pieces[a:b])):
             return "copy_was_edited"
     gone = [t["block"]["id"] for t in trees if _id(t["block"]["id"]) not in live]
     plan = {"pages": [pid], "trees": trees, "headings": [h for h in heads if h in live]}
@@ -1118,7 +1157,8 @@ def _journal(state_path: str) -> dict:
         with open(path, encoding="utf-8") as handle:
             entry = json.load(handle)
         if not (isinstance(entry["page"], str) and isinstance(entry["saved"], str)
-                and isinstance(entry["made"], list) and isinstance(entry["parts"], list)):
+                and isinstance(entry["made"], list) and isinstance(entry["parts"], list)
+                and isinstance(entry["intro"], int)):
             raise Damaged
     except (OSError, ValueError, KeyError, TypeError):
         raise Damaged from None
@@ -1462,7 +1502,8 @@ def _run(manifest, policy, client, apply, now, report, system, known_system, fol
         action, dead = plan["action"], plan.get("dead") or {}
         for listed in [action] if action in FOR_JIM else ["for_jim_dead_link"] if dead else []:
             count(for_jim, listed)
-            asked = " (long, without headings: is it creative writing?)" if listed == "for_jim_ask_creative" else ""
+            asked = {"for_jim_ask_creative": " (long, without headings: is it creative writing?)",
+                     "for_jim_part_too_long": " (long: a split would still leave a part over 30,000 characters)"}.get(listed, "")
             waiting[plan["pages"][0]] = _name(plan) + _dead_words(dead) + asked
             if report is not None:
                 links_kept = [{"target": t, "title": title, "state": state} for t, (title, state) in dead.items()]
@@ -1493,8 +1534,8 @@ def _run(manifest, policy, client, apply, now, report, system, known_system, fol
         keep()  # the day's share is reserved before the first write, so a killed run still has spent it
         split = plan["action"] == "split_at_headings"
         if split:
-            starts = [plan["trees"].index(part["trees"][0]) for part in plan["parts"]] + [len(plan["trees"])]
-            entry = {"page": plan["pages"][0], "saved": backup, "parts": list(zip(starts, starts[1:])), "made": [],
+            entry = {"page": plan["pages"][0], "saved": backup, "intro": plan["intro"],
+                     "parts": [part["span"] for part in plan["parts"]], "made": [],
                      "titles": [part["title"] for part in plan["parts"]]}
 
             def note(step, entry=entry, plan=plan):

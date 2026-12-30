@@ -12,7 +12,7 @@ def load():
     data = json.loads(SOURCE.read_text())
     if data.get("version") != 1:
         raise ValueError("unsupported_gateway_ops_source")
-    data["operations"] += json.loads(ADDED.read_text())
+    data["operations"] += json.loads(ADDED.read_text())["operations"]
     return data
 
 

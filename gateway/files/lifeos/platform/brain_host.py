@@ -14,7 +14,6 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from lifeos.buzz import gateway_ops
 from lifeos.platform import drive_text, google_read, memory_honcho
 from lifeos.platform.clock import CT
 from lifeos.platform.gate import authorization_gate, mcp_access
@@ -36,7 +35,8 @@ USE_INSTEAD = (
 MAX_POINTED = 250_000  # characters; the gateway refuses a reply over 262,144, so an answer near that goes out as it is
 OPS = {
     row["name"]: (row["summary"], {k: (v["type"], v["required"]) for k, v in row["parameters"].items()})
-    for row in gateway_ops.load()["operations"]
+    for listed in ("gateway_ops.json", "gateway_ops_v8.json")  # V7's frozen list, then V8's own
+    for row in json.loads((Path(__file__).parents[1] / "buzz" / listed).read_text())["operations"]
     if row["name"].startswith("brain_") or row["name"] == "goals_save"
 }
 

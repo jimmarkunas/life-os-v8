@@ -17,16 +17,24 @@ copies and empty pages only go on a list for Jim, one entry per page with his ye
 Safety: a page changes only when its whole parent chain was read live up to the workspace and no step is protected,
 creative or a system page; any gap, unsupported block, database row or credential flag is a skip. Preview is the
 default.
-A change needs --apply and NOTION_FIXER_SWITCH=on, which nothing sets. Before each change the page and its blocks are
+A change needs NOTION_FIXER_SWITCH=on and --apply or --nightly (deploy/notion-fixer.conf runs --nightly after the scan:
+preview until the switch is on). Reads use the scan's login; changes use the login that can already edit. Before each change the page and its blocks are
 saved to a new file (mode 0600) in a folder outside the repository. At most 10 pages change a day; a split counts as
 the pages it makes. One run at a time holds a lock beside the state file; a damaged state file stops the run. Output
 is counts only; page ids go only to --report FILE (mode 0600).
+
+The policy file may also hold "system" ({page id: name}: canon and rule pages, never changed) and "report_page" (the
+page that gets one line, with page names, when something changed or newly waits for Jim).
+
+--restore SAVED_COPY puts one changed page back and keeps the fixer off it from then on. A split's subpages go to the
+trash, with anything written in them since. A run killed in the middle of a split leaves the copies where they are.
 
 Web links: the scan does not record links by Notion web address, so each run reads up to --fill-seconds of pages and
 keeps the pages each one links to by address in the state file, until every live page is read at its current edit.
 Splits wait until then.
 
     python3 -I notion/fixer.py --manifest FILE --policy FILE --state FILE [--report FILE] [--vault ENVFILE]
+    python3 -I notion/fixer.py --restore SAVED_COPY --state FILE [--vault ENVFILE]
 """
 
 from __future__ import annotations
@@ -145,6 +153,20 @@ class Client:
         raise NotionError("network")
 
 
+class Routed:
+    """Reads go through one login, changes through another."""
+
+    def __init__(self, reader, writer) -> None:
+        self.reader, self.writer = reader, writer
+
+    def call(self, method: str, path: str, body=None, tries: int = 4):
+        return (self.reader if method == "GET" else self.writer).call(method, path, body, tries=tries)
+
+    @property
+    def calls(self) -> int:
+        return self.reader.calls + self.writer.calls
+
+
 def _id(value) -> str:
     return str(value or "").replace("-", "").lower()
 
@@ -200,6 +222,14 @@ def system_ids(env) -> set:
     values = list(mapped.values()) if isinstance(mapped, dict) else []
     values += [v for k, v in env.items() if k.startswith("LIFEOS_NOTION_") and k != "LIFEOS_NOTION_IDS"]
     return {_id(v) for v in values if isinstance(v, str) and len(_id(v)) == 32}
+
+
+def policy_ids(policy: dict):
+    """The policy file's "system" pages: a set, or None when the entry is there but cannot be read."""
+    listed = policy.get("system", {})
+    if not isinstance(listed, dict) or not all(re.fullmatch("[0-9a-f]{32}", _id(k)) for k in listed):
+        return None
+    return {_id(k) for k in listed}
 
 
 def candidates(manifest: dict, policy: dict, held: set) -> tuple[list, dict]:
@@ -617,6 +647,7 @@ def _quiet(client: Client, method: str, path: str, body: dict) -> bool:
 
 def _split_apply(client: Client, plan: dict) -> str:
     pid, made, gone, lost = plan["pages"][0], [], [], []
+    plan["made"] = made
     try:
         for part in plan["parts"]:
             lost.append(part["title"])  # until the reply comes, a page may have been made; it is never searched for
@@ -707,12 +738,67 @@ def _change(client: Client, plan: dict) -> str:
         return "put_back" if all(back) else "put_back_unverified"
 
 
+def _saved(plan: dict) -> dict:
+    return {"page_id": plan["pages"][0], "action": plan["action"], "page": plan["page"], "blocks": plan["trees"],
+            "edits": plan.get("edits") or [], "made": plan.get("made") or []}
+
+
 def _backup(folder: str, plan: dict) -> str:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     path = os.path.join(folder, f"{plan['pages'][0]}-{stamp}.json")
     with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as out:
-        json.dump({"page": plan["page"], "blocks": plan["trees"]}, out)
+        json.dump(_saved(plan), out)
     return path
+
+
+def _undo(client: Client, saved: dict) -> str:
+    pid = saved["page_id"]
+    if saved["action"] == "title_from_heading":
+        old = next((p.get("title") for p in saved["page"].get("properties", {}).values() if p.get("type") == "title"), [])
+        client.call("PATCH", f"/pages/{pid}", {"properties": {"title": {"title": _rich(old)}}}, tries=1)
+        return "restored"
+    if saved["action"] == "split_at_headings":
+        live = {_id(t["block"]["id"]) for t in read_tree(client, pid)}
+        made = [m for m in saved["made"] if _id(m) in live]
+        gone = [t["block"]["id"] for t in saved["blocks"] if _id(t["block"]["id"]) not in live]
+        plan = {"pages": [pid], "trees": saved["blocks"]}
+        return "restored" if _put_back(client, plan, made, gone, []) == "put_back" else "restore_unverified"
+    done = [_quiet(client, "PATCH", f"/blocks/{_id(e['block'])}", {e["kind"]: {e["field"]: e["old"]}}) for e in saved["edits"]]
+    return "restored" if all(done) else "restore_unverified"
+
+
+def restore(saved_path: str, client, state_path: str) -> dict:
+    """Put one page back from its saved copy and keep the fixer off it."""
+    lock = os.open(state_path + ".lock", os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with open(saved_path, encoding="utf-8") as handle:
+            saved = json.load(handle)
+        state = load_state(state_path)
+        state["restored"] = sorted({*(state.get("restored") or []), saved["page_id"]})
+        save_state(state_path, state)  # first: a restore that stops half way is not changed again either
+        return {"mode": "restore", "result": _undo(client, saved)}
+    except (OSError, ValueError, KeyError, NotionError, Skip, Damaged) as error:
+        return {"mode": "refused", "reason": str(error)[:40] if isinstance(error, (NotionError, Skip)) else type(error).__name__}
+    finally:
+        os.close(lock)
+
+
+def _tell(client: Client, page_id: str, today: str, fixed: list, waiting: list) -> None:
+    """One paragraph on the report page. Page names only."""
+    words = f"{today} Notion cleanup."
+    if fixed:
+        words += f" Fixed {len(fixed)}: {', '.join(fixed)}."
+    if waiting:
+        words += f" Waiting for you {len(waiting)}: {', '.join(waiting)}."
+    body = {"children": [{"object": "block", "type": "paragraph", "paragraph": {
+        "rich_text": [{"type": "text", "text": {"content": words[:TEXT_PIECE_MAX]}}]}}]}
+    client.call("PATCH", f"/blocks/{page_id}/children", body, tries=1)
+
+
+def _name(plan: dict) -> str:
+    title = plan.get("title") or page_title(plan["page"]).strip() or "(untitled)"
+    return "(name withheld)" if secret_shaped(title) else title[:TITLE_MAX]
 
 
 def _mark(case: str, ids: list, recs: dict) -> str:
@@ -729,7 +815,8 @@ def load_state(path: str) -> dict:
             data = json.load(handle)
     except (OSError, ValueError):
         raise Damaged from None
-    shapes = (("day", str, ""), ("changed", int, 0), ("skipped", dict, {}), ("links", dict, {}))
+    shapes = (("day", str, ""), ("changed", int, 0), ("skipped", dict, {}), ("links", dict, {}), ("restored", list, []),
+              ("told", str, ""))
     if not isinstance(data, dict) or not all(isinstance(data.get(k, d), t) for k, t, d in shapes):
         raise Damaged
     return data
@@ -767,7 +854,8 @@ def fill_links(client: Client, recs: dict, known: dict, seconds: float) -> dict:
     return {"pages_read": read, "unreadable": unread, "live_pages": len(live), "splits_wait": read < len(live)}
 
 
-def run(manifest, policy, client, apply=False, env=None, now=None, report=None, fill_seconds=900.0) -> dict:
+def run(manifest, policy, client, apply=False, env=None, now=None, report=None, fill_seconds=900.0,
+        run_seconds=2400.0) -> dict:
     """-> counts only. Refuses a change unless the switch is on, the system's page ids are known and a state file and
     a backup folder outside the repository exist."""
     env = os.environ if env is None else env
@@ -776,7 +864,8 @@ def run(manifest, policy, client, apply=False, env=None, now=None, report=None, 
         return {"mode": "refused", "reason": "manifest_invalid"}
     if not isinstance(policy, dict) or not policy.get("protected") or not policy.get("creative"):
         return {"mode": "refused", "reason": "policy_missing"}
-    held = system_ids(env)
+    listed = policy_ids(policy)
+    held = set() if listed is None else system_ids(env) | listed  # an unreadable list is no list
     folder = (env.get("NOTION_FIXER_BACKUP_DIR") or "").strip()
     state_path = (env.get("NOTION_FIXER_STATE") or "").strip()
     if not state_path:
@@ -796,16 +885,21 @@ def run(manifest, policy, client, apply=False, env=None, now=None, report=None, 
         os.close(lock)
         return {"mode": "refused", "reason": "another_run_holds_the_lock"}
     try:
-        return _run(manifest, policy, client, apply, now, report, held, folder, state_path, fill_seconds)
+        return _run(manifest, policy, client, apply, now, report, held, folder, state_path, fill_seconds,
+                    time.monotonic() + run_seconds)
     except Damaged:
         return {"mode": "refused", "reason": "state_damaged"}
     finally:
         os.close(lock)
 
 
-def _run(manifest, policy, client, apply, now, report, held, folder, state_path, fill_seconds) -> dict:
+def _run(manifest, policy, client, apply, now, report, held, folder, state_path, fill_seconds, end) -> dict:
     today = now.astimezone(CT).strftime("%Y-%m-%d")
     state = load_state(state_path)
+    known_system = bool(held)
+    report_page = _id(policy.get("report_page"))
+    restored = list(state.get("restored") or [])
+    held = held | set(restored) | ({report_page} if report_page else set())
     never = {_id(k) for name in ("protected", "creative") for k in policy.get(name) or {}} | held
     done_today = int(state.get("changed") or 0) if state.get("day") == today else 0
     recs = {_id(k): v for k, v in manifest["pages"].items() if isinstance(v, dict)}
@@ -825,12 +919,14 @@ def _run(manifest, policy, client, apply, now, report, held, folder, state_path,
     for case, _ in found:
         count(by_case, case)
     inspected = passed_over = 0
+    fixed, waiting, told = [], {}, state.get("told") or ""
 
     def keep() -> None:
-        save_state(state_path, {"day": today, "changed": done_today, "skipped": remembered, "links": known})
+        save_state(state_path, {"day": today, "changed": done_today, "skipped": remembered, "links": known,
+                                "restored": restored, "told": told})
 
     for case, ids in found:
-        if inspected >= INSPECT_MAX or (apply and done_today >= MAX_PER_DAY):
+        if inspected >= INSPECT_MAX or time.monotonic() >= end or (apply and done_today >= MAX_PER_DAY):
             break
         mark = _mark(case, ids, recs)
         if mark in remembered:
@@ -858,6 +954,7 @@ def _run(manifest, policy, client, apply, now, report, held, folder, state_path,
             continue
         if plan["action"] in FOR_JIM:
             count(for_jim, plan["action"])
+            waiting[plan["pages"][0]] = _name(plan)
             if report is not None:
                 report.append({"case": case, "pages": plan["pages"], "for_jim": plan["action"], "jim_yes": ""})
             continue
@@ -870,16 +967,38 @@ def _run(manifest, policy, client, apply, now, report, held, folder, state_path,
             if report is not None:
                 report.append({"case": case, "pages": plan["pages"], "would": plan["action"]})
             continue
+        writer = getattr(client, "writer", None)
+        if writer is not None:
+            try:
+                writer.call("GET", f"/pages/{plan['pages'][0]}")
+            except NotionError:
+                count(skipped, "edit_login_cannot_reach")  # not remembered: Jim may connect the page later
+                continue
         backup = _backup(folder, plan)
         try:
             outcome = _change(client, plan)
         except Exception as error:  # noqa: BLE001 - one page fails alone; the saved copy stays
             outcome = f"failed_{type(error).__name__}"
         count(changed, outcome)
+        if plan.get("made"):  # the copy also names the subpages, so a restore can find them
+            with open(backup, "w", encoding="utf-8") as out:
+                json.dump(_saved(plan), out)
+        if outcome in ("split", "titled", "relinked", "unlinked"):
+            fixed.append(_name(plan))
+        elif outcome != "page_changed_while_staging":
+            waiting[plan["pages"][0]] = f"check {_name(plan)} ({outcome})"
         done_today += cost
         keep()
         if report is not None:
             report.append({"case": case, "pages": plan["pages"], "done": outcome, "backup": backup})
+    mark = _digest("|".join(sorted(waiting))) if waiting else ""
+    report_failed = False
+    if apply and report_page and (fixed or (waiting and mark != told)):
+        try:
+            _tell(client, report_page, today, fixed, list(waiting.values()))
+            told = mark
+        except NotionError:
+            report_failed = True
     keep()
     return {
         "mode": "apply" if apply else "preview",
@@ -894,7 +1013,8 @@ def _run(manifest, policy, client, apply, now, report, held, folder, state_path,
         "per_day_at_most": MAX_PER_DAY,
         "skipped": skipped,
         "links_by_address": links,
-        "system_ids": "known" if held else "missing: a preview may list a system page; apply is refused",
+        "report_failed": report_failed,
+        "system_ids": "known" if known_system else "missing: a preview may list a system page; apply is refused",
         "notion_calls": getattr(client, "calls", 0),
         "saved_copy_holds": SAVED_COPY,
     }
@@ -915,6 +1035,7 @@ def vault(envfile: str) -> dict:
     found = {row["key"].rsplit("/", 1)[-1]: row.get("value") for row in json.loads(done.stdout)}
     out = {k: v for k, v in found.items() if k.startswith("LIFEOS_NOTION_") and isinstance(v, str)}
     out["NOTION_TOKEN"] = found.get("NOTION_SCAN_TOKEN_1") or ""
+    out["NOTION_WRITE_TOKEN"] = found.get("NOTION_READONLY_TOKEN") or ""  # despite its name it can edit
     return out
 
 
@@ -922,14 +1043,21 @@ def main(argv=None, env=None, stdout=None) -> int:
     env = dict(os.environ if env is None else env)
     out = stdout or sys.stdout
     parser = argparse.ArgumentParser(prog="notion-fixer")
-    parser.add_argument("--manifest", required=True, help="the nightly scan's saved manifest")
-    parser.add_argument("--policy", required=True, help="the scan's policy file (protected and creative pages)")
+    parser.add_argument("--manifest", help="the nightly scan's saved manifest")
+    parser.add_argument("--policy", help="the scan's policy file (protected, creative and system pages)")
+    parser.add_argument("--nightly", action="store_true", help=f"change pages only when {SWITCH}=on, else preview")
+    parser.add_argument("--backup-dir", help="folder for saved copies (default NOTION_FIXER_BACKUP_DIR)")
+    parser.add_argument("--restore", metavar="SAVED_COPY", help="put one page back from its saved copy")
     parser.add_argument("--state", help="the fixer's own state file (default NOTION_FIXER_STATE)")
     parser.add_argument("--apply", action="store_true", help=f"change pages; also needs {SWITCH}=on")
     parser.add_argument("--report", help="write page ids and outcomes to this new file (mode 0600)")
     parser.add_argument("--vault", help="read the scan token and system ids from this Bitwarden access file")
     parser.add_argument("--fill-seconds", type=float, default=900.0, help="time to read pages for web links")
     args = parser.parse_args(argv)
+    if not args.restore and not (args.manifest and args.policy):
+        parser.error("--manifest and --policy are needed")
+    if args.backup_dir:
+        env["NOTION_FIXER_BACKUP_DIR"] = os.path.expanduser(args.backup_dir)
     if args.state:
         env["NOTION_FIXER_STATE"] = os.path.expanduser(args.state)
         os.makedirs(os.path.dirname(env["NOTION_FIXER_STATE"]) or ".", mode=0o700, exist_ok=True)
@@ -940,11 +1068,23 @@ def main(argv=None, env=None, stdout=None) -> int:
     try:
         if args.vault:
             env.update(vault(args.vault))
-        if not (env.get("NOTION_TOKEN") or "").strip():
+        token = (env.get("NOTION_TOKEN") or "").strip()
+        if not token:
             raise NotionError("token_missing")
-        with open(args.manifest, encoding="utf-8") as m, open(args.policy, encoding="utf-8") as p:
-            manifest, policy = json.load(m), json.load(p)
-        summary = run(manifest, policy, Client(env["NOTION_TOKEN"].strip()), args.apply, env, report=report, fill_seconds=args.fill_seconds)
+        apply = args.apply or (args.nightly and (env.get(SWITCH) or "").strip().lower() == "on")
+        write = (env.get("NOTION_WRITE_TOKEN") or "").strip()
+        if args.vault and (apply or args.restore) and not write:
+            raise NotionError("write_token_missing")
+        client = Routed(Client(token), Client(write)) if write else Client(token)
+        if args.restore:
+            state_path = (env.get("NOTION_FIXER_STATE") or "").strip()
+            if not state_path:
+                raise NotionError("state_path_missing")
+            summary = restore(os.path.expanduser(args.restore), client, state_path)
+        else:
+            with open(args.manifest, encoding="utf-8") as m, open(args.policy, encoding="utf-8") as p:
+                manifest, policy = json.load(m), json.load(p)
+            summary = run(manifest, policy, client, apply, env, report=report, fill_seconds=args.fill_seconds)
     except (NotionError, OSError, ValueError) as error:
         summary = {"mode": "refused", "reason": str(error)[:40] if isinstance(error, NotionError) else type(error).__name__}
     if args.report and report is not None:

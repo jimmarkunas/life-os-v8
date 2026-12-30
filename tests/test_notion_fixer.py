@@ -244,5 +244,31 @@ class FixerTests(unittest.TestCase):
         self.assertEqual([b["child_page"]["title"] for b in kept if b["type"] == "child_page"], ["Two", "Two"])
 
 
+    def test_system_pages_come_from_the_policy_and_an_unreadable_list_refuses(self):
+        on = {fixer.SWITCH: "on", "NOTION_FIXER_BACKUP_DIR": self.backups}
+        manifest, policy, fake = world()
+        self.env.pop("LIFEOS_NOTION_IDS")
+        for listed in ({}, {"system": []}, {"system": {"not-an-id": "canon"}}):
+            self.assertEqual(self.run_fixer(fake, manifest, {**policy, **listed}, True, **on)["reason"], "system_ids_missing")
+        summary = self.run_fixer(fake, manifest, {**policy, "system": {ident(2): "a rule page"}}, True, **on)
+        self.assertEqual((summary["changed"], summary["system_ids"]), ({"unlinked": 1}, "known"))
+
+    def test_the_report_names_the_pages_and_a_restore_puts_a_split_back_for_good(self):
+        on = {fixer.SWITCH: "on", "NOTION_FIXER_BACKUP_DIR": self.backups}
+        manifest, policy, fake = world()
+        policy["report_page"] = ident(80)
+        fake.pages[ident(2)]["properties"] = {"Name": {"type": "title", "title": [text("Big page")]}}
+        before = [b["id"] for b in fake.kids[ident(2)]]
+        self.assertEqual(self.run_fixer(fake, manifest, policy, True, **on)["changed"], {"split": 1, "unlinked": 1})
+        self.assertIn("Big page", fake.kids[ident(80)][0]["paragraph"]["rich_text"][0]["plain_text"])
+        copy_of_big = next(f for f in os.listdir(self.backups) if f.startswith(ident(2)))
+        done = fixer.restore(os.path.join(self.backups, copy_of_big), fake, self.env["NOTION_FIXER_STATE"])
+        self.assertEqual(done["result"], "restored")
+        self.assertEqual([b["id"] for b in fake.kids[ident(2)]], before)
+        fake.writes.clear()
+        self.run_fixer(fake, manifest, policy, True, **on)
+        self.assertNotIn("POST", fake.writes)
+
+
 if __name__ == "__main__":
     unittest.main()

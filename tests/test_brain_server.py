@@ -2,6 +2,9 @@ import importlib.util
 import json
 import pathlib
 import sys
+import tempfile
+import threading
+import time
 import types
 import unittest
 from unittest import mock
@@ -179,3 +182,121 @@ class Server(unittest.TestCase):
         revoked_current = current_record("revoked-current", "Synthetic current", "middle-id")
         self.assertEqual(run(revoked_current, [("revoked-current", "revoked"),
                                                ("middle-id", "superseded")], facts), [])
+
+
+class Kept:
+    def __init__(self, folder, scope=("Personal",)):
+        self.folder, self.held = folder, frozenset(scope)
+
+    def scope(self, caller):
+        return self.held
+
+    def state_dir(self):
+        return self.folder
+
+    def today(self):
+        return "2027-03-10"
+
+
+class Lookups(unittest.TestCase):
+    def setUp(self):
+        self.host = Kept(tempfile.mkdtemp())
+        self.path = pathlib.Path(self.host.folder) / "lookups.jsonl"
+        self.row, self.page = "Personal/Person:" + "a1" * 8, "notion:" + "b2" * 16
+        for name, got in (("brain_map", {"status": "ok"}), ("brain_find", {"status": "ok", "rows": [{"id": self.row, "name": "Made Up"}] * 30})):
+            self.stub(server.graph, name, return_value=got)
+        passages = [{"ref": self.page, "title": "Secret title", "text": "secret words"}, {"ref": "memory:a secret question"}]
+        self.stub(server.text, "brain_search", return_value={"status": "partial", "passages": passages})
+        self.stub(server.text, "brain_read", return_value={"status": "ok", "ref": self.page, "title": "Secret title", "text": "secret words"})
+
+    def stub(self, where, name, **how):
+        patch = mock.patch.object(where, name, **how)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def call(self, op, caller="claude", **args):
+        try:
+            return server.run(op, {"_client": caller, **args}, {"host": self.host})
+        finally:
+            server._WAITING.join()  # the line is written by its own thread
+
+    def lines(self):
+        return [json.loads(x) for x in self.path.read_text().splitlines()]
+
+    def test_every_call_leaves_one_line_with_ids_and_no_words(self):
+        self.call("brain_map")
+        self.call("brain_find", query="secret query")
+        self.call("brain_search", question="a secret question")
+        self.call("brain_read", ref=self.page)
+        server.text.brain_read.side_effect = Refused("UNKNOWN_REF")
+        with self.assertRaises(Refused):
+            self.call("brain_read", "codex", ref=self.page)
+        got = self.lines()
+        self.assertEqual([sorted(x) for x in got], [["caller", "ms", "n", "op", "refs", "status", "t", "ws"]] * 4 + [["op", "status", "t"]])
+        self.assertEqual([x["op"] for x in got], ["brain_map", "brain_find", "brain_search", "brain_read", "brain_read"])
+        self.assertEqual([x["refs"] for x in got[:4]], [[], [self.row], [self.page, "memory"], [self.page]])
+        self.assertEqual([x["n"] for x in got[:4]], [1, 30, 2, 1])
+        self.assertEqual([x["status"] for x in got], ["ok", "ok", "partial", "ok", "UNKNOWN_REF"])
+        self.assertEqual((got[0]["caller"], got[3]["caller"], self.path.stat().st_mode & 0o777), ("claude", "claude", 0o600))
+        self.assertNotIn("secret", self.path.read_text().casefold())
+        self.assertNotIn("Made Up", self.path.read_text())
+        server.graph.brain_find.return_value = {"status": "ok", "rows": [{"id": f"Personal/Task:{n:016x}"} for n in range(30)]}
+        self.call("brain_find", query="q")
+        self.assertEqual(len(self.lines()[-1]["refs"]), 20)
+
+    def test_only_the_newest_lines_are_kept(self):
+        self.path.write_text("".join(json.dumps({"t": str(n)}) + "\n" for n in range(5000)))
+        self.call("brain_map")
+        got = self.lines()
+        self.assertLessEqual(len(got), 5000)
+        self.assertEqual((got[-1]["op"], got[-2]["t"]), ("brain_map", "4999"))
+
+    def test_a_log_that_fails_changes_no_answer(self):
+        self.stub(Kept, "state_dir", side_effect=OSError("full"))
+        self.assertEqual(self.call("brain_map")["status"], "ok")
+        server.text.brain_read.side_effect = Refused("UNKNOWN_REF")
+        with self.assertRaisesRegex(Refused, "UNKNOWN_REF"):
+            self.call("brain_read", ref=self.page)
+
+    def test_refs_are_shown_only_to_who_holds_every_workspace_they_came_from(self):
+        server.graph.brain_find.return_value = {"status": "ok", "rows": [{"id": self.row, "ws": "Personal"}, {"id": "TGP/Person:" + "c3" * 8, "ws": "TGP"}]}
+        self.call("brain_find", query="q")
+
+        def shown():
+            return json.loads(self.call("brain_read", ref="lookups")["text"].splitlines()[-1])
+
+        self.assertEqual((shown()["op"], "refs" in shown(), "ws" in shown(), shown()["n"]), ("brain_find", False, False, 2))
+        self.host.held = frozenset({"Personal", "TGP"})
+        self.assertEqual(len(shown()["refs"]), 2)
+
+    def test_the_answer_does_not_wait_for_the_log(self):
+        hold, started = threading.Event(), threading.Event()
+
+        def slow(*_):
+            started.set()
+            hold.wait(5)
+
+        with mock.patch.object(server, "_append", side_effect=slow) as written:
+            began = time.monotonic()
+            for _ in range(server.LOG_QUEUE + 5):  # the writer is stuck: the queue fills and further lines are dropped
+                self.assertEqual(server.run("brain_map", {"_client": "claude"}, {"host": self.host})["status"], "ok")
+            self.assertLess(time.monotonic() - began, 2)
+            self.assertTrue(started.wait(2))
+            hold.set()
+            server._WAITING.join()
+        self.assertLessEqual(written.call_count, server.LOG_QUEUE + 1)
+
+    def test_only_jims_chat_reads_the_log_newest_first(self):
+        self.call("brain_map", "codex")
+        self.call("brain_find", query="q")
+        got = self.call("brain_read", ref="lookups")
+        shown = [json.loads(x) for x in got["text"].splitlines()]
+        self.assertEqual([x["op"] for x in shown], ["brain_find", "brain_map"])
+        self.assertEqual((got["part"], got["parts"], got["ref"]), (1, 1, "lookups"))
+        for caller in ("codex", "mac-claude-code", "claude-code-web", "duet", "muse", "openclaw"):
+            with self.assertRaisesRegex(Refused, "UNKNOWN_REF"):
+                self.call("brain_read", caller, ref="lookups")
+        self.host.held = frozenset({"Bytalos"})
+        with self.assertRaisesRegex(Refused, "UNKNOWN_REF"):
+            self.call("brain_read", ref="lookups")
+        server.text.brain_read.assert_not_called()

@@ -27,7 +27,7 @@ def para(s, kind="paragraph"):
 class Host:
     def __init__(self, folder):
         self.folder, self.calls, self.grants = folder, [], {"pat": {"Personal"}, "bea": {"Personal", "Bytalos"}}
-        self.history = []
+        self.history, self.parents = [], {}  # id -> Notion's parent; else the top of the workspace
         cells = [["Ref", "What", "Workspace", "Use"], [f"notion:{GUIDE}", "kite guide", "Personal", "text"],
                  [f"notion:{OLD}", "old notes", "Personal", "out"], ["drive:file1", "kite file", "Bytalos", "text"],
                  ["jira:project KITE", "kite tickets", "Bytalos", "text"], [f"notiondb:{DB}", "kite log", "Personal", "text"],
@@ -62,7 +62,10 @@ class Host:
         if part[0] == "search":
             return {"results": [{"id": LIST, "properties": {"t": {"type": "title", "title": rich(SOURCES_TITLE)}}}]}
         if part[0] == "pages":
-            return {"id": part[1], "last_edited_time": "2027-03-01", "properties": {"t": {"type": "title", "title": rich("Kite guide")}}}
+            return {"id": part[1], "last_edited_time": "2027-03-01", "properties": {"t": {"type": "title", "title": rich("Kite guide")}},
+                    "parent": self.parents.get(part[1], {"type": "workspace"})}
+        if part[0] in ("blocks", "databases") and len(part) == 2:
+            return {"parent": self.parents[part[1]]}
         if part[0] == "data_sources" and len(part) == 2:
             return {"properties": {"Name": {}, "Note": {}}}  # no shape load.py knows: the row's workspace holds
         if part[0] == "data_sources":
@@ -238,6 +241,77 @@ class Text(unittest.TestCase):
         self.assertEqual(text._owner(parents, {"c"}, "c", held), ("v8", "Bytalos", "text"))
         held.listed["notiondb:d"] = ("Personal", "out")  # the table form of a listed id counts too
         self.assertEqual(text._owner(parents, set(), "c", held)[0], "out")
+
+    def v7_page(self, ident, parent, said=None):
+        """A page (or, without text, a block) as V7's section file holds it."""
+        with sqlite3.connect(self.host.sections()) as db:
+            db.execute("INSERT OR REPLACE INTO node VALUES (?, 'page', ?, 0, '')", (ident, parent))
+            if said:
+                db.execute("INSERT INTO page VALUES (?, '2027-02-01', 1)", (ident,))
+                n = db.execute("SELECT max(id) + 1 FROM passage").fetchone()[0]
+                db.execute("INSERT INTO passage VALUES (?, ?, ?)", (n, ident, text._small(self.host.embed(said, False))))
+                db.execute("INSERT INTO words (rowid, title, heading, text) VALUES (?, 'Sheet', 'Wind', ?)", (n, said))
+
+    def reindex(self):
+        with mock.patch("brain.sources.SOURCES_MARK", MARK), mock.patch.object(load, "workspaces", rule, create=True):
+            return text.index(self.host)
+
+    def test_no_page_below_an_out_page_is_found_or_read_also_two_levels_down_and_when_v7_holds_it(self):
+        one, block, two, three = "c" * 32, "d" * 32, "e" * 32, "f" * 32
+        self.v7_page(one, "page_id:" + OLD, "Made-up answer one: a kite needs rope.")
+        self.v7_page(block, "page_id:" + one)  # a column or toggle between the two pages
+        self.v7_page(two, "block_id:" + block, "Made-up answer two: a kite needs rope.")
+        for listed in ((), (two,)):  # the second time the lower page has a row of its own as well
+            self.host.list([*self.host.cells, *([f"notion:{i}", "sheet", "Personal", "text"] for i in listed)])
+            self.host.blocks[two] = [para("Made-up answer two: a kite needs rope."), {"id": three, "type": "child_page", "child_page": {"title": "Deeper"}}]
+            self.host.blocks[three] = [para("Made-up answer three: a kite needs rope.")]
+            self.host.calls.clear()
+            self.reindex()
+            self.assertNotIn("answer", str(text.brain_search(self.host, "pat", "a kite needs rope")))
+            self.assertFalse([c for c in self.host.calls if f"blocks/{two}" in str(c) or three in str(c)])
+            for ref in (one, two, three):
+                with self.assertRaisesRegex(Refused, "UNKNOWN_REF"):
+                    text.brain_read(self.host, "pat", f"notion:{ref}")
+
+    def test_a_listed_page_below_an_out_page_that_v7_does_not_know_is_asked_of_notion(self):
+        one, block, two, kid = "c" * 32, "d" * 32, "e" * 32, "f" * 32
+        self.host.list([*self.host.cells, [f"notion:{two}", "sheet", "Personal", "text"]])
+        self.host.parents = {two: {"type": "block_id", "block_id": block}, block: {"type": "page_id", "page_id": one},
+                             one: {"type": "page_id", "page_id": OLD}}  # fmt: skip
+        self.host.blocks[two] = [para("Made-up answer: a kite needs rope."), {"id": kid, "type": "child_page", "child_page": {"title": "Deeper"}}]
+        self.v7_page(kid, "page_id:" + two, "Made-up answer below: a kite needs rope.")
+
+        def shut_out():
+            self.assertNotIn("answer", str(text.brain_search(self.host, "pat", "a kite needs rope")))
+            for ref in (two, kid):
+                with self.assertRaisesRegex(Refused, "UNKNOWN_REF"):
+                    text.brain_read(self.host, "pat", f"notion:{ref}")
+
+        self.host.calls.clear()
+        self.assertEqual(self.reindex()["status"], "ok")
+        self.assertFalse([c for c in self.host.calls if f"blocks/{two}/children" in str(c)])
+        self.assertEqual(self.host.calls.count(f"pages/{two}"), 1)
+        self.host.calls.clear()
+        shut_out()
+        self.assertFalse(self.host.calls)  # brain_read uses what the refresh stored
+        self.host.parents[one] = {"type": "workspace"}  # moved out from below the out page
+        self.reindex()
+        self.assertEqual(text.brain_read(self.host, "pat", f"notion:{two}")["status"], "ok")
+        del self.host.parents[block]  # a step of the chain cannot be read
+        self.assertEqual(self.reindex()["status"], "partial")
+        shut_out()
+
+    def test_the_source_list_page_is_never_a_search_result_and_is_still_read_as_the_list(self):
+        self.v7_page(LIST, "", "Made-up list: a kite needs a test page.")
+        self.host.blocks[GUIDE] = [*self.host.blocks[GUIDE], {"id": LIST, "type": "child_page", "child_page": {"title": SOURCES_TITLE}}]
+        self.host.blocks[LIST] = [*self.host.blocks[LIST], para("Made-up rule: a kite needs a test page.")]
+        with sqlite3.connect(f"{self.host.folder}/text.sqlite") as db:
+            db.execute("DELETE FROM doc")  # read everything again
+        self.assertEqual(self.reindex()["status"], "ok")
+        with mock.patch("brain.sources.SOURCES_MARK", MARK):
+            got = text.brain_search(self.host, "pat", "a kite needs a test page", limit=20)["passages"]
+        self.assertNotIn(f"notion:{LIST}", [p["ref"] for p in got])
+        self.assertNotIn("Made-up list", str(got))
 
     def test_his_listed_documents_keep_their_share_when_other_pages_score_higher(self):
         with sqlite3.connect(self.host.sections()) as db:

@@ -1,14 +1,36 @@
-"""The four tools as the gateway calls them: one entry, one set of refusals, answers that fit one reply."""
+"""The four tools as the gateway calls them: one entry, one set of refusals, answers that fit one reply.
+
+Each call leaves one line in `lookups.jsonl` in host.state_dir(), so that a test can see what an assistant looked up:
+time, caller, operation, ids returned or opened, their workspaces and number, status and milliseconds; never a word of the
+question or the answer. A refused or failed call leaves only time, operation and status. A thread of its own writes the
+file, so an answer never waits for it. Only LOOKUP_READERS get it back, as brain_read "lookups", newest first, and a
+line's ids only when they hold every workspace those came from."""
 
 import json
+import os
+import queue
+import re
 import threading
+import time
+from datetime import datetime, timezone
 
 from brain import graph, text
-from brain.contract import CODES, TOOLS, Host, Refused
+from brain.contract import CODES, LOOKUP_READERS, TOOLS, WORKSPACES, Host, Refused
 
 MAX_REPLY = 60_000  # characters of one answer; a client cuts longer ones, and a cut answer looks whole
 INDEX_SECONDS = 4 * 3600
 STATE = {}  # "host", set by wire()
+LOG, LOG_LINES, LOG_KEPT, LOG_REFS = "lookups.jsonl", 5000, 4500, 20  # over LOG_LINES, the newest LOG_KEPT stay
+_DAY = r"(?:\d{4}-\d{2}-\d{2}|today(?:[+-]\d{1,3})?)"
+# The only shapes of a ref that are written: what else a caller sends, as the question in "memory:<what>", may hold words.
+_ID = re.compile(
+    r"(?:notion|notiondb):[0-9a-f]{32}|jira:[A-Z][A-Z0-9]{0,9}-\d{1,7}|drive:(?=[\w-]*\d)[\w-]{20,80}|saturn|goals|lookups"
+    rf"|calendar:{_DAY}(?:\.\.{_DAY})?|(?:Personal|Bytalos|TGP)/[A-Za-z]{{1,20}}:[0-9a-f]{{16}}",
+    re.ASCII,
+)
+_KINDS = ("notion", "notiondb", "drive", "jira", "calendar", "memory", "history")
+LOG_QUEUE = 500  # lines that wait for the writer; a further one is dropped
+_WAITING, _LINES = queue.Queue(LOG_QUEUE), {}  # _LINES: path of a log -> the lines it holds
 
 
 def wire(host: Host, state=STATE, loop=True):
@@ -28,7 +50,20 @@ def _index(host, state):
 
 
 def run(op, args, state=STATE):
-    """One call. `_client` is who the gateway says is calling; without it nothing is read."""
+    """One call, and its line in the lookup log."""
+    started, answer, status = time.monotonic(), None, "SOURCE_UNAVAILABLE"
+    try:
+        answer = _run(op, args, state)
+        return answer
+    except Refused as refusal:
+        status = refusal.reason
+        raise
+    finally:
+        _log(state.get("host"), op, args, answer, status, started)
+
+
+def _run(op, args, state):
+    """`_client` is who the gateway says is calling; without it nothing is read."""
     given = dict(args)
     caller, host = given.pop("_client", None), state.get("host")
     if op not in TOOLS or not caller:
@@ -44,6 +79,8 @@ def run(op, args, state=STATE):
         if op == "brain_search":
             found = text.brain_search(host, caller, given["question"], given.get("workspace"), given.get("limit"))
             return fit(found, "passages")
+        if str(given["ref"]).strip() == "lookups":
+            return _lookups(host, caller, given.get("part"))
         return text.brain_read(host, caller, given["ref"], given.get("part"))
     except Refused as refusal:
         if refusal.reason in CODES:
@@ -51,6 +88,114 @@ def run(op, args, state=STATE):
         raise Refused("SOURCE_UNAVAILABLE") from None
     except Exception:  # noqa: BLE001  its text may hold a name
         raise Refused("SOURCE_UNAVAILABLE") from None
+
+
+def _kept(ref):
+    ref = str(ref).strip()
+    kind, _, ident = ref.partition(":")
+    if kind in ("notion", "notiondb"):
+        ref = f"{kind}:{ident.replace('-', '')}"
+    if _ID.fullmatch(ref):
+        return ref
+    return kind if kind in _KINDS else "other"
+
+
+def _log(host, op, args, answer, status, started):
+    """The line of one call, left for the writer: nothing is waited for, and a log that fails changes no answer."""
+    try:
+        if host is None or op not in TOOLS:
+            return
+        line = {"t": datetime.now(timezone.utc).isoformat(timespec="milliseconds"), "op": op}
+        if answer is None:  # refused or failed: no ref at all, not the one that was asked for
+            line["status"] = status
+        else:
+            if op in ("brain_find", "brain_search"):
+                rows = answer.get("rows" if op == "brain_find" else "passages") or []
+                found, n = [(r.get("id" if op == "brain_find" else "ref"), r.get("ws")) for r in rows], len(rows)
+            else:
+                found, n = [(answer["ref"], answer.get("ws"))] if op == "brain_read" else [], 1
+            refs, spaces = {}, set()
+            for ref, ws in found:
+                kept = _kept(ref) if ref else None
+                if kept and (kept in refs or len(refs) < LOG_REFS):
+                    refs[kept] = None
+                    spaces |= set(WORKSPACES) if ws is None else {w for w in ws.split("+") if w}
+            line |= {
+                "caller": re.sub(r"[^A-Za-z0-9_.:-]", "_", str(args.get("_client") or ""))[:64],
+                "refs": list(refs),
+                "ws": sorted(spaces),
+                "n": n,
+                "status": answer["status"],
+                "ms": round((time.monotonic() - started) * 1000),
+            }
+        _WAITING.put_nowait((host, json.dumps(line, separators=(",", ":"))))
+    except Exception:  # noqa: BLE001  a full queue too: the line is dropped
+        return
+
+
+def _write():
+    while True:
+        host, line = _WAITING.get()
+        try:
+            _append(os.path.join(host.state_dir(), LOG), line)
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            _WAITING.task_done()
+
+
+threading.Thread(target=_write, name="brain-lookups", daemon=True).start()
+
+
+def _private(path, flags):
+    return os.open(path, flags, 0o600)
+
+
+def _append(path, line):
+    """Only the writer calls this."""
+    if path not in _LINES:
+        _LINES[path] = len(_read(path))
+    with open(path, "a", encoding="utf-8", opener=_private) as out:
+        out.write(line + "\n")
+    _LINES[path] += 1
+    if _LINES[path] > LOG_LINES:
+        kept = _read(path)[-LOG_KEPT:]
+        with open(f"{path}.new", "w", encoding="utf-8", opener=_private) as out:
+            out.writelines(f"{x}\n" for x in kept)
+        os.replace(f"{path}.new", path)
+        _LINES[path] = len(kept)
+
+
+def _read(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as held:
+            return held.read().splitlines()
+    except FileNotFoundError:
+        return []
+
+
+def _lookups(host, caller, part):
+    """The log as brain_read gives it. To anyone else "lookups" is as unknown as any other hidden ref."""
+    held = host.scope(caller) if caller in LOOKUP_READERS else ()
+    if "Personal" not in held:
+        raise Refused("UNKNOWN_REF")
+    parts = [""]
+    for text_line in reversed(_read(os.path.join(host.state_dir(), LOG))):
+        try:
+            entry = json.loads(text_line)
+            if not set(entry.pop("ws", WORKSPACES)) <= set(held):
+                entry.pop("refs", None)
+        except (ValueError, TypeError, AttributeError):
+            continue  # a line cut off while it was written
+        line = json.dumps(entry, separators=(",", ":"))
+        if parts[-1] and len(parts[-1]) + len(line) + 1 > text.READ:
+            parts.append("")
+        parts[-1] += line + "\n"
+    part = max(1, int(part or 1))
+    if part > len(parts):
+        raise Refused("BAD_QUERY")
+    return {"status": "ok", "ref": "lookups", "ws": "Personal", "source": "lookups", "title": "Brain lookups",
+            "edited": host.today(), "text": parts[part - 1], "part": part, "parts": len(parts)}  # fmt: skip
 
 
 def fit(answer, field):

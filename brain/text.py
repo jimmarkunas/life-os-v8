@@ -312,23 +312,26 @@ def _live(host, listed, parents):
     return chains, unread
 
 
-def _blocked(listed, chains):
-    """The listed pages that the last chain read shows below an out page. One without a chain is not hidden for that."""
+def _blocked(listed, chains, unreadable):
+    """The listed pages that the last chain read shows below an out page, or whose stored chain cannot be read. One
+    without a stored chain is not hidden for that."""
     out = _out_ids(listed)
-    return {r for r in _pages_listed(listed) if out & set(chains.get(r, ()))}
+    return {r for r in _pages_listed(listed) if r in unreadable or out & set(chains.get(r, ()))}
 
 
 def _chains(db):
-    """The stored chains. One that cannot be read counts as none for its page only."""
-    out = {}
+    """-> ({ref: its stored chain}, {refs whose stored chain cannot be read})."""
+    out, unreadable = {}, set()
     for ref, stored in db.execute("SELECT ref, chain FROM above"):
         try:
             chain = json.loads(stored)
         except (TypeError, ValueError):
-            continue
+            chain = None
         if isinstance(chain, list) and all(isinstance(ident, str) for ident in chain):
             out[ref] = chain
-    return out
+        else:
+            unreadable.add(ref)
+    return out, unreadable
 
 
 def failure(error):
@@ -371,7 +374,7 @@ def _held(host):
         rows = db.execute("SELECT ref, ws, kids FROM doc").fetchall()
         chains = _chains(db)
     kids = {r: json.loads(k or "[]") for r, _, k in rows}
-    return types.SimpleNamespace(listed=listed, docs={r: ws for r, ws, _ in rows}, shut=_shut(listed, kids, blocked=_blocked(listed, chains)))
+    return types.SimpleNamespace(listed=listed, docs={r: ws for r, ws, _ in rows}, shut=_shut(listed, kids, blocked=_blocked(listed, *chains)))
 
 
 def _v7_rows(host, db):
@@ -527,7 +530,7 @@ def index(host):
             db.executemany("INSERT OR REPLACE INTO listed VALUES (?, ?, ?, ?)", [(r["ref"], r["ws"], r["use"], r["what"]) for r in rows])
             db.executemany("INSERT OR REPLACE INTO above VALUES (?, ?)", [(r, json.dumps(c)) for r, c in fresh.items()])
             db.execute("DELETE FROM above WHERE ref NOT IN (SELECT ref FROM listed)")
-        blocked = _blocked(listed, _chains(db))  # by the last chain read of each, this time's or an older one
+        blocked = _blocked(listed, *_chains(db))  # by the last chain read of each, this time's or an older one
         for n, row in enumerate(rows, 1):
             name = f"source list row {n}"
             if row["ref"] in unread:

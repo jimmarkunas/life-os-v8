@@ -33,7 +33,8 @@ PIECE, DEPTH, NEST, SHORT, DAYS, PAGES = 2000, 3, 8, 192, 92, 100
 SPLIT, NAV, SECTIONS, LEVELS = "reconstruction/v1", "Source navigation:", 64, 3  # a split page: its block, its pointer line
 RECENT, PROVED = 7, 40  # days that brain_read "recent" covers; entries it reads live, newest first
 CHECKED = "A reviewed Career Evidence record exists for this employer. Open it, and take its facts over this passage."
-_CAREER = re.compile(r"\b(?:resume|portfolio|cv|career|candidate experience)\b", re.IGNORECASE)  # in a list row's What
+# a list row's What that names a career document; "career" or "portfolio" alone may head goals or a review
+_CAREER = re.compile(r"\b(?:resume|cv|candidate experience|career (?:highlights|history|evidence))\b|^portfolio(?:,|$)", re.IGNORECASE)
 _JOINED = re.compile(r"\s*[—–/,]\s*|\s+-\s+|\s+and\s+")
 _GENERAL = graph._WIDE | {"the", "and", "inc", "ltd", "llc", "plc", "company", "client", "clients", "agency", "consulting",
             "services", "digital", "media", "marketing", "health", "healthcare", "research", "development", "design",

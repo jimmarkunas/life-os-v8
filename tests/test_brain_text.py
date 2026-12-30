@@ -224,7 +224,9 @@ class Text(unittest.TestCase):
         self.change("UPDATE passage SET text = 'Employer or client: Kite Works Ltd\nStatus: Reviewed' WHERE ref = ?", f"notion:{ROW}")
         self.change("UPDATE passage SET text = 'At Kite Works two people launch a kite.' WHERE ref = ?", f"notion:{GUIDE}")
         search = lambda: {p["ref"]: p for p in text.brain_search(self.host, "pat", "kite works")["passages"]}
-        self.assertNotIn("checked", search()[f"notion:{GUIDE}"])  # its list row does not call it career history
+        for what in ("kite guide", "career goals", "portfolio review"):  # none of them names a career document
+            self.change(f"UPDATE listed SET what = '{what}' WHERE ref = ?", f"notion:{GUIDE}")
+            self.assertNotIn("checked", search()[f"notion:{GUIDE}"])
         self.change("UPDATE listed SET what = 'kite resume' WHERE ref = ?", f"notion:{GUIDE}")
         found = search()
         self.assertEqual([r["ref"] for r in found[f"notion:{GUIDE}"]["checked"]["refs"]], [f"notion:{ROW}"])

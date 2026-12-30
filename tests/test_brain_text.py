@@ -235,6 +235,7 @@ class Text(unittest.TestCase):
         with mock.patch("brain.sources.SOURCES_MARK", MARK), mock.patch.object(load, "workspaces", rule, create=True):
             got = text.index(self.host)
         self.assertEqual((got["could_not_read"], f"notion:{KID}" in self.held(), f"notion:{GUIDE}" in self.held()), (["source list row 1"], False, True))
+        self.assertEqual(got["failure"], "notion")
 
     def test_v8_decides_before_v7_mark_and_an_out_above_still_wins(self):
         parents, held = {"c": "d", "d": ""}, mock.Mock(listed={"notion:c": ("Bytalos", "text")}, docs={}, shut=set())
@@ -295,11 +296,43 @@ class Text(unittest.TestCase):
         shut_out()
         self.assertFalse(self.host.calls)  # brain_read uses what the refresh stored
         self.host.parents[one] = {"type": "workspace"}  # moved out from below the out page
-        self.reindex()
-        self.assertEqual(text.brain_read(self.host, "pat", f"notion:{two}")["status"], "ok")
-        del self.host.parents[block]  # a step of the chain cannot be read
+        del self.host.parents[block]  # a step of the chain cannot be read: what is known to be out stays out
         self.assertEqual(self.reindex()["status"], "partial")
         shut_out()
+        self.host.parents[block] = {"type": "page_id", "page_id": one}
+        self.host.parents[one] = {"type": "workspace"}
+        self.reindex()
+        self.assertEqual(text.brain_read(self.host, "pat", f"notion:{two}")["status"], "ok")
+        del self.host.parents[block]  # unreadable now: the last known result holds
+        self.assertEqual(self.reindex()["status"], "partial")
+        self.assertEqual(text.brain_read(self.host, "pat", f"notion:{two}")["status"], "ok")
+        self.assertIn(f"notion:{two}", self.held())
+        self.host.list([*self.host.cells, [f"notion:{two}", "sheet", "Personal", "text"], [f"notion:{one}", "box", "Personal", "out"]])
+        self.host.parents[block] = {"type": "page_id", "page_id": one}
+        self.reindex()
+        shut_out()
+
+    def test_one_page_below_the_top_that_cannot_be_checked_still_opens_and_out_stays_out(self):
+        rules, below = "c" * 32, BELOW
+        self.host.list([*self.host.cells, [f"notion:{rules}", "saturn", "Personal", "text"]])
+        self.host.parents[rules] = {"type": "block_id", "block_id": "d" * 32}  # that block cannot be read
+        self.host.blocks[rules] = [para("Weigh the wind first.")]
+        self.v7_page(rules, "", "Weigh the wind first.")
+
+        def opens():
+            self.assertEqual(text.brain_read(self.host, "pat", "saturn")["status"], "ok")
+            self.assertIn("Weigh the wind", str(text.brain_search(self.host, "pat", "weigh the wind first")))
+            self.assertNotIn("Test answer", str(text.brain_search(self.host, "pat", "a kite needs rain")))
+            for ref in (OLD, below):
+                with self.assertRaisesRegex(Refused, "UNKNOWN_REF"):
+                    text.brain_read(self.host, "pat", f"notion:{ref}")
+
+        self.assertEqual(self.reindex()["status"], "partial")  # never checked: what V7 and V8 hold decides
+        opens()
+        self.host.broken = {"search"}  # the source list cannot be read at all
+        with self.assertRaisesRegex(Refused, "SOURCE_UNAVAILABLE"):
+            self.reindex()
+        opens()
 
     def test_the_source_list_page_is_never_a_search_result_and_is_still_read_as_the_list(self):
         self.v7_page(LIST, "", "Made-up list: a kite needs a test page.")

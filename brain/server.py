@@ -19,6 +19,7 @@ from brain.contract import CODES, LOOKUP_READERS, TOOLS, WORKSPACES, Host, Refus
 
 MAX_REPLY = 60_000  # characters of one answer; a client cuts longer ones, and a cut answer looks whole
 INDEX_SECONDS = 4 * 3600
+RETRY_SECONDS = (300, 900, 3600)  # after a failed or partial refresh: the first, the second, every later try
 STATE = {}  # "host", set by wire()
 LOG, LOG_LINES, LOG_KEPT, LOG_REFS = "lookups.jsonl", 5000, 4500, 20  # over LOG_LINES, the newest LOG_KEPT stay
 _DAY = r"(?:\d{4}-\d{2}-\d{2}|today(?:[+-]\d{1,3})?)"
@@ -34,20 +35,29 @@ _WAITING, _LINES = queue.Queue(LOG_QUEUE), {}  # _LINES: path of a log -> the li
 
 
 def wire(host: Host, state=STATE, loop=True):
-    """Start the tools. The text index is brought up to date now and then every four hours, in a thread of its own."""
+    """Start the tools. The text index is brought up to date now and then every four hours, in a thread of its own; after a
+    refresh that failed, or was partial, it is tried again sooner."""
     state["host"], state["stop"] = host, threading.Event()
     if loop:
         threading.Thread(target=_index, args=(host, state), name="brain-index", daemon=True).start()
 
 
 def _index(host, state):
+    tries, since = 0, INDEX_SECONDS  # `since`: seconds since the gateway's own work ran
     while not state["stop"].is_set():
         try:
             state["index"] = text.index(host)
-        except Exception:  # noqa: BLE001  what is held stays; brain_map says how old it is
-            state["index"] = {"status": "SOURCE_UNAVAILABLE"}
-        getattr(host, "after_index", lambda: None)()  # the gateway's own work on the same pass
-        state["stop"].wait(INDEX_SECONDS)
+        except Exception as error:  # noqa: BLE001  what is held stays; brain_map says how old it is
+            state["index"] = {"status": "SOURCE_UNAVAILABLE", "failure": text.failure(error)}
+        if since >= INDEX_SECONDS:  # once a normal pass, not at every retry
+            getattr(host, "after_index", lambda: None)()
+            since = 0
+        if state["index"].get("status") == "ok":
+            tries, wait = 0, INDEX_SECONDS
+        else:
+            tries, wait = tries + 1, min(RETRY_SECONDS[min(tries, len(RETRY_SECONDS) - 1)], INDEX_SECONDS - since)
+        state["stop"].wait(wait)
+        since += wait
 
 
 def run(op, args, state=STATE):
@@ -74,7 +84,7 @@ def _run(op, args, state):
     try:
         if op == "brain_map":
             index = state.get("index") or {"status": "NOT_LOADED"}  # no counts: they span every workspace
-            return {**graph.brain_map(host, caller), "text_index": {k: index[k] for k in ("status", "as_of") if k in index}}
+            return {**graph.brain_map(host, caller), "text_index": {k: index[k] for k in ("status", "as_of", "failure") if k in index}}
         if op == "brain_find":
             return fit(graph.brain_find(host, caller, given["query"]), "rows")
         if op == "brain_search":

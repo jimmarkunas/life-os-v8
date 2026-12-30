@@ -47,7 +47,8 @@ CREATE TABLE IF NOT EXISTS doc (ref TEXT PRIMARY KEY, src TEXT, ws TEXT, title T
 CREATE TABLE IF NOT EXISTS passage (id INTEGER PRIMARY KEY, ref TEXT, ws TEXT, title TEXT, heading TEXT, text TEXT,
   edited TEXT, vector BLOB, section INTEGER, part INTEGER);
 CREATE INDEX IF NOT EXISTS passage_ref ON passage (ref);
-CREATE TABLE IF NOT EXISTS clear (ref TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS above (ref TEXT PRIMARY KEY, chain TEXT);
+DROP TABLE IF EXISTS clear;
 """
 
 
@@ -270,39 +271,67 @@ def _under(listed, parents, ref):
 _ABOVE = {"page_id": "pages", "block_id": "blocks", "database_id": "databases", "data_source_id": "data_sources"}
 
 
-def _above(host, ident, memo):
-    """The ids above a page by Notion now, up to the top of the workspace; raises when a step cannot be read."""
-    chain, kind = [], "page_id"
+def _above(host, ident, memo, chain):
+    """Adds to `chain` the ids above a page by Notion now, up to the top of the workspace; raises at a step it cannot read."""
+    kind = "page_id"
     for _ in range(30):
         if ident not in memo:
             memo[ident] = host.notion(f"{_ABOVE[kind]}/{ident}")["parent"]
         parent = memo[ident]
         kind = parent["type"]
         if kind == "workspace":
-            return chain
+            return
         ident = parent[kind].replace("-", "")
         chain.append(ident)
     raise ValueError("chain")
 
 
+def _pages_listed(listed):
+    return [r for r, (_, use) in listed.items() if r.startswith("notion:") and use not in ("out", "people")]
+
+
+def _out_ids(listed):
+    return {r.partition(":")[2] for r, (_, use) in listed.items() if use == "out"}
+
+
 def _live(host, listed, parents):
-    """-> (the listed pages with no out page above them, those whose chain cannot be read), by Notion's parents now."""
-    out = {r.partition(":")[2] for r, (_, use) in listed.items() if use == "out"}
-    clear, unread, memo = set(), set(), {}
-    for ref in _blocked(listed, ()):
+    """Reads Notion's parents of the listed pages -> ({ref: the ids above it}, {ref: why it could not be read}). A chain
+    that breaks off is kept only where what was read already shows an out page."""
+    chains, unread, memo, out = {}, {}, {}, _out_ids(listed)
+    for ref in _pages_listed(listed):
         if _under(listed, parents, ref):
             continue
+        chain = []
         try:
-            if not out & set(_above(host, ref.partition(":")[2], memo)):
-                clear.add(ref)
-        except Exception:  # noqa: BLE001
-            unread.add(ref)
-    return clear, unread
+            _above(host, ref.partition(":")[2], memo, chain)
+            chains[ref] = chain
+        except Exception as error:  # noqa: BLE001
+            unread[ref] = failure(error)
+            if out & set(chain):
+                chains[ref] = chain
+    return chains, unread
 
 
-def _blocked(listed, clear):
-    """The listed pages that are not known to have no out page above them: none of them is served."""
-    return {r for r, (_, use) in listed.items() if r.startswith("notion:") and use not in ("out", "people") and r not in clear}
+def _blocked(listed, chains):
+    """The listed pages that the last chain read shows below an out page. One without a chain is not hidden for that."""
+    out = _out_ids(listed)
+    return {r for r in _pages_listed(listed) if out & set(chains.get(r, ()))}
+
+
+def _chains(db):
+    return {r: json.loads(c) for r, c in db.execute("SELECT ref, chain FROM above")}
+
+
+def failure(error):
+    """A fixed word for why a refresh failed; never anything of the error's own text."""
+    refused = isinstance(error, Refused)
+    while error:
+        if re.search(r"NOTION_HTTP_429|NOTION_RATE_LIMITED|HTTP Error 429", str(error)):
+            return "rate_limited"
+        if isinstance(error, sqlite3.Error):
+            return "database"
+        error = error.__context__
+    return "source_list" if refused else "notion"
 
 
 def _parents(db):
@@ -331,9 +360,9 @@ def _held(host):
     with _own(host) as db:
         listed = {r: (ws, use) for r, ws, use in db.execute("SELECT ref, ws, use FROM listed")}
         rows = db.execute("SELECT ref, ws, kids FROM doc").fetchall()
-        clear = {r for (r,) in db.execute("SELECT ref FROM clear")}
+        chains = _chains(db)
     kids = {r: json.loads(k or "[]") for r, _, k in rows}
-    return types.SimpleNamespace(listed=listed, docs={r: ws for r, ws, _ in rows}, shut=_shut(listed, kids, blocked=_blocked(listed, clear)))
+    return types.SimpleNamespace(listed=listed, docs={r: ws for r, ws, _ in rows}, shut=_shut(listed, kids, blocked=_blocked(listed, chains)))
 
 
 def _v7_rows(host, db):
@@ -470,7 +499,7 @@ def _source(host, db, row, listed, parents, rules):
 def index(host):
     """Indexes every source list row whose Use is load or text. An out row is never read; what was held of a row that
     turned out, of a page below an out page, or of a row that left the list, is deleted, also when its source fails.
-    -> {"status", "documents", "removed", "could_not_read", "as_of"}"""
+    -> {"status", "documents", "removed", "could_not_read", "as_of", "failure"?}"""
     table, rules = sources.read(host)
     spaces = {w.casefold(): w for w in WORKSPACES}
     rows = [{"ref": _norm(r["ref"]), "what": r["what"], "use": r["use"], "ws": spaces.get(r["workspace"].strip().casefold(), "")}
@@ -481,34 +510,38 @@ def index(host):
             parents = _parents(v7)
     except sqlite3.Error:  # no section file: only what is below by V8's own reading is known
         parents = {}
-    clear, unread = _live(host, listed, parents)  # once per listed page per refresh; brain_read uses what is stored
-    blocked = _blocked(listed, clear)
+    fresh, unread = _live(host, listed, parents)  # once per listed page per refresh; brain_read uses what is stored
+    why = set()
     with _own(host) as db:
         with db:
             db.execute("DELETE FROM listed")
             db.executemany("INSERT OR REPLACE INTO listed VALUES (?, ?, ?, ?)", [(r["ref"], r["ws"], r["use"], r["what"]) for r in rows])
-            db.execute("DELETE FROM clear")
-            db.executemany("INSERT INTO clear VALUES (?)", [(r,) for r in clear])
+            db.executemany("INSERT OR REPLACE INTO above VALUES (?, ?)", [(r, json.dumps(c)) for r, c in fresh.items()])
+            db.execute("DELETE FROM above WHERE ref NOT IN (SELECT ref FROM listed)")
+        blocked = _blocked(listed, _chains(db))  # by the last chain read of each, this time's or an older one
         for n, row in enumerate(rows, 1):
-            if row["ref"] in unread:  # not served, and what was held stays for when the chain can be read again
-                failed.append(f"source list row {n}")
-                held |= {r for (r,) in db.execute("SELECT ref FROM doc WHERE src = ?", (row["ref"],))}
-                continue
+            name = f"source list row {n}"
+            if row["ref"] in unread:
+                failed.append(name)
+                why.add(unread[row["ref"]])
             if row["use"] not in ("load", "text") or not row["ws"] or row["ref"] in blocked:
                 continue
             try:
                 held |= _source(host, db, row, listed, parents, rules)
-            except Exception:  # noqa: BLE001 - a source that fails keeps what it held and is named, with no value of it
-                failed.append(f"source list row {n}")
+            except Exception as error:  # noqa: BLE001 - a source that fails keeps what it held and is named, with no value of it
+                failed += [] if name in failed else [name]
+                kind = failure(error)  # "notion" says nothing true of a file or a ticket that failed
+                why |= {kind} if kind != "notion" or row["ref"].startswith("notion") else set()
                 held |= {r for (r,) in db.execute("SELECT ref FROM doc WHERE src = ?", (row["ref"],))}
         kids = {r: json.loads(k or "[]") for r, k in db.execute("SELECT ref, kids FROM doc")}
-        shut = _shut(listed, kids, parents, blocked - unread)
+        shut = _shut(listed, kids, parents, blocked)
         gone = [r for r in kids if r not in held or r in shut]
         with db:
             db.executemany("DELETE FROM passage WHERE ref = ?", [(r,) for r in gone])
             db.executemany("DELETE FROM doc WHERE ref = ?", [(r,) for r in gone])
+    named = next((k for k in ("rate_limited", "database", "notion", "source_list") if k in why), None)
     return {"status": "partial" if failed else "ok", "documents": len(held - set(gone)), "removed": len(gone),
-            "could_not_read": failed, "as_of": _now()}  # fmt: skip
+            "could_not_read": failed, "as_of": _now(), **({"failure": named} if named else {})}  # fmt: skip
 
 
 # ---------------------------------------------------------------------------------------------- brain_search

@@ -94,6 +94,33 @@ def children(jira, keys):
     return search(jira, f"parent in ({', '.join(keys)}) ORDER BY key ASC") if keys else []
 
 
+def project_epics(jira, project):
+    """The epics that are not goals. `lane` is set only when the epic carries exactly one lane-<word> label."""
+    out = []
+    for e in search(jira, f"project = {project} AND issuetype = Epic ORDER BY key ASC", "labels,status"):
+        labels = e["fields"].get("labels") or []
+        if not any(name.startswith("goals-") for name in labels):
+            lanes = [name[5:].lower() for name in labels if name.startswith("lane-")]
+            done = ((e["fields"].get("status") or {}).get("statusCategory") or {}).get("key") == "done"
+            out.append({"key": e["key"], "lane": lanes[0] if len(lanes) == 1 else None, "done": done})
+    return out
+
+
+def parents_of(jira, project, goals):
+    """{goal key: the epics whose tasks count for it}: the quarter epic and the project epics of its lane, which is
+    the first word of the goal's name."""
+    out = {g["key"]: {g["key"]} for g in goals}
+    for epic in project_epics(jira, project) if goals else []:
+        goal = next((g for g in goals if epic["lane"] == first_word(g["name"])), None)
+        if goal:
+            out[goal["key"]].add(epic["key"])
+    return out
+
+
+def tasks_under(jira, parents):
+    return {i["key"]: state(i) for i in children(jira, sorted(set().union(*parents.values())))}
+
+
 def state(issue):
     f = issue.get("fields") or {}
     kind = f.get("issuetype") or {}
@@ -238,12 +265,13 @@ def approve(folder, jira, project, year, n, words, caller, now):
     if now.date() > last:
         raise Refused("quarter_over")
     found = epics(jira, project, year, n)
-    under = [(i["key"], state(i)) for i in children(jira, [g["key"] for g in found])]
+    parents = parents_of(jira, project, found)
+    under = tasks_under(jira, parents).items()
     goals = [
         {
             "key": g["key"],
             "name": g["name"],
-            "tasks": [k for k, s in under if s["parent"] == g["key"] and counted(s, first, last)],
+            "tasks": [k for k, s in under if s["parent"] in parents[g["key"]] and counted(s, first, last)],
         }
         for g in found
     ]
@@ -278,10 +306,11 @@ def live(jira, project, year, n):
     """No saved list: count what is under each goal now, as V7 does."""
     first, last = bounds(year, n)
     found = epics(jira, project, year, n)
-    under = [state(i) for i in children(jira, [g["key"] for g in found])]
+    parents = parents_of(jira, project, found)
+    under = tasks_under(jira, parents).values()
     rows = []
     for g in found:
-        mine = [s for s in under if s["parent"] == g["key"] and counted(s, first, last)]
+        mine = [s for s in under if s["parent"] in parents[g["key"]] and counted(s, first, last)]
         rows.append(row(g["key"], g["name"], sum(s["done"] for s in mine), len(mine), "No list"))
     return rows
 
@@ -300,10 +329,11 @@ def judge(done, total, last_done, today, first, last):
 
 def score(jira, project, year, n, record, today):
     """Done / all from the saved list. A task that left for a later quarter's goal is not done here; a cancelled or
-    deleted one stays in `all` and is counted as dropped; tasks put under a goal later are counted apart."""
+    deleted one stays in `all` and is counted as dropped. A task not on the list, under the goal or its lane's project
+    epics, counts in done and in all once it is finished inside the quarter."""
     first, last = bounds(year, n)
-    keys = [g["key"] for g in record["goals"]]
-    now = {i["key"]: state(i) for i in children(jira, keys)}
+    parents = parents_of(jira, project, record["goals"])
+    now = tasks_under(jira, parents)
     later = {e["key"] for step in (1, 2, 3) for e in epics(jira, project, *after(year, n, step))}
     listed = {task for g in record["goals"] for task in g["tasks"]}
     rows = []
@@ -325,13 +355,15 @@ def score(jira, project, year, n, record, today):
                 last_done = max(last_done or first, date.fromisoformat(s["resolved"]))
             else:
                 still_open.append(task)
-        added = sum(
-            1
+        added = [
+            date.fromisoformat(s["resolved"])
             for key, s in now.items()
-            if s and s["parent"] == goal["key"] and key not in listed and counted(s, first, last)
-        )
-        status = judge(done, len(goal["tasks"]), last_done, today, first, last)
-        rows.append(row(goal["key"], goal["name"], done, len(goal["tasks"]), status, dropped, added, still_open))
+            if s and key not in listed and s["parent"] in parents[goal["key"]] and s["task"] and done_in(s, first, last)
+        ]
+        done, total = done + len(added), len(goal["tasks"]) + len(added)
+        last_done = max([*added, *([last_done] if last_done else [])], default=None)
+        status = judge(done, total, last_done, today, first, last)
+        rows.append(row(goal["key"], goal["name"], done, total, status, dropped, len(added), still_open))
     return rows
 
 
@@ -351,7 +383,10 @@ def figures(folder, jira, project, year, n, today):
     return rows
 
 
-def unattached(jira, project, keys):
+def unattached(jira, project, year, n, keys):
+    """Open tasks under no goal of this quarter or the next, and under no project epic with a lane."""
+    keys = set(keys) | {e["key"] for e in epics(jira, project, *after(year, n))}
+    keys |= {e["key"] for e in project_epics(jira, project) if e["lane"]}
     found = search(jira, f"project = {project} AND issuetype != Epic AND statusCategory != Done", "parent,issuetype")
     return sum(s["task"] and s["parent"] not in keys for s in map(state, found))
 
@@ -365,7 +400,9 @@ def self_check(jira, project, year, n):
     return [
         f"Duplicate goals: {len(names) - len(set(names))}",
         f"Goals without a measure (no description): {sum(not g['described'] for g in found)}",
-        f"Open tasks without a goal: {unattached(jira, project, {g['key'] for g in found})}",
+        f"Open tasks without a goal: {unattached(jira, project, year, n, {g['key'] for g in found})}",
+        f"Open project epics with no lane or more than one: "
+        f"{sum(not e['done'] and not e['lane'] for e in project_epics(jira, project))}",
     ]
 
 
@@ -376,8 +413,8 @@ def review(jira, project, year, n, rows, results, saved=None):
     if results:
         coming = after(year, n)
         next_goals = saved["goals"] if saved else epics(jira, project, *coming)
-        keys = [g["key"] for g in next_goals]
-        under = {i["key"]: state(i) for i in children(jira, keys + [r["key"] for r in rows])}
+        parents = parents_of(jira, project, next_goals)
+        under = tasks_under(jira, {**parents_of(jira, project, rows), **parents})
         named = lambda key: f"{key} {under[key]['title']}".strip() if key in under else key
         out += [f"Q{n} {year} results"]
         out += [f"- {r['name']}: {r['done']} / {r['all']}, {r['dropped']} dropped, {r['added']} added" for r in rows]
@@ -388,7 +425,7 @@ def review(jira, project, year, n, rows, results, saved=None):
         out += ["", f"{at} list (approved {saved['approved'][:10]})" if saved else f"Draft for {at} (not approved)"]
         for goal in next_goals:
             out += [f"{goal['name']}:"]
-            drafted = (k for k, s in under.items() if s["parent"] == goal["key"] and s["task"] and not s["done"])
+            drafted = (k for k, s in under.items() if s["parent"] in parents[goal["key"]] and s["task"] and not s["done"])
             tasks = goal["tasks"] if saved else list(drafted)
             out += [f"- {named(k)}" for k in tasks] or ["- no tasks yet"]
         out += ["" if next_goals else "- no goals yet", ""]
@@ -437,9 +474,9 @@ def first_word(value):
 
 
 def assign(labels, rows, lanes={}):
-    """Each table row's goal: by the first word of its name (or of its set lane name), then the rest in order. Never
-    drops or adds a goal."""
-    if len(labels) != len(rows):
+    """Each table row's goal: by the first word of its name (or of its set lane name), then the rest in order; None
+    for a row left without one. Never drops or adds a goal, and never empties the table."""
+    if len(rows) > len(labels) or (labels and not rows):
         raise Refused("block_shape")
     left, out = list(rows), [None] * len(labels)
     for i, shown_name in enumerate(labels):
@@ -448,7 +485,7 @@ def assign(labels, rows, lanes={}):
         if match:
             left.remove(match)
             out[i] = match
-    return [found or left.pop(0) for found in out]
+    return [found or (left.pop(0) if left else None) for found in out]
 
 
 def blocks(notion, parent):
@@ -531,8 +568,8 @@ def person_in(heading):
 
 
 def paint(notion, block_id, year, n, rows, note, now, site, index=None, lanes=""):
-    """Rewrite the words of one callout in place. Blocks are never made, moved or removed; a block of another shape is
-    refused before the first write. With no review index the toggle is left as it is. A lane keeps the name it shows
+    """Rewrite the words of one callout in place. Blocks are never made or moved, and the only one removed is a table
+    row whose lane has no goal; a block of another shape is refused before the first write. With no review index the toggle is left as it is. A lane keeps the name it shows
     for the same goal; `lanes` ("KEY=name;KEY=name") names a goal's lane over that."""
     lanes = {k.strip(): v.strip() for k, _, v in (p.partition("=") for p in lanes.split(";")) if v.strip()}
     found = blocks(notion, block_id)
@@ -552,8 +589,12 @@ def paint(notion, block_id, year, n, rows, note, now, site, index=None, lanes=""
     title, changed = re.sub(r"Q[1-4] \d{4}", f"Q{n} {year}", text_of(heading)), []
     if title != text_of(heading):
         changed.append((heading, {heading["type"]: {"rich_text": [piece(title)]}}))
+    gone = []
     changed.append((stamped, {"paragraph": {"rich_text": [piece(stamp(now), color="gray")]}}))
     for line, shown_name, goal in zip(body, labels, assign(labels, rows, lanes)):
+        if not goal:
+            gone.append(line)
+            continue
         same = first_word(shown_name) == first_word(goal["name"])
         name = lanes.get(goal["key"]) or (shown_name if same else goal["name"])
         cells = [
@@ -574,7 +615,9 @@ def paint(notion, block_id, year, n, rows, note, now, site, index=None, lanes=""
             changed.append((inner[0], {"paragraph": {"rich_text": parts}}))
     for block, body_ in changed:
         notion("PATCH", f"/blocks/{block['id']}", body_)
-    return len(changed)
+    for line in gone:
+        notion("DELETE", f"/blocks/{line['id']}", None)
+    return len(changed) + len(gone)
 
 
 def note_for(loose, rows):
@@ -660,30 +703,43 @@ def publish(folder, jira, notion, fetch, environ, now, people=PEOPLE, once=None)
     today, out = now.date(), {}
     year, n = quarter(today)
     index = review_index(notion, (environ.get("GOALS_INDEX_PAGE") or "").strip())
-    for project in people:
-        rows = figures(folder, jira, project, year, n, today)
-        note = note_for(unattached(jira, project, {r["key"] for r in rows}), rows)
-        names = environ.get("GOALS_LANES") or ""
-        out[project] = paint(notion, callouts[project], year, n, rows, note, now, site, index, names)
-        person = person_in(blocks(notion, callouts[project])[0])
-        out[f"{project} review"] = (
-            review_pages(folder, jira, notion, once or notion, index, project, person, today) if index else "no_index"
-        )
-    return {**out, "block": "written"}
+    names, failed = environ.get("GOALS_LANES") or "", 0
+    for project in people:  # one person's refusal or failure never stops the other's
+        part = project
+        try:
+            rows = figures(folder, jira, project, year, n, today)
+            note = note_for(unattached(jira, project, year, n, {r["key"] for r in rows}), rows)
+            out[part] = paint(notion, callouts[project], year, n, rows, note, now, site, index, names)
+            part = f"{project} review"
+            person = person_in(blocks(notion, callouts[project])[0])
+            out[part] = (
+                review_pages(folder, jira, notion, once or notion, index, project, person, today) if index else "no_index"
+            )
+        except Exception as error:  # noqa: BLE001  a fixed code or the type only: its text may hold a name
+            out[part] = str(error) if isinstance(error, Refused) else type(error).__name__
+            failed += 1
+    return {**out, "block": "written" if not failed else "failed" if failed == len(people) else "partly"}
 
 
 def tick(folder, jira, notion, fetch, environ, now, once=None):
     """One pass: keep the lists approved earlier, close quarters that are over, and publish. -> fixed codes and counts
     only."""
-    today = now.date()
+    today, missed = now.date(), 0
     for project, year, n, cut in BEFORE:
         if name_of(project, year, n) not in load(folder):
-            goals, _ = rebuild(jira, project, year, n, cut)
-            if any(g["tasks"] for g in goals):
-                save(folder, project, year, n, goals, cut, "")
+            try:
+                goals, _ = rebuild(jira, project, year, n, cut)
+                if any(g["tasks"] for g in goals):
+                    save(folder, project, year, n, goals, cut, "")
+            except Exception:  # noqa: BLE001  counted below, tried again on the next pass
+                missed += 1
     for key, record in load(folder).items():
         project, at = key.split()
         year, n = int(at[:4]), int(at[-1])
         if "final" not in record and today > bounds(year, n)[1]:
-            figures(folder, jira, project, year, n, today)
-    return publish(folder, jira, notion, fetch, environ, now, once=once)
+            try:
+                figures(folder, jira, project, year, n, today)
+            except Exception:  # noqa: BLE001
+                missed += 1
+    out = publish(folder, jira, notion, fetch, environ, now, once=once)
+    return {**out, "not_done": missed} if missed else out

@@ -30,7 +30,7 @@ def issue(key, parent, done="", resolution=None):
 
 class Jira:
     def __init__(self, tasks, changes=None):
-        self.tasks, self.changes = {t["key"]: t for t in tasks}, changes or {}
+        self.tasks, self.changes, self.lanes = {t["key"]: t for t in tasks}, changes or {}, {}
         self.epics = {"goals-2026-q4": [("X-1", "Alpha Q4 2026")], "goals-2027-q1": [("X-2", "Alpha Q1 2027")]}
 
     def __call__(self, path, params):
@@ -41,6 +41,8 @@ class Jira:
         if "/issue/" in path:
             return self.tasks[path.split("/")[-1]]
         jql = params["jql"]
+        if "issuetype = Epic ORDER" in jql:
+            return {"issues": [{"key": k, "fields": {"labels": v}} for k, v in self.lanes.items()]}
         if "labels" in jql:
             name = jql.split('labels = "')[1].split('"')[0]
             return {"issues": [{"key": k, "fields": {"summary": s}} for k, s in self.epics.get(name, [])]}
@@ -54,19 +56,26 @@ RECORD = {"goals": [{"key": "X-1", "name": "Alpha", "tasks": ["X-10", "X-11", "X
 
 
 class Score(unittest.TestCase):
-    def test_moved_and_cancelled_stay_in_all_and_later_tasks_are_counted_apart(self):
+    def test_moved_and_cancelled_stay_in_all_and_later_tasks_count_once_finished(self):
         jira = Jira(
             [
                 issue("X-10", "X-1", "2026-11-01"),
                 issue("X-11", "X-2", "2027-01-02"),  # moved to the next quarter, then finished
                 issue("X-12", "X-1", "2026-11-01", "Won't Do"),
                 issue("X-13", "X-1"),
-                issue("X-14", "X-1"),  # put under the goal after approval
+                issue("X-14", "X-1"),  # put under the goal after approval, not finished
+                issue("X-15", "X-1", "2026-12-01"),  # the same, finished
+                issue("X-16", "X-7", "2026-12-01"),  # finished under a project epic of the goal's lane
+                issue("X-17", "X-7", "2026-12-01", "Won't Do"),
+                issue("X-18", "X-8", "2026-12-01"),  # two lanes: in none
             ]
         )
+        jira.lanes = {"X-7": ["lane-alpha"], "X-8": ["lane-alpha", "lane-beta"]}
         [row] = goals.score(jira, "X", 2026, 4, RECORD, date(2027, 1, 3))
-        self.assertEqual((row["done"], row["all"], row["dropped"], row["added"]), (1, 4, 1, 1))
+        self.assertEqual((row["done"], row["all"], row["dropped"], row["added"]), (3, 6, 1, 2))
         self.assertEqual(row["open"], ["X-11", "X-13"])
+        [counted] = goals.live(jira, "X", 2026, 4)
+        self.assertEqual((counted["done"], counted["all"]), (3, 5))
 
     def test_a_finished_quarter_never_changes(self):
         jira = Jira([issue("X-10", "X-1", "2026-11-01"), *(issue(f"X-{n}", "X-1") for n in (11, 12, 13))])
@@ -144,6 +153,24 @@ class Block(unittest.TestCase):
         self.assertEqual(lane("Gamma lane"), ("Alpha", link))  # a row matched to another goal
         for shown in ("Alpha", "Gamma lane"):
             self.assertEqual(lane(shown, "X-2=Other; X-1 = Alpha, set by hand")[0], "Alpha, set by hand")
+
+    def test_a_row_without_a_goal_is_removed_and_a_refused_person_does_not_stop_the_next(self):
+        page = Page()
+        page.kids["t"].append({**copy.deepcopy(page.kids["t"][1]), "id": "extra"})
+        self.paint(page)
+        self.assertEqual([(m, b) for m, b, _ in page.writes if m == "DELETE"], [("DELETE", "extra")])
+        page = Page()
+        page.kids["d"] = [*page.kids["c"][:4]]  # the first person's block has another shape
+        jira, environ = Jira([]), {"GOALS_BLOCK": "on", "GOALS_CALLOUTS": "Y=d,X=c", "JIRA_BASE_URL": "https://j.example"}
+
+        def notion(method, path, body):
+            return {"results": []} if path == "/search" else page(method, path, body)
+
+        with tempfile.TemporaryDirectory() as folder:
+            day = datetime(2026, 11, 2, 9, 0)
+            out = goals.publish(folder, jira, notion, lambda url: "", environ, day, people=("Y", "X"))
+        self.assertEqual((out["Y"], out["block"]), ("block_shape", "partly"))
+        self.assertTrue(out["X"])
 
     def test_another_shape_is_refused_before_any_write(self):
         page = Page()

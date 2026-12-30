@@ -83,6 +83,11 @@ READ_LINKS = (
 STATEMENTS = frozenset({READ_LOAD, READ_RECORDS, READ_LINKS})
 
 # ---------------------------------------------------------------------------------------------- the tools
+# How to answer when advising: in brain_map once, and as one line beside what brain_find and brain_search give.
+ADVISE = ("When you advise him, use his own framework for that kind of question first, found in his records, and state the "
+          "limits it sets. Finish every item you suggest: the record behind it with its date, how it connects to him, and a "
+          "first step. Say what the records leave open.")
+ADVISE_LINE = "Advising him? His framework and its limits first; each item with its dated record, its link to him and a first step."
 # name: (description for the assistant, {argument: (type, required)}). The gateway takes only "str" and "int".
 TOOLS = {
     "brain_map": (

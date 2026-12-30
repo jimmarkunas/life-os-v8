@@ -15,7 +15,7 @@ import time
 from datetime import datetime, timezone
 
 from brain import graph, text
-from brain.contract import CODES, LOOKUP_READERS, TOOLS, WORKSPACES, Host, Refused
+from brain.contract import ADVISE_LINE, CODES, LOOKUP_READERS, TOOLS, WORKSPACES, Host, Refused
 
 MAX_REPLY = 60_000  # characters of one answer; a client cuts longer ones, and a cut answer looks whole
 INDEX_SECONDS = 4 * 3600
@@ -86,10 +86,10 @@ def _run(op, args, state):
             index = state.get("index") or {"status": "NOT_LOADED"}  # no counts: they span every workspace
             return {**graph.brain_map(host, caller), "text_index": {k: index[k] for k in ("status", "as_of", "failure") if k in index}}
         if op == "brain_find":
-            return fit(graph.brain_find(host, caller, given["query"]), "rows")
+            return fit({**graph.brain_find(host, caller, given["query"]), "advise": ADVISE_LINE}, "rows")
         if op == "brain_search":
             found = text.brain_search(host, caller, given["question"], given.get("workspace"), given.get("limit"))
-            return fit(found, "passages")
+            return fit({**found, "advise": ADVISE_LINE}, "passages")
         if str(given["ref"]).strip() == "lookups":
             return _lookups(host, caller, given.get("part"))
         return text.brain_read(host, caller, given["ref"], given.get("part"))

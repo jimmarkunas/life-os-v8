@@ -62,6 +62,17 @@ class Release(unittest.TestCase):
             with mock.patch("builtins.print"):
                 self.assertEqual(r.verify("c", folder, {"bin/run": b"1"}), 1, plant)
 
+    def test_a_brain_import_the_release_does_not_hold_stops_it(self):
+        self.tree["brain/server.py"] = b"def f():\n    from lifeos import one, gone\n    from lifeos.two import thing\n"
+        with self.assertRaisesRegex(SystemExit, "brain_import_missing lifeos.gone$"):
+            r.release("c", self.open)
+
+    def test_every_import_of_the_real_brain_is_in_the_release(self):
+        _, files = r.base((r.ROOT / "gateway/base.txt").read_text())
+        held = dict.fromkeys([*files, *(p.relative_to(r.ROOT / r.OWN).as_posix() for p in (r.ROOT / r.OWN).rglob("*.py"))], b"")
+        held.update({f"vendor/brain/{p.name}": p.read_bytes() for p in (r.ROOT / "brain").glob("*.py")})
+        self.assertEqual(r.unmet(held), [])
+
     def test_the_real_list_is_well_formed(self):
         _, files = r.base((r.ROOT / "gateway/base.txt").read_text())
         self.assertIn("lifeos/buzz/mcp.py", files)

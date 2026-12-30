@@ -171,6 +171,7 @@ class Host(Readers):
         self._run, self._refused = gw.AuraArea(driver).run, refused
         self._embed, self._folder = graph_connected.Embedder(), (environ.get("STATE_DIRECTORY") or "").split(":")[0]
         self._honcho = memory_honcho.client_from_env(environ)
+        self._environ = environ
 
     def scope(self, caller):
         found = scope(caller)
@@ -186,6 +187,27 @@ class Host(Readers):
 
     def sections(self):
         return os.path.join(self._folder, "notion-search.db")
+
+    def after_index(self):
+        """The quarterly goals job (LOS8-24), in the brain's four-hour pass. Logs fixed codes and counts only."""
+        from lifeos.platform import goals
+
+        def write(method, path, body=None):
+            return self._notion.call(method, path, body)
+
+        def fetch(url):
+            with self._opener(url, timeout=20) as reply:
+                return reply.read(1_000_000).decode()
+
+        try:
+            out = goals.tick(
+                os.path.join(self._folder, "goals"), self.jira, write, fetch, self._environ, datetime.now(CT)
+            )
+        except goals.Refused as refusal:
+            out = {"refused": str(refusal)}
+        except Exception as error:  # noqa: BLE001  its text may hold a name
+            out = {"failed": type(error).__name__}
+        print("goals:", json.dumps(out), flush=True)
 
     def state_dir(self):
         path = os.path.join(self._folder, "brain")

@@ -1,0 +1,154 @@
+"""Quarterly goals with made-up goals only: the list is kept once, the score cannot be moved, one writer."""
+
+import copy
+import importlib.util
+import tempfile
+import unittest
+from datetime import date, datetime
+from pathlib import Path
+
+PATH = Path(__file__).parents[1] / "gateway/files/lifeos/platform/goals.py"
+spec = importlib.util.spec_from_file_location("goals", PATH)
+goals = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(goals)
+
+
+def issue(key, parent, done="", resolution=None):
+    return {
+        "key": key,
+        "fields": {
+            "parent": {"key": parent},
+            "status": {"statusCategory": {"key": "done" if done else "new"}},
+            "resolution": {"name": resolution or "Done"} if done else None,
+            "resolutiondate": done,
+            "labels": [],
+            "issuetype": {"name": "Task"},
+            "created": "2026-10-10T10:00:00.000-0500",
+        },
+    }
+
+
+class Jira:
+    def __init__(self, tasks, changes=None):
+        self.tasks, self.changes = {t["key"]: t for t in tasks}, changes or {}
+        self.epics = {"goals-2026-q4": [("X-1", "Alpha Q4 2026")], "goals-2027-q1": [("X-2", "Alpha Q1 2027")]}
+
+    def __call__(self, path, params):
+        if path.endswith("/status"):
+            return [{"id": "1", "statusCategory": {"key": "new"}}, {"id": "9", "statusCategory": {"key": "done"}}]
+        if path.endswith("/changelog"):
+            return {"values": self.changes.get(path.split("/")[-2], []), "isLast": True}
+        if "/issue/" in path:
+            return self.tasks[path.split("/")[-1]]
+        jql = params["jql"]
+        if "labels" in jql:
+            name = jql.split('labels = "')[1].split('"')[0]
+            return {"issues": [{"key": k, "fields": {"summary": s}} for k, s in self.epics.get(name, [])]}
+        if jql.startswith("parent in"):
+            keys = jql.split("(")[1].split(")")[0].split(", ")
+            return {"issues": [t for t in self.tasks.values() if t["fields"]["parent"]["key"] in keys]}
+        return {"issues": list(self.tasks.values())}
+
+
+RECORD = {"goals": [{"key": "X-1", "name": "Alpha", "tasks": ["X-10", "X-11", "X-12", "X-13"]}]}
+
+
+class Score(unittest.TestCase):
+    def test_moved_and_cancelled_stay_in_all_and_later_tasks_are_counted_apart(self):
+        jira = Jira(
+            [
+                issue("X-10", "X-1", "2026-11-01"),
+                issue("X-11", "X-2", "2027-01-02"),  # moved to the next quarter, then finished
+                issue("X-12", "X-1", "2026-11-01", "Won't Do"),
+                issue("X-13", "X-1"),
+                issue("X-14", "X-1"),  # put under the goal after approval
+            ]
+        )
+        [row] = goals.score(jira, "X", 2026, 4, RECORD, date(2027, 1, 3))
+        self.assertEqual((row["done"], row["all"], row["dropped"], row["added"]), (1, 4, 1, 1))
+        self.assertEqual(row["open"], ["X-11", "X-13"])
+
+    def test_a_finished_quarter_never_changes(self):
+        jira = Jira([issue("X-10", "X-1", "2026-11-01"), *(issue(f"X-{n}", "X-1") for n in (11, 12, 13))])
+        with tempfile.TemporaryDirectory() as folder:
+            goals.save(folder, "X", 2026, 4, RECORD["goals"], "2026-10-10", "approved")
+            first = goals.figures(folder, jira, "X", 2026, 4, date(2027, 1, 6))
+            jira.tasks["X-11"] = issue("X-11", "X-1", "2026-12-01")
+            self.assertEqual(goals.figures(folder, jira, "X", 2026, 4, date(2027, 2, 1)), first)
+            with self.assertRaises(goals.Refused):
+                goals.save(folder, "X", 2026, 4, [], "2027-02-01", "again")
+            self.assertEqual(Path(folder, goals.RECORD).stat().st_mode & 0o777, 0o600)
+
+    def test_rebuild_undoes_what_happened_after_the_moment(self):
+        later = "2026-12-29T16:46:00.000-0600"
+        jira = Jira(
+            [issue("X-10", "X-1", "2026-11-01"), issue("X-11", "X-2", "2026-12-31")],
+            {
+                "X-11": [
+                    {"created": later, "items": [{"field": "IssueParentAssociation", "fromString": "X-1"}]},
+                    {"created": later, "items": [{"field": "status", "from": "1"}]},
+                ]
+            },
+        )
+        found, then = goals.rebuild(jira, "X", 2026, 4, "2026-12-29T16:14:00-06:00")
+        self.assertEqual((found[0]["tasks"], then["X-1"]), (["X-10", "X-11"], [1, 2]))
+
+
+def block(kind, identity, content=""):
+    return {"id": identity, "type": kind, kind: {"rich_text": [goals.piece(content)]}}
+
+
+class Page:
+    def __init__(self):
+        line = {"id": "r", "type": "table_row", "table_row": {"cells": [[goals.piece("Alpha")], [], [], []]}}
+        self.kids = {
+            "c": [
+                block("heading_3", "h", "Quarterly Goals & Review · Q4 2026"),
+                block("paragraph", "s"),
+                {"id": "t", "type": "table"},
+                block("paragraph", "n"),
+                block("toggle", "g"),
+            ],
+            "t": [line, copy.deepcopy(line)],
+        }
+        self.writes = []
+
+    def __call__(self, method, path, body):
+        if method == "GET":
+            return {"results": self.kids[path.split("/")[2]]}
+        self.writes.append((method, path.split("/")[2], body))
+
+
+class Block(unittest.TestCase):
+    ROWS = [goals.row("X-1", "Alpha", 1, 4, "At risk")]
+
+    def paint(self, page):
+        return goals.paint(page, "c", 2027, 1, self.ROWS, "note", datetime(2027, 1, 7, 13, 5), "https://jira.example")
+
+    def test_only_words_change_and_nothing_is_made_or_removed(self):
+        page = Page()
+        self.paint(page)
+        self.assertEqual({(m, b) for m, b, _ in page.writes}, {("PATCH", b) for b in "hsrn"})
+        self.assertIn("Q1 2027", str(page.writes[0]))
+
+    def test_another_shape_is_refused_before_any_write(self):
+        page = Page()
+        page.kids["c"].pop()
+        with self.assertRaises(goals.Refused):
+            self.paint(page)
+        self.assertEqual(page.writes, [])
+
+    def test_off_by_default_and_refused_while_v7_writes(self):
+        jira, page = Jira([]), Page()
+        jira.epics = {}
+        with tempfile.TemporaryDirectory() as folder:
+            day = datetime(2026, 11, 2, 9, 0)
+            self.assertEqual(goals.tick(folder, jira, page, None, {}, day), {"block": "off"})
+            on = {"GOALS_BLOCK": "on"}
+            for fetch in (lambda url: "run accountability-goals --live", None):
+                self.assertEqual(goals.tick(folder, jira, page, fetch, on, day), {"block": "v7_still_writes"})
+        self.assertEqual(page.writes, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

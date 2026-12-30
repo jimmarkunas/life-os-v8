@@ -24,6 +24,7 @@ def _index(host, state):
             state["index"] = text.index(host)
         except Exception:  # noqa: BLE001  what is held stays; brain_map says how old it is
             state["index"] = {"status": "SOURCE_UNAVAILABLE"}
+        getattr(host, "after_index", lambda: None)()  # the gateway's own work on the same pass
         state["stop"].wait(INDEX_SECONDS)
 
 

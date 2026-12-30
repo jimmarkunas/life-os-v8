@@ -1,0 +1,62 @@
+{
+ "note": "NOT APPLIED and not part of a release. With Jim's yes, these rows go into mcp_access.json (tool_purpose, grants) and capability_catalog.json (capabilities). Until then goals_save is refused.",
+ "tool_purpose": {
+  "goals_save": "goals-record"
+ },
+ "grants": [
+  {
+   "id": "g-claude-chat-personal-goals_save",
+   "principal": "claude-chat",
+   "tenant": "personal",
+   "account": "buzz",
+   "tool": "goals_save",
+   "purpose": "goals-record",
+   "actions": [
+    "write"
+   ],
+   "credential_ref": "buzz-scoped-member-key",
+   "expires": "2027-12-31",
+   "revoked": false
+  },
+  {
+   "id": "g-chatgpt-chat-personal-goals_save",
+   "principal": "chatgpt-chat",
+   "tenant": "personal",
+   "account": "buzz",
+   "tool": "goals_save",
+   "purpose": "goals-record",
+   "actions": [
+    "write"
+   ],
+   "credential_ref": "buzz-scoped-member-key",
+   "expires": "2027-12-31",
+   "revoked": false
+  }
+ ],
+ "capabilities": [
+  {
+   "principal": "claude-chat",
+   "tool": "goals_save",
+   "action": "write",
+   "provider": "buzz",
+   "account_alias": null,
+   "host": "oracle-edge",
+   "source": "lifeos/platform/brain_host.py",
+   "as_of": "2026-12-30",
+   "max_age_days": 365,
+   "status": "working"
+  },
+  {
+   "principal": "chatgpt-chat",
+   "tool": "goals_save",
+   "action": "write",
+   "provider": "buzz",
+   "account_alias": null,
+   "host": "oracle-edge",
+   "source": "lifeos/platform/brain_host.py",
+   "as_of": "2026-12-30",
+   "max_age_days": 365,
+   "status": "working"
+  }
+ ]
+}

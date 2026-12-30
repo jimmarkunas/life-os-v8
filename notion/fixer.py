@@ -347,9 +347,16 @@ def _fresh(client: Client, pid: str, rec: dict, never: Holds) -> dict:
     if rec.get("edited") and str(page.get("last_edited_time") or "")[:30] != rec["edited"]:
         raise Skip("changed_since_scan")
     parent = page.get("parent") or {}
-    if parent.get("type") in ("data_source_id", "database_id") and {
-            _id(v) for k, v in parent.items() if k.endswith("_id") and isinstance(v, str)} & never.single:
-        raise Skip("protected_or_creative")  # a row of a system database
+    if never.single and parent.get("type") in ("data_source_id", "database_id"):  # a row
+        holders = [parent]
+        if parent.get("data_source_id"):  # the list may name the database that holds the data source
+            try:
+                source = client.call("GET", f"/data_sources/{_id(parent['data_source_id'])}") or {}
+            except NotionError:
+                raise Skip("parent_chain_incomplete") from None
+            holders.append(source.get("parent") or {})
+        if {_id(v) for h in holders for k, v in h.items() if k.endswith("_id") and isinstance(v, str)} & never.single:
+            raise Skip("protected_or_creative")  # a row of a system database
     _chain(client, page, never)
     return page
 
@@ -636,6 +643,17 @@ def replacement(gone_id: str, recs: dict) -> str:
     return found[0] if len(found) == 1 else ""
 
 
+def _is_live(client: Client, pid: str) -> bool:
+    """The scan's record of a replacement may be a day old: it must open now and not be in the trash."""
+    try:
+        page = client.call("GET", f"/pages/{pid}")
+    except NotionError as error:
+        if str(error) not in ("http_403", "http_404"):
+            raise
+        return False
+    return bool(page) and not page.get("in_trash") and not page.get("archived")
+
+
 def _lost_subpages(client: Client, trees: list) -> list:
     """The subpages among these blocks that cannot be opened now or are in the trash."""
     lost = []
@@ -687,7 +705,7 @@ def _relink(client: Client, pid: str, rec: dict, gone: set, recs: dict, never: s
             dead[target] = (page_title(live).strip(), "still in the Trash, can be restored")
     if not dead:
         raise Skip("target_not_in_trash")
-    to = {target: new for target in dead if (new := replacement(target, recs))}
+    to = {target: new for target in dead if (new := replacement(target, recs)) and _is_live(client, new)}
     hits, listed = [], {}
     for block, named, cards, previews in found:
         parts, mine = _parts(block), named & set(dead)
@@ -979,9 +997,12 @@ def _journal(state_path: str) -> dict:
 def _change(client: Client, plan: dict) -> str:
     pid = plan["pages"][0]
     if plan["action"] == "title_from_heading":
-        client.call("PATCH", f"/pages/{pid}", {"properties": {"title": {"title": [{"type": "text", "text": {"content": plan["title"]}}]}}}, tries=1)
-        if not _lost_subpages(client, plan["trees"]):
-            return "titled"
+        try:
+            client.call("PATCH", f"/pages/{pid}", {"properties": {"title": {"title": [{"type": "text", "text": {"content": plan["title"]}}]}}}, tries=1)
+            if not _lost_subpages(client, plan["trees"]):
+                return "titled"
+        except NotionError:
+            pass  # the reply may be lost after the title was set: put it back and look at the subpages
         old = next((p.get("title") for p in plan["page"].get("properties", {}).values() if p.get("type") == "title"), [])
         ok = _quiet(client, "PATCH", f"/pages/{pid}", {"properties": {"title": {"title": _rich(old)}}})
         return "put_back" if _bring_back(client, plan["trees"]) and ok else "put_back_unverified"

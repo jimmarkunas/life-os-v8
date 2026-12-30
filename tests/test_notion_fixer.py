@@ -72,7 +72,7 @@ class FakeNotion:
     def _do(self, method, parts, body):
         if parts[0] == "comments":
             return {"results": []}
-        if method == "GET" and parts[0] == "pages":
+        if method == "GET" and parts[0] in ("pages", "data_sources"):
             if parts[1] not in self.pages:
                 raise fixer.NotionError("http_404")
             return self.pages[parts[1]]
@@ -413,12 +413,22 @@ class LongBlockAndDeadLinkTests(unittest.TestCase):
         kept = next(row["links"] for row in report if "links" in row)
         self.assertEqual({(k["title"], k["state"].split(" (")[0]) for k in kept},
                          {("Old part", "still in the Trash, can be restored"), ("", "cannot be opened")})
+        manifest, policy, fake = world()
+        manifest["pages"][ident(2)]["chars"] = 0
+        fake.pages[ident(5)]["in_trash"] = True  # the replacement went to the trash after the scan
+        self.assertEqual(self.run_on(manifest, policy, fake)["for_jim"], {"for_jim_dead_link": 1})
+        self.assertEqual(fake.writes, [])
 
     def test_a_system_page_holds_itself_and_not_the_pages_below_it(self):
         manifest, policy, fake = world()
         policy["system"] = {ident(1): "the root page", ident(2): "a rule page"}
         self.assertEqual(self.run_on(manifest, policy, fake)["changed"], {"relinked": 1})  # below the root, not held
         self.assertEqual([fixer._text(b) for b in fake.kids[ident(2)]], ["One", "first", "Two", "second"])
+        fake.pages[ident(40)] = {"parent": {"type": "data_source_id", "data_source_id": ident(41)}}
+        fake.pages[ident(41)] = {"parent": {"type": "database_id", "database_id": ident(42)}}  # the listed database
+        with self.assertRaises(fixer.Skip) as held:
+            fixer._fresh(fake, ident(40), {}, fixer.Holds((), {ident(42)}))
+        self.assertEqual(held.exception.reason, "protected_or_creative")
 
     def test_a_subpage_lost_by_a_change_is_brought_back_and_the_change_undone(self):
         manifest, policy, fake = world()
@@ -439,6 +449,13 @@ class LongBlockAndDeadLinkTests(unittest.TestCase):
         self.assertFalse(fake.pages[ident(30)]["in_trash"])
         self.assertEqual(fixer._lines([{"block": b, "kids": []} for b in fake.kids[ident(4)]]),
                          fixer._lines([{"block": b, "kids": []} for b in before]))
+        fake.call, fake.writes, fake.drop = real, [], ("PATCH", 1)  # a title is set and the reply is lost
+        fake.pages[ident(30)]["in_trash"] = True
+        plan = {"action": "title_from_heading", "pages": [ident(4)], "page": {"properties": {}}, "title": "New",
+                "trees": [{"block": fake.kids[ident(4)][-1], "kids": []}]}
+        self.assertEqual(fixer._change(fake, plan), "put_back")
+        self.assertEqual(fixer.page_title(fake.pages[ident(4)]), "")
+        self.assertFalse(fake.pages[ident(30)]["in_trash"])
 
 
 def split_only():

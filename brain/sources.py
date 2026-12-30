@@ -52,6 +52,8 @@ def read(readers):
                 p.get("type") == "title" and _plain(p["title"]) == SOURCES_TITLE for p in page["properties"].values()
             )
             and hashlib.sha256(page["id"].replace("-", "").encode()).hexdigest()[:16] == SOURCES_MARK
+            and not page.get("archived")
+            and not page.get("in_trash")
         ]
         if len(pages) != 1:
             raise ValueError("page not proved")

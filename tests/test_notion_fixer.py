@@ -72,7 +72,7 @@ class FakeNotion:
     def _do(self, method, parts, body):
         if parts[0] == "comments":
             return {"results": []}
-        if method == "GET" and parts[0] == "pages":
+        if method == "GET" and parts[0] in ("pages", "data_sources"):
             if parts[1] not in self.pages:
                 raise fixer.NotionError("http_404")
             return self.pages[parts[1]]
@@ -107,6 +107,9 @@ class FakeNotion:
             self.pages[parts[1]].setdefault("properties", {})["Name"] = {"type": "title", "title": [
                 {**p, "plain_text": p["text"]["content"]} for p in body["properties"]["title"]["title"]]}
             return {}
+        if parts[0] == "pages" and body.get("in_trash") is False:
+            self.pages[parts[1]]["in_trash"] = False
+            return {}
         if parts[0] == "pages":  # a split's own new page trashed on put-back
             parent, n, _ = self._find(parts[1])
             del self.kids[parent][n]
@@ -118,6 +121,9 @@ class FakeNotion:
         return {}
 
 
+OLD = fixer._digest("old notes")  # the title key the scan would make
+
+
 def world():
     """A root page; a long page with two headings; a page linking to a trashed one."""
     root, big, gone, linker = (ident(n) for n in (1, 2, 3, 4))
@@ -127,8 +133,9 @@ def world():
     manifest = {"pages": {
         root: {**rec("", "k-root"), "parent": ["workspace", ""], "parent_page": ""},
         big: rec(root, "k-big", chars=40_000, chars_v=2),
-        gone: rec(root, "k-old", trashed=True),
+        gone: rec(root, OLD, trashed=True),
         linker: rec(root, "k-linker", links=[gone]),
+        ident(5): rec(root, OLD),
     }}
     page = lambda parent: {"last_edited_time": EDITED, "parent": parent}  # noqa: E731
     pages = {
@@ -136,6 +143,8 @@ def world():
         big: page({"type": "page_id", "page_id": root}),
         gone: {**page({"type": "page_id", "page_id": root}), "in_trash": True},
         linker: page({"type": "page_id", "page_id": root}),
+        ident(5): {**page({"type": "page_id", "page_id": root}),
+                   "properties": {"title": {"type": "title", "title": [text("Old  Notes")]}}},
     }
     mention = {"type": "mention", "mention": {"type": "page", "page": {"id": gone}}, "plain_text": "old notes"}
     kids = {
@@ -162,7 +171,7 @@ class FixerTests(unittest.TestCase):
         manifest, policy, fake = world()
         summary = self.run_fixer(fake, manifest, policy)
         self.assertEqual(summary["mode"], "preview")
-        self.assertEqual(summary["would_change"], {"split_at_headings": 1, "unlink": 1})
+        self.assertEqual(summary["would_change"], {"split_at_headings": 1, "relink": 1})
         self.assertEqual(fake.writes, [])
         out = json.dumps(summary)
         self.assertFalse([n for n in range(1, 100) if ident(n) in out])
@@ -205,13 +214,13 @@ class FixerTests(unittest.TestCase):
         original = fixer._lines([{"block": b, "kids": []} for b in fake.kids[ident(2)]])
         fake.mangle = True
         summary = self.run_fixer(fake, manifest, policy, True, **on)
-        self.assertEqual(summary["changed"], {"put_back": 1, "unlinked": 1})
+        self.assertEqual(summary["changed"], {"put_back": 1, "relinked": 1})
         self.assertEqual(fixer._lines([{"block": b, "kids": []} for b in fake.kids[ident(2)]]), original)
         self.assertEqual(len(os.listdir(self.backups)), 2)
         os.remove(self.env["NOTION_FIXER_STATE"])
         manifest, policy, fake = world()
         summary = self.run_fixer(fake, manifest, policy, True, **on)
-        self.assertEqual(summary["changed"], {"split": 1, "unlinked": 1})
+        self.assertEqual(summary["changed"], {"split": 1, "relinked": 1})
         self.assertEqual([b["child_page"]["title"] for b in fake.kids[ident(2)]], ["One", "Two"])
         state = Path(self.env["NOTION_FIXER_STATE"])
         state.write_text(json.dumps({**json.loads(state.read_text()), "changed": fixer.MAX_PER_DAY}))
@@ -270,7 +279,7 @@ class FixerTests(unittest.TestCase):
             self.assertEqual(self.run_fixer(fake, manifest, {**bare, **listed}, True, **on)["reason"], "system_ids_missing")
         self.assertEqual(fake.writes, [])
         summary = self.run_fixer(fake, manifest, {**bare, "system": {ident(2): "a rule page"}}, True, **on)
-        self.assertEqual((summary["changed"], summary["system_ids"]), ({"unlinked": 1}, "known"))
+        self.assertEqual((summary["changed"], summary["system_ids"]), ({"relinked": 1}, "known"))
 
     def test_the_report_names_the_pages_and_a_restore_puts_a_split_back_for_good(self):
         on = {fixer.SWITCH: "on", "NOTION_FIXER_BACKUP_DIR": self.backups}
@@ -278,7 +287,7 @@ class FixerTests(unittest.TestCase):
         policy["report_page"] = ident(80)
         fake.pages[ident(2)]["properties"] = {"Name": {"type": "title", "title": [text("Big page")]}}
         before = [b["id"] for b in fake.kids[ident(2)]]
-        self.assertEqual(self.run_fixer(fake, manifest, policy, True, **on)["changed"], {"split": 1, "unlinked": 1})
+        self.assertEqual(self.run_fixer(fake, manifest, policy, True, **on)["changed"], {"split": 1, "relinked": 1})
         self.assertIn("Big page", fake.kids[ident(80)][0]["paragraph"]["rich_text"][0]["plain_text"])
         copy_of_big = next(f for f in os.listdir(self.backups) if f.startswith(ident(2)))
         done = fixer.restore(os.path.join(self.backups, copy_of_big), fake, self.env["NOTION_FIXER_STATE"])
@@ -390,21 +399,81 @@ class LongBlockAndDeadLinkTests(unittest.TestCase):
         self.assertEqual(self.run_on(manifest, policy, fake)["changed"], {"split_put_back": 1})
         self.assertEqual([(b["id"], fixer._text(b)) for b in fake.kids[ident(2)]], before)
 
-    def test_a_dead_web_link_loses_only_its_link_and_a_bookmark_is_only_listed(self):
+    def test_a_dead_link_with_no_replacement_is_kept_and_listed_for_jim(self):
+        manifest, policy, fake = world()
+        del manifest["pages"][ident(5)]
+        manifest["pages"][ident(2)]["chars"] = 0
+        manifest["pages"][ident(6)] = {**manifest["pages"][ident(3)], "title_key": "k-none"}  # 404 when opened
+        fake.pages[ident(3)]["properties"] = {"Name": {"type": "title", "title": [text("Old part")]}}
+        for n, target in enumerate((ident(3), ident(6))):
+            linked = text("words")
+            linked["text"]["link"] = {"url": f"https://www.notion.so/{target}"}
+            fake.kids[ident(4)].append(block(21 + n, "paragraph", linked))
+        before = copy.deepcopy(fake.kids[ident(4)])
+        report = []
+        summary = fixer.run(manifest, policy, fake, True, self.env, report=report, fill_seconds=60)
+        self.assertEqual((fake.writes, fake.kids[ident(4)]), ([], before))
+        self.assertEqual(summary["for_jim"], {"for_jim_dead_link": 1})
+        kept = next(row["links"] for row in report if "links" in row)
+        self.assertEqual({(k["title"], k["state"].split(" (")[0]) for k in kept},
+                         {("Old part", "still in the Trash, can be restored"), ("", "cannot be opened")})
         manifest, policy, fake = world()
         manifest["pages"][ident(2)]["chars"] = 0
-        manifest["pages"][ident(4)]["links"] = []  # found by address alone
-        linked = text("old notes")
-        linked["text"]["link"] = {"url": f"https://www.notion.so/Old-{ident(3)}"}
-        card = {"id": ident(21), "type": "bookmark", "has_children": False,
-                "bookmark": {"url": f"https://www.notion.so/{ident(3)}"}}
-        fake.kids[ident(4)] = [block(20, "paragraph", text("see "), linked), card]
-        summary = self.run_on(manifest, policy, fake)
-        self.assertEqual((summary["changed"], summary["for_jim"]), ({"unlinked": 1}, {"for_jim_dead_link": 1}))
-        after = fake.kids[ident(4)]
-        self.assertEqual(fixer._text(after[0]), "see old notes")
-        self.assertFalse(any(p["text"].get("link") for p in after[0]["paragraph"]["rich_text"]))
-        self.assertEqual((after[1], fake.writes), (card, ["PATCH"]))
+        fake.pages[ident(5)]["in_trash"] = True  # the replacement went to the trash after the scan
+        self.assertEqual(self.run_on(manifest, policy, fake)["for_jim"], {"for_jim_dead_link": 1})
+        self.assertEqual(fake.writes, [])
+        renamed = {"properties": {"title": {"type": "title", "title": [text("Something else")]}}}
+        for since_the_scan in (renamed, {"parent": {"type": "page_id", "page_id": ident(2)}}):  # renamed, or moved
+            manifest, policy, fake = world()
+            manifest["pages"][ident(2)]["chars"] = 0
+            fake.pages[ident(5)].update(since_the_scan)
+            self.assertEqual(self.run_on(manifest, policy, fake)["for_jim"], {"for_jim_dead_link": 1})
+            self.assertEqual(fake.writes, [])
+        manifest, policy, fake = world()  # both under one block that the scan never traced to its page
+        manifest["pages"][ident(2)]["chars"] = 0
+        for n in (3, 5):
+            manifest["pages"][ident(n)].update(parent=["block_id", ident(50)], parent_page="")
+        fake.pages[ident(5)]["parent"] = {"type": "block_id", "block_id": ident(50)}
+        self.assertEqual(self.run_on(manifest, policy, fake)["for_jim"], {"for_jim_dead_link": 1})
+        self.assertEqual(fake.writes, [])
+
+    def test_a_system_page_holds_itself_and_not_the_pages_below_it(self):
+        manifest, policy, fake = world()
+        policy["system"] = {ident(1): "the root page", ident(2): "a rule page"}
+        self.assertEqual(self.run_on(manifest, policy, fake)["changed"], {"relinked": 1})  # below the root, not held
+        self.assertEqual([fixer._text(b) for b in fake.kids[ident(2)]], ["One", "first", "Two", "second"])
+        fake.pages[ident(40)] = {"parent": {"type": "data_source_id", "data_source_id": ident(41)}}
+        fake.pages[ident(41)] = {"parent": {"type": "database_id", "database_id": ident(42)}}  # the listed database
+        with self.assertRaises(fixer.Skip) as held:
+            fixer._fresh(fake, ident(40), {}, fixer.Holds((), {ident(42)}))
+        self.assertEqual(held.exception.reason, "protected_or_creative")
+
+    def test_a_subpage_lost_by_a_change_is_brought_back_and_the_change_undone(self):
+        manifest, policy, fake = world()
+        manifest["pages"][ident(2)]["chars"] = 0
+        fake.kids[ident(4)].append({"id": ident(30), "type": "child_page", "has_children": True,
+                                    "child_page": {"title": "Part"}})
+        fake.pages[ident(30)] = {"parent": {"type": "page_id", "page_id": ident(4)}}
+        before = copy.deepcopy(fake.kids[ident(4)])
+        real = fake.call
+
+        def trashes_the_part(method, path, body=None, tries=4):
+            if method == "PATCH" and path.startswith("/blocks/"):
+                fake.pages[ident(30)].setdefault("in_trash", True)
+            return real(method, path, body, tries)
+
+        fake.call = trashes_the_part
+        self.assertEqual(self.run_on(manifest, policy, fake)["changed"], {"put_back": 1})
+        self.assertFalse(fake.pages[ident(30)]["in_trash"])
+        self.assertEqual(fixer._lines([{"block": b, "kids": []} for b in fake.kids[ident(4)]]),
+                         fixer._lines([{"block": b, "kids": []} for b in before]))
+        fake.call, fake.writes, fake.drop = real, [], ("PATCH", 1)  # a title is set and the reply is lost
+        fake.pages[ident(30)]["in_trash"] = True
+        plan = {"action": "title_from_heading", "pages": [ident(4)], "page": {"properties": {}}, "title": "New",
+                "trees": [{"block": fake.kids[ident(4)][-1], "kids": []}]}
+        self.assertEqual(fixer._change(fake, plan), "put_back")
+        self.assertEqual(fixer.page_title(fake.pages[ident(4)]), "")
+        self.assertFalse(fake.pages[ident(30)]["in_trash"])
 
 
 def split_only():

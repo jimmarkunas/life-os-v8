@@ -25,7 +25,7 @@ LOG, LOG_LINES, LOG_KEPT, LOG_REFS = "lookups.jsonl", 5000, 4500, 20  # over LOG
 _DAY = r"(?:\d{4}-\d{2}-\d{2}|today(?:[+-]\d{1,3})?)"
 # The only shapes of a ref that are written: what else a caller sends, as the question in "memory:<what>", may hold words.
 _ID = re.compile(
-    r"(?:notion|notiondb):[0-9a-f]{32}|jira:[A-Z][A-Z0-9]{0,9}-\d{1,7}|drive:(?=[\w-]*\d)[\w-]{20,80}|saturn|goals|lookups"
+    r"(?:notion|notiondb):[0-9a-f]{32}|jira:[A-Z][A-Z0-9]{0,9}-\d{1,7}|drive:(?=[\w-]*\d)[\w-]{20,80}|saturn|goals|recent|lookups"
     rf"|calendar:{_DAY}(?:\.\.{_DAY})?|(?:Personal|Bytalos|TGP)/[A-Za-z]{{1,20}}:[0-9a-f]{{16}}",
     re.ASCII,
 )

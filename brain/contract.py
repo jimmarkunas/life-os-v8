@@ -130,7 +130,8 @@ MAX_DEPTH, MAX_ROWS = 5, 100
 
 # brain_search answer: {"status": "ok" | "empty" | "partial", "passages": [PASSAGE], "could_not_read": [source], "as_of"}
 # PASSAGE = {"ref", "source", "ws", "title", "heading", "text" (the whole section, at most 2,500 characters), "more": bool,
-#            "edited", "score" (0 to 1, by meaning)}
+#            "edited", "score" (0 to 1, by meaning), "checked"?: {"note", "refs": [{"ref", "title"}]}}  <- it names an
+#            employer that a reviewed Career Evidence row holds
 # brain_read answer: {"status": "ok", "ref", "source", "ws", "title", "edited", "text" (at most 12,000), "part", "parts",
 #            "children"?: [{"ref", "title", "status"?, "due"?}]}
 # brain_read opens a notion:, drive: or jira: ref only when it is known: held in a text index, named in the source list (or
@@ -145,6 +146,7 @@ REFS = {
     "history:<what>": "his stored decisions and the versions they replaced; revoked versions stay hidden",
     "saturn": "his judgment rules: how to weigh, rank and decide",
     "goals": "Vision Master and the current quarter",
+    "recent": "what changed in the last 7 days: decisions, tickets done or with a new due date, listed pages",
 }
 
 # The lookup log (server.py) opens as brain_read "lookups" for these callers only: Jim's claude.ai chat. It is not in REFS,

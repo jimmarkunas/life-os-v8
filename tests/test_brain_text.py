@@ -2,6 +2,7 @@
 what the list names, table rows by their properties, a workspace per ticket from load.py, sub-tasks."""
 
 import hashlib
+import json
 import random
 import sqlite3
 import tempfile
@@ -180,6 +181,48 @@ class Text(unittest.TestCase):
         self.assertEqual((self.host.calls[-1], "(today+1)" in day["text"], "Hidden" in day["text"]), (("2027-03-10", "2027-03-12"), True, False))
         page = text.brain_read(self.host, "pat", f"notion:{GUIDE}")
         self.assertEqual(page["children"], [{"ref": f"notion:{KID}", "title": "Kite knots"}, {"ref": f"notion:{MAP}", "title": "Kite map"}])
+
+    def change(self, statement, *values):
+        with sqlite3.connect(f"{self.host.folder}/text.sqlite") as db:
+            db.execute(statement, values)
+
+    def test_a_split_page_is_read_as_its_sections_and_a_hidden_one_is_said_to_be_missing(self):
+        new = "c" * 32  # a section the brain does not hold yet
+        parts = [{"type": "child", "page_id": KID}, {"type": "child", "page_id": new}]
+        block = {"id": "d" * 32, "type": "code", "code": {"rich_text": rich(json.dumps({"schema": "reconstruction/v1", "segments": parts}))}}
+        self.host.blocks[GUIDE] = [para("Source navigation: see below."), block,
+                                   {"id": KID, "type": "child_page", "child_page": {"title": "Kite knots"}},
+                                   {"id": new, "type": "child_page", "child_page": {"title": "Kite secrets"}}]  # fmt: skip
+        self.change("UPDATE listed SET what = 'saturn' WHERE ref = ?", f"notion:{GUIDE}")
+        got = text.brain_read(self.host, "pat", "saturn")
+        self.assertIn("Tie a bowline.", got["text"])
+        self.assertIn("[Section 2 of 2 is missing: it cannot be read]", got["text"])
+        for never in ("reconstruction", "Source navigation", "secrets", new):
+            self.assertNotIn(never, json.dumps(got))
+        self.host.blocks[KID] = [para("For TGP only.")]
+        got = text.brain_read(self.host, "pat", "saturn")
+        self.assertIn("[Section 1 of 2 is missing", got["text"])
+        self.assertNotIn("only", got["text"])
+
+    def test_recent_gives_the_changes_of_the_callers_workspaces_newest_first(self):
+        self.change("UPDATE doc SET edited = '2027-03-07' WHERE ref = ?", f"notion:{GUIDE}")
+        self.change("UPDATE doc SET edited = '2027-03-08' WHERE ref = ?", f"notion:{ROW}")
+        self.change("UPDATE passage SET text = 'Decision Date: 2027-03-08\nStatus: Replaced' WHERE ref = ?", f"notion:{ROW}")
+        moved = {"created": "2027-03-09T08:00", "items": [{"field": "duedate", "from": "2027-03-20", "to": "2027-04-01"}]}
+        fields = {"summary": "Fly the kite", "status": {"statusCategory": {"key": "done"}}, "statuscategorychangedate": "2027-03-06T08:00"}
+        self.host.jira = lambda path, params: {"issues": [{"key": "KITE-1", "fields": fields, "changelog": {"histories": [moved]}}], "isLast": True}
+        said = text.brain_read(self.host, "bea", "recent")["text"]
+        order = ["due date changed, 2027-03-20 to 2027-04-01", "decision, Replaced", "page changed", "ticket done: KITE-1"]
+        self.assertEqual(sorted(order, key=said.index), order)
+        mine = text.brain_read(self.host, "pat", "recent")
+        self.assertEqual((mine["ws"], "KITE" in mine["text"], "page changed" in mine["text"]), ("Personal", False, True))
+
+    def test_a_passage_that_names_an_employer_of_a_checked_record_is_marked(self):
+        self.change("UPDATE passage SET text = 'Employer or client: Kite Works Ltd\nStatus: Reviewed' WHERE ref = ?", f"notion:{ROW}")
+        self.change("UPDATE passage SET text = 'At Kite Works two people launch a kite.' WHERE ref = ?", f"notion:{GUIDE}")
+        found = {p["ref"]: p for p in text.brain_search(self.host, "pat", "kite works")["passages"]}
+        self.assertEqual([r["ref"] for r in found[f"notion:{GUIDE}"]["checked"]["refs"]], [f"notion:{ROW}"])
+        self.assertNotIn("checked", found[f"notion:{ROW}"])
 
     def test_history_is_newest_first_and_never_shows_a_revoked_version(self):
         self.host.history = [

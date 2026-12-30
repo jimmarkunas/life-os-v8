@@ -294,6 +294,73 @@ class FixerTests(unittest.TestCase):
         self.assertNotIn("POST", fake.writes)
 
 
+def long_world(kind="paragraph", words="word " * 900):
+    """The long page with one block too long to write: bold words with a link in the middle of it."""
+    manifest, policy, fake = split_only()
+    bold = {**text("see this " * 250), "annotations": {"bold": True}}
+    bold["text"]["link"] = {"url": "https://example.com/a"}
+    fake.kids[ident(2)][1] = block(11, kind, text(words), bold, text("end of it"))
+    return manifest, policy, fake
+
+
+class LongBlockAndDeadLinkTests(unittest.TestCase):
+    def setUp(self):
+        where = tempfile.mkdtemp()
+        os.mkdir(os.path.join(where, "saved"))
+        self.env = {fixer.SWITCH: "on", "NOTION_FIXER_BACKUP_DIR": os.path.join(where, "saved"),
+                    "NOTION_FIXER_STATE": os.path.join(where, "state.json")}
+
+    def run_on(self, manifest, policy, fake):
+        return fixer.run(manifest, policy, fake, True, self.env, fill_seconds=60)
+
+    def trees(self, blocks):
+        return [{"block": b, "kids": []} for b in blocks]
+
+    def test_a_long_block_is_cut_between_words_with_every_word_format_and_link_kept(self):
+        manifest, policy, fake = long_world()
+        before = fixer._runs(self.trees(fake.kids[ident(2)]))
+        self.assertEqual(self.run_on(manifest, policy, fake)["changed"], {"split": 1})
+        after = [b for child in fake.kids[ident(2)] for b in fake.kids[child["id"]]]
+        self.assertEqual(fixer._runs(self.trees(after)), before)
+        cut = [fixer._text(b) for b in after[1:-2]]
+        self.assertGreater(len(cut), 1)
+        self.assertTrue(all(len(c) <= fixer.TEXT_PIECE_MAX for c in cut))
+        self.assertTrue(all(c.endswith(" ") for c in cut[:-1]))
+
+    def test_a_block_that_cannot_be_cut_exactly_is_left(self):
+        for world_args in (("numbered_list_item",), ("to_do",), ("paragraph", "x" * 2500)):
+            manifest, policy, fake = long_world(*world_args)
+            self.assertEqual(self.run_on(manifest, policy, fake)["skipped"].get("long_text_piece"), 1)
+            self.assertEqual(fake.writes, [])
+            os.remove(self.env["NOTION_FIXER_STATE"])
+
+    def test_a_kill_after_a_long_block_was_copied_is_still_put_back(self):
+        manifest, policy, fake = long_world()
+        before = [(b["id"], fixer._text(b)) for b in fake.kids[ident(2)]]
+        fake.kill = (2, True)
+        with self.assertRaises(Killed):
+            self.run_on(manifest, policy, fake)
+        fake.kill, fake.writes = None, []
+        self.assertEqual(self.run_on(manifest, policy, fake)["changed"], {"split_put_back": 1})
+        self.assertEqual([(b["id"], fixer._text(b)) for b in fake.kids[ident(2)]], before)
+
+    def test_a_dead_web_link_loses_only_its_link_and_a_bookmark_is_only_listed(self):
+        manifest, policy, fake = world()
+        manifest["pages"][ident(2)]["chars"] = 0
+        manifest["pages"][ident(4)]["links"] = []  # found by address alone
+        linked = text("old notes")
+        linked["text"]["link"] = {"url": f"https://www.notion.so/Old-{ident(3)}"}
+        card = {"id": ident(21), "type": "bookmark", "has_children": False,
+                "bookmark": {"url": f"https://www.notion.so/{ident(3)}"}}
+        fake.kids[ident(4)] = [block(20, "paragraph", text("see "), linked), card]
+        summary = self.run_on(manifest, policy, fake)
+        self.assertEqual((summary["changed"], summary["for_jim"]), ({"unlinked": 1}, {"for_jim_dead_link": 1}))
+        after = fake.kids[ident(4)]
+        self.assertEqual(fixer._text(after[0]), "see old notes")
+        self.assertFalse(any(p["text"].get("link") for p in after[0]["paragraph"]["rich_text"]))
+        self.assertEqual((after[1], fake.writes), (card, ["PATCH"]))
+
+
 def split_only():
     manifest, policy, fake = world()
     manifest["pages"][ident(4)]["links"] = []

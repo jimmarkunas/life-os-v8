@@ -121,6 +121,9 @@ class FakeNotion:
         return {}
 
 
+OLD = fixer._digest("old notes")  # the title key the scan would make
+
+
 def world():
     """A root page; a long page with two headings; a page linking to a trashed one."""
     root, big, gone, linker = (ident(n) for n in (1, 2, 3, 4))
@@ -130,9 +133,9 @@ def world():
     manifest = {"pages": {
         root: {**rec("", "k-root"), "parent": ["workspace", ""], "parent_page": ""},
         big: rec(root, "k-big", chars=40_000, chars_v=2),
-        gone: rec(root, "k-old", trashed=True),
+        gone: rec(root, OLD, trashed=True),
         linker: rec(root, "k-linker", links=[gone]),
-        ident(5): rec(root, "k-old"),
+        ident(5): rec(root, OLD),
     }}
     page = lambda parent: {"last_edited_time": EDITED, "parent": parent}  # noqa: E731
     pages = {
@@ -140,7 +143,8 @@ def world():
         big: page({"type": "page_id", "page_id": root}),
         gone: {**page({"type": "page_id", "page_id": root}), "in_trash": True},
         linker: page({"type": "page_id", "page_id": root}),
-        ident(5): page({"type": "page_id", "page_id": root}),
+        ident(5): {**page({"type": "page_id", "page_id": root}),
+                   "properties": {"title": {"type": "title", "title": [text("Old  Notes")]}}},
     }
     mention = {"type": "mention", "mention": {"type": "page", "page": {"id": gone}}, "plain_text": "old notes"}
     kids = {
@@ -418,6 +422,13 @@ class LongBlockAndDeadLinkTests(unittest.TestCase):
         fake.pages[ident(5)]["in_trash"] = True  # the replacement went to the trash after the scan
         self.assertEqual(self.run_on(manifest, policy, fake)["for_jim"], {"for_jim_dead_link": 1})
         self.assertEqual(fake.writes, [])
+        renamed = {"properties": {"title": {"type": "title", "title": [text("Something else")]}}}
+        for since_the_scan in (renamed, {"parent": {"type": "page_id", "page_id": ident(2)}}):  # renamed, or moved
+            manifest, policy, fake = world()
+            manifest["pages"][ident(2)]["chars"] = 0
+            fake.pages[ident(5)].update(since_the_scan)
+            self.assertEqual(self.run_on(manifest, policy, fake)["for_jim"], {"for_jim_dead_link": 1})
+            self.assertEqual(fake.writes, [])
 
     def test_a_system_page_holds_itself_and_not_the_pages_below_it(self):
         manifest, policy, fake = world()

@@ -643,15 +643,20 @@ def replacement(gone_id: str, recs: dict) -> str:
     return found[0] if len(found) == 1 else ""
 
 
-def _is_live(client: Client, pid: str) -> bool:
-    """The scan's record of a replacement may be a day old: it must open now and not be in the trash."""
+def _still_fits(client: Client, pid: str, gone: dict) -> bool:
+    """The scan's record of a replacement may be a day old: it must open now, not be in the trash, and still have the
+    gone page's title and parent. A parent that cannot be matched directly is left for Jim."""
     try:
         page = client.call("GET", f"/pages/{pid}")
     except NotionError as error:
         if str(error) not in ("http_403", "http_404"):
             raise
         return False
-    return bool(page) and not page.get("in_trash") and not page.get("archived")
+    if not page or page.get("in_trash") or page.get("archived"):
+        return False
+    parent = page.get("parent") or {}
+    words = " ".join(page_title(page).split()).casefold()  # the scan's own rule for a title key
+    return _digest(words) == gone.get("title_key") and _id(parent.get(parent.get("type"))) == _parent_of(gone)
 
 
 def _lost_subpages(client: Client, trees: list) -> list:
@@ -705,7 +710,7 @@ def _relink(client: Client, pid: str, rec: dict, gone: set, recs: dict, never: s
             dead[target] = (page_title(live).strip(), "still in the Trash, can be restored")
     if not dead:
         raise Skip("target_not_in_trash")
-    to = {target: new for target in dead if (new := replacement(target, recs)) and _is_live(client, new)}
+    to = {target: new for target in dead if (new := replacement(target, recs)) and _still_fits(client, new, recs[target])}
     hits, listed = [], {}
     for block, named, cards, previews in found:
         parts, mine = _parts(block), named & set(dead)

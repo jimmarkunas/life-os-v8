@@ -228,8 +228,8 @@ class Text(unittest.TestCase):
         self.assertNotIn("checked", found[f"notion:{ROW}"])
 
     def test_each_company_of_a_compound_employer_is_marked_and_a_general_word_is_not(self):
-        self.change("UPDATE passage SET text = 'Employer or client: Kite Works — Loft / Sail Yard, Digital\nStatus: Reviewed' WHERE ref = ?", f"notion:{ROW}")
-        for body, marked in (("At Sail Yard two people launch a kite.", True), ("Two people launch a digital kite.", False)):
+        self.change("UPDATE passage SET text = 'Employer or client: Kite Works — Loft / Sail Yard, a b, Digital\nStatus: Reviewed' WHERE ref = ?", f"notion:{ROW}")
+        for body, marked in (("At Sail Yard two people launch a kite.", True), ("Two people launch a digital kite, plan a b.", False)):
             self.change(f"UPDATE passage SET text = '{body}' WHERE ref = ?", f"notion:{GUIDE}")
             found = {p["ref"]: p for p in text.brain_search(self.host, "pat", "launch a kite")["passages"]}
             self.assertEqual("checked" in found[f"notion:{GUIDE}"], marked)

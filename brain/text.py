@@ -646,11 +646,12 @@ def _turns(own, rest):
 
 
 def _employers(name):
-    """Each company one employer line names ("Made Up — Kite / Sail Yard and Loft"), and the whole line. A part under three
-    letters or made only of general words names no company. A hyphen with no spaces belongs to its name."""
+    """Each company one employer line names ("Made Up — Kite / Sail Yard and Loft"), and the whole line. A name under three
+    letters and digits, or a part made only of general words names no company. A hyphen with no spaces belongs to its name."""
     whole = graph._brands(name)
     parts = [one for brand in whole for part in _JOINED.split(brand) for one in graph._brands(part)]
-    return {b for b in [*whole, *(p for p in parts if not set(re.findall(r"\w+", p)) <= _GENERAL)] if len(b) >= 3}
+    named = (p for p in parts if not set(re.findall(r"\w+", p)) <= _GENERAL)
+    return {b for b in [*whole, *named] if len(re.findall(r"\w", b)) >= 3}
 
 
 def _mark(host, found, allowed):

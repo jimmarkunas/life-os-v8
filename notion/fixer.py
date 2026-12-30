@@ -2,17 +2,22 @@
 
 It reads the scan's saved manifest as V7 writes it today and changes nothing by default. It never trashes a page:
 copies and empty pages only go on a list for Jim, one entry per page with his yes left blank. By itself it only:
+(The one exception: putting a split back trashes the subpages that split's own run created, never any other page.)
 
-    broken_link      repoints a mention of a page that is now in the trash to its one replacement (a live page with the
-                     same title under the same parent, never a numbered section page), else keeps its plain words; in a
-                     paragraph, heading, callout, list item, to-do, toggle, quote or table cell
+    broken_link      repoints a mention or a text link to a page that is now in the trash to its one replacement (a live
+                     page with the same title under the same parent, never a numbered section page), else keeps its plain
+                     words; in a paragraph, heading, callout, list item, to-do, toggle, quote or table cell. A bookmark,
+                     embed, link preview or caption link to such a page is listed for Jim and left as it is
     untitled         gives a page with content its first heading as title (an empty, unlinked page is listed for Jim)
     duplicate_title  lists for Jim the unlinked copy of two pages under one parent that are equal in every block, nesting,
                      property, icon and cover and have no comments
     size             splits a page over 30,000 characters that starts with a heading into one subpage per heading. The
                      page needs no comments, no links to its own headings and no page linking to it by mention, link
-                     block or Notion web address. Each subpage's text is proved equal to its part before the old blocks
-                     go, and the page is proved to read the same after; a failed proof puts the page back.
+                     block or Notion web address. A paragraph, bulleted item, quote, callout or code block with a text too
+                     long to write is written as several blocks of its kind, cut between words. Each subpage's words,
+                     formatting, links, mentions and block settings (colour, icon, language, tick) are proved equal to
+                     its part before the old blocks go, and the page is proved to read the same after; a failed proof
+                     puts the page back.
 
 Safety: a page changes only when its whole parent chain was read live up to the workspace and no step is protected,
 creative or a system page; any gap, unsupported block, database row or credential flag is a skip. Preview is the
@@ -62,6 +67,7 @@ INSPECT_MAX = 100  # candidates read live per run; the rest wait
 COMMENT_CHECK_MAX = 400  # blocks whose comments are read before a page is listed or split; more is a skip
 TEXT_PIECE_MAX = 1900  # a longer text piece would be cut in two on write: skip
 TITLE_MAX = 120
+RULES = "2"  # raised when a page skipped under the old rules has to be looked at again
 CHAIN_MAX = 40
 DEPTH_MAX = 12
 SWITCH = "NOTION_FIXER_SWITCH"
@@ -71,6 +77,8 @@ STANDALONE = ("page_id", "workspace", "block_id")  # database rows are never cha
 EDITABLE = ("paragraph", "heading_1", "heading_2", "heading_3", "callout")
 MORE_TEXT = ("bulleted_list_item", "numbered_list_item", "to_do", "toggle", "quote")
 HEADINGS = ("heading_1", "heading_2", "heading_3")
+CUTTABLE = ("paragraph", "bulleted_list_item", "quote", "callout", "code")  # a long one can become several of its kind
+CARDS = ("bookmark", "embed", "link_preview")  # never removed: a dead one goes on Jim's list
 LEAF = ("child_page", "child_database")
 MOVABLE = {
     "paragraph": ("rich_text", "color"),
@@ -90,7 +98,7 @@ MOVABLE = {
 }
 WRITER_MARKS = ("v7-", "Source: Granola transcript")  # blocks an automated writer finds again: never moved
 PARENT_PATHS = {"page_id": "pages", "database_id": "databases", "data_source_id": "data_sources", "block_id": "blocks"}
-FOR_JIM = ("for_jim_trash_copy", "for_jim_trash_empty")
+FOR_JIM = ("for_jim_trash_copy", "for_jim_trash_empty", "for_jim_dead_link")
 VOLATILE = frozenset(
     {"id", "created_time", "last_edited_time", "created_by", "last_edited_by", "parent", "request_id", "expiry_time"}
 )
@@ -232,8 +240,8 @@ def policy_ids(policy: dict):
     return {_id(k) for k in listed}
 
 
-def candidates(manifest: dict, policy: dict, held: set) -> tuple[list, dict]:
-    """-> ([(case, page ids)], counts skipped) from the manifest. Pure: no Notion calls."""
+def candidates(manifest: dict, policy: dict, held: set, known: dict | None = None) -> tuple[list, dict]:
+    """-> ([(case, page ids)], counts skipped) from the manifest and the links by address. Pure: no Notion calls."""
     pages = {_id(k): v for k, v in manifest["pages"].items() if isinstance(v, dict)}
     gone = {k for k, v in pages.items() if v.get("trashed") or v.get("archived")}
     parents = {k: _parent_of(v) for k, v in pages.items()}
@@ -257,7 +265,8 @@ def candidates(manifest: dict, policy: dict, held: set) -> tuple[list, dict]:
         chars = _chars(rec)
         if not creative & up and chars > SIZE["size_remediation"]:
             cases.append("size_critical" if chars > SIZE["size_critical"] else "size_remediation")
-        if any(_id(link) in gone for link in rec.get("links") or []):
+        by_address = ((known or {}).get(pid) or [None, None])[1] or []
+        if any(_id(link) in gone for link in [*(rec.get("links") or []), *by_address]):
             cases.append("broken_link")
         standalone = (rec.get("parent") or [""])[0] in STANDALONE
         key = rec.get("title_key")
@@ -361,9 +370,50 @@ def _text(block: dict) -> str:
     return "".join(str(p.get("plain_text") or "") for p in _parts(block))
 
 
+def _what(part: dict) -> str:
+    """What one piece of rich text says: its words, or which page, person, date or formula it is."""
+    kind = part.get("type")
+    if kind == "mention":
+        mention = part.get("mention") or {}
+        sort = mention.get("type")
+        named = mention.get(sort) or {}
+        return f"{sort}:{_id(named.get('id')) or _goes(named.get('url')) or json.dumps(named, sort_keys=True)}"
+    if kind == "equation":
+        return str((part.get("equation") or {}).get("expression"))
+    return str(part.get("plain_text") or "")
+
+
+def _merge(out: list, parts: list) -> list:
+    """Add rich text to a list of [what, kind, formatting, link]; text that differs only by where it is cut joins."""
+    for p in parts or []:
+        marks = [p.get("type"), json.dumps(p.get("annotations") or {}, sort_keys=True),
+                 _goes(((p.get("text") or {}).get("link") or {}).get("url"))]
+        if out and p.get("type") == "text" and out[-1][1:] == marks:
+            out[-1][0] += _what(p)
+        else:
+            out.append([_what(p), *marks])
+    return out
+
+
+def _icon(icon: dict) -> list:
+    kind = icon.get("type")
+    value = icon.get(kind)
+    if kind in ("external", "file"):
+        return [kind, _goes(_canon((value or {}).get("url")))]  # without a file's signed query
+    if kind == "custom_emoji":
+        return [kind, _id((value or {}).get("id"))]
+    return [kind, value]
+
+
 def _line(b: dict) -> list:
-    """What a reader sees of one block: kind, words and tick."""
-    return [b.get("type"), _text(b), bool((b.get(b.get("type")) or {}).get("checked"))]
+    """What a reader sees of one block: its kind, the settings a copy is written with, and its words with their
+    formatting, links and mentions."""
+    kind = b.get("type")
+    body = b.get(kind) or {}
+    settings = {k: _icon(body[k]) if k == "icon" else body[k] for k in MOVABLE.get(kind, ())
+                if k not in ("rich_text", "cells", "caption") and body.get(k) not in (None, False, "default")}
+    return [kind, settings, _merge([], body.get("rich_text")), [_merge([], cell) for cell in body.get("cells") or []],
+            _merge([], body.get("caption"))]
 
 
 def _lines(trees: list) -> list:
@@ -371,7 +421,7 @@ def _lines(trees: list) -> list:
 
 
 def _same(originals: list, copies: list) -> bool:
-    """Each block paired with its copy by position at every nesting level: same kind, words, tick and blocks under it."""
+    """Each block paired with its copy by position at every nesting level: reads the same, with the same under it."""
     return len(originals) == len(copies) and all(
         _line(a["block"]) == _line(b["block"]) and _same(a["kids"], b["kids"]) for a, b in zip(originals, copies))
 
@@ -408,6 +458,94 @@ def addresses_in(value) -> set:
     return found
 
 
+def _goes(url) -> str:
+    """Where a link leads, however Notion writes the address back; "" for no link."""
+    url = str(url or "")
+    return address_id("https://www.notion.so" + url if url.startswith("/") else url) or url.rstrip("/")
+
+
+def _linked(part: dict) -> str:
+    """The page a text link opens by web address, "" for none."""
+    return address_id(((part.get("text") or {}).get("link") or {}).get("url")) if part.get("type") == "text" else ""
+
+
+def _runs(trees: list) -> list:
+    """Every word of a block tree in order with its formatting and link, however it is cut into blocks and pieces."""
+    out = []
+    for block in _walk(trees):
+        _merge(out, [*_parts(block), *((block.get(block.get("type")) or {}).get("caption") or [])])
+    return out
+
+
+def _reach(words: str, start: int = 0) -> int:
+    """Where one write can end: Notion counts UTF-16 units, so most emoji count twice."""
+    units = 0
+    for i in range(start, len(words)):
+        units += 2 if ord(words[i]) > 0xFFFF else 1
+        if units > TEXT_PIECE_MAX:
+            return i
+    return len(words)
+
+
+def _long(block: dict) -> bool:
+    words = (str((p.get("text") or {}).get("content") or "") for p in _parts(block))
+    return any(_reach(w) < len(w) for w in words)
+
+
+def _pieces(parts: list) -> list:
+    """One block's rich text as several, each short enough to write, cut after a space or line end."""
+    spans, solid, full = [], [], ""
+    for p in parts:
+        words = str((p.get("text") or {}).get("content") if p.get("type") == "text" else p.get("plain_text") or "")
+        spans.append((len(full), len(full) + len(words), p))
+        if p.get("type") != "text":
+            solid.append((len(full), len(full) + len(words)))  # a mention or formula is never cut
+        full += words
+    cuts = [0]
+    while (end := _reach(full, cuts[-1])) < len(full):
+        at = next((i for i in range(end, cuts[-1], -1)
+                   if full[i - 1].isspace() and not any(a < i < b for a, b in solid)), 0)
+        if not at:
+            raise Skip("long_text_piece")
+        cuts.append(at)
+    cuts.append(len(full))
+    out = []
+    for a, b in zip(cuts, cuts[1:]):
+        chunk = []
+        for start, end, p in spans:
+            if p.get("type") != "text":
+                if a <= start < b:
+                    chunk.append(p)
+            elif max(a, start) < min(b, end):
+                words = full[max(a, start):min(b, end)]
+                chunk.append({**p, "text": {**p["text"], "content": words}, "plain_text": words})
+        out.append(chunk)
+    return out
+
+
+def _cut(trees: list) -> list:
+    """The blocks as a split writes them: a long one becomes several of its kind, or the page is skipped."""
+    out = []
+    for tree in trees:
+        block = tree["block"]
+        caption = (block.get(block["type"]) or {}).get("caption") or []
+        if _long({"type": "caption", "caption": {"rich_text": caption}}):
+            raise Skip("long_text_piece")  # a caption is never cut
+        if not _long(block):
+            out.append({"block": block, "kids": _cut(tree["kids"])})
+            continue
+        kind = block["type"]
+        if kind not in CUTTABLE or tree["kids"]:  # where its sub-blocks belong cannot be kept
+            raise Skip("long_text_piece")
+        chunks = _pieces(_parts(block))
+        for n, chunk in enumerate(chunks, 1):
+            body = {**block[kind], "rich_text": chunk}
+            if kind == "code" and n < len(chunks):
+                body["caption"] = []  # said once, under the last piece
+            out.append({"block": {**block, kind: body}, "kids": []})
+    return out
+
+
 def _has_comments(client: Client, pid: str, trees: list) -> bool:
     ids = [pid, *(b["id"] for b in _walk(trees))]
     if len(ids) > COMMENT_CHECK_MAX:
@@ -416,8 +554,9 @@ def _has_comments(client: Client, pid: str, trees: list) -> bool:
 
 
 def _said(parts: list) -> list:
-    """Words and page links, the same for a part Notion returned and a part about to be sent."""
-    return [(_target(p), (p.get("text") or {}).get("content")) for p in parts if p.get("type") == "text" or _target(p)]
+    """Words and links, the same for a part Notion returned and a part about to be sent."""
+    return [(_target(p), (p.get("text") or {}).get("content"), _goes(((p.get("text") or {}).get("link") or {}).get("url")))
+            for p in parts if p.get("type") == "text" or _target(p)]
 
 
 def _canon(value):
@@ -478,36 +617,54 @@ def replacement(gone_id: str, recs: dict) -> str:
 
 def _relink(client: Client, pid: str, rec: dict, gone: set, recs: dict, never: set) -> dict:
     page, trees = _fresh(client, pid, rec, never), _read(client, pid)
-    hits = []
+    hits, cards = [], set()
     for block in _walk(trees):
         kind = block.get("type")
-        if kind == "link_to_page" and _id((block.get(kind) or {}).get("page_id")) in gone:
+        body = block.get(kind) or {}
+        if kind == "link_to_page" and _id(body.get("page_id")) in gone:
             raise Skip("link_block_has_no_words")
         parts = _parts(block)
-        if any(_target(p) in gone for p in parts):
+        previews = [p for p in parts if (p.get("mention") or {}).get("type") in ("link_preview", "link_mention")]
+        cards |= addresses_in([body.get("url") and {"url": body["url"]} if kind in CARDS else None,
+                               body.get("caption"), previews]) & gone
+        if any((_target(p) or _linked(p)) in gone for p in parts):
             if kind != "table_row" and kind not in EDITABLE + MORE_TEXT:
                 raise Skip("block_kind_not_editable")
-            if any(len(str((p.get("text") or {}).get("content") or "")) > TEXT_PIECE_MAX for p in parts):
+            if _long(block):
                 raise Skip("long_text_piece")
+            if previews:
+                raise Skip("part_cannot_be_written")
             hits.append(block)
-    if not hits:
+    named = {_target(p) or _linked(p) for b in hits for p in _parts(b)} & gone
+    if not named and not cards:
         raise Skip("link_not_found")
-    to = {}
-    for target in sorted({_target(p) for b in hits for p in _parts(b)} & gone):
+    trashed = set()
+    for target in sorted(named | cards):
         live = client.call("GET", f"/pages/{target}")  # the manifest may be a day old: it must be in the trash now
-        if not isinstance(live, dict) or not (live.get("in_trash") or live.get("archived")):
-            raise Skip("target_not_in_trash")
-        to[target] = replacement(target, recs)
+        if isinstance(live, dict) and (live.get("in_trash") or live.get("archived")):
+            trashed.add(target)
+    if not trashed:
+        raise Skip("target_not_in_trash")
+    to = {target: replacement(target, recs) for target in sorted(named & trashed)}
+    hits = [b for b in hits if any((_target(p) or _linked(p)) in to for p in _parts(b))]
+    plan = {"case": "broken_link", "pages": [pid], "page": page, "trees": trees, "card": bool(cards & trashed)}
+    if not hits:
+        return {**plan, "action": "for_jim_dead_link"}
 
     def swap(parts: list) -> list:
         out = []
         for p in parts:
-            if _target(p) not in to:
+            if _target(p) in to:
+                new = to[_target(p)]
+                item = {"type": "mention", "mention": {"type": "page", "page": {"id": new}}} if new else {
+                    "type": "text", "text": {"content": str(p.get("plain_text") or "")}}
+            elif _linked(p) in to:  # a text link: the words stay as they are
+                new = to[_linked(p)]
+                link = {"link": {"url": f"https://www.notion.so/{new}"}} if new else {}
+                item = {"type": "text", "text": {"content": p["text"].get("content", ""), **link}}
+            else:
                 out += _rich([p])
                 continue
-            new = to[_target(p)]
-            item = {"type": "mention", "mention": {"type": "page", "page": {"id": new}}} if new else {
-                "type": "text", "text": {"content": str(p.get("plain_text") or "")}}
             out.append({**item, **({"annotations": p["annotations"]} if p.get("annotations") else {})})
         return out
 
@@ -521,7 +678,7 @@ def _relink(client: Client, pid: str, rec: dict, gone: set, recs: dict, never: s
             rich = body.get("rich_text") or []
             edits.append({"block": block["id"], "kind": kind, "field": "rich_text", "new": swap(rich), "old": _rich(rich)})
     action = "relink" if any(to.values()) else "unlink"
-    return {"case": "broken_link", "action": action, "pages": [pid], "page": page, "trees": trees, "edits": edits}
+    return {**plan, "action": action, "edits": edits}
 
 
 def _duplicate(client: Client, ids: list, recs: dict, inbound: dict, never: set) -> dict:
@@ -583,8 +740,10 @@ def _split(client: Client, pid: str, rec: dict, inbound: dict, never: set, addre
         raise Skip("blocks_that_stay")
     if any(_text(b).startswith(WRITER_MARKS) or "reconstruction/v1" in _text(b) for b in blocks):
         raise Skip("blocks_that_stay")
-    if any(len(str((p.get("text") or {}).get("content") or "")) > TEXT_PIECE_MAX for b in blocks for p in _parts(b)):
-        raise Skip("long_text_piece")
+    if any(((b.get(b["type"]) or {}).get("icon") or {}).get("type") == "file" for b in blocks):
+        raise Skip("blocks_that_stay")  # an uploaded icon cannot be written again
+    if any((p.get("mention") or {}).get("type") in ("link_preview", "link_mention") for b in blocks for p in _parts(b)):
+        raise Skip("part_cannot_be_written")
     level = next((h for h in HEADINGS if sum(t["block"]["type"] == h for t in top) >= 2), None)
     if level is None:
         raise Skip("no_headings")
@@ -601,6 +760,8 @@ def _split(client: Client, pid: str, rec: dict, inbound: dict, never: set, addre
     titles = [p["title"] for p in parts]
     if not all(titles) or len(set(titles)) != len(titles) or any(secret_shaped(t) for t in titles):
         raise Skip("headings_not_usable")
+    for part in parts:
+        part["copy"] = _cut(part["trees"])
     if _has_comments(client, pid, top):
         raise Skip("has_comments")
     return {"case": "size", "action": "split_at_headings", "pages": [pid], "page": page, "trees": top, "parts": parts}
@@ -657,8 +818,9 @@ def _split_apply(client: Client, plan: dict) -> str:
             made.append(child["id"])
             lost.pop()
             note("copying")  # the new page's id is on disk before anything is put into it
-            _append(client, child["id"], part["trees"])
-            if not _same(part["trees"], read_tree(client, child["id"])):
+            _append(client, child["id"], part["copy"])
+            copied = read_tree(client, child["id"])
+            if not _same(part["copy"], copied) or _runs(part["trees"]) != _runs(copied):
                 raise NotionError("copy_differs")
         mine = {_id(m) for m in made}
         if _canon(_shape([t for t in read_tree(client, pid) if _id(t["block"]["id"]) not in mine])) != _canon(_shape(plan["trees"])):
@@ -671,7 +833,8 @@ def _split_apply(client: Client, plan: dict) -> str:
         index = [((t["block"].get("child_page") or {}).get("title"), _id(t["block"]["id"])) for t in after]
         if index != [(p["title"], _id(i)) for p, i in zip(plan["parts"], made)]:
             raise NotionError("index_differs")
-        if not _same(plan["trees"], [t for i in made for t in read_tree(client, i)]):
+        copied = [t for i in made for t in read_tree(client, i)]
+        if not _same([t for p in plan["parts"] for t in p["copy"]], copied) or _runs(plan["trees"]) != _runs(copied):
             raise NotionError("text_differs")
         return "split"
     except Exception:  # noqa: BLE001 - any failure puts the page back
@@ -738,7 +901,7 @@ def _settle(client: Client, entry: dict, saved: dict) -> str:
     copies = [i for i in made if i in live]
     for i in copies:
         a, b = entry["parts"][made.index(i)]
-        if not _within(_lines(read_tree(client, i)), _lines(trees[a:b])):
+        if not _within(_lines(read_tree(client, i)), _lines(_cut(trees[a:b]))):
             return "copy_was_edited"
     gone = [t["block"]["id"] for t in trees if _id(t["block"]["id"]) not in live]
     out = _put_back(client, {"pages": [pid], "trees": trees}, copies, gone, [])
@@ -884,7 +1047,7 @@ def _tell(client: Client, page_id: str, today: str, fixed: list, waiting: list) 
     if waiting:
         words += f" Waiting for you {len(waiting)}: {', '.join(waiting)}."
     body = {"children": [{"object": "block", "type": "paragraph", "paragraph": {
-        "rich_text": [{"type": "text", "text": {"content": words[:TEXT_PIECE_MAX]}}]}}]}
+        "rich_text": [{"type": "text", "text": {"content": words[:_reach(words)]}}]}}]}
     client.call("PATCH", f"/blocks/{page_id}/children", body, tries=1)
 
 
@@ -895,7 +1058,7 @@ def _name(plan: dict) -> str:
 
 def _mark(case: str, ids: list, recs: dict) -> str:
     """A fingerprint of a candidate as it stands: it changes when any of its pages is edited."""
-    text = "|".join([case, *(f"{i}:{(recs.get(i) or {}).get('edited', '')}" for i in ids)])
+    text = "|".join([RULES, case, *(f"{i}:{(recs.get(i) or {}).get('edited', '')}" for i in ids)])
     return hashlib.sha256(text.encode()).hexdigest()[:20]
 
 
@@ -1030,7 +1193,7 @@ def _run(manifest, policy, client, apply, now, report, held, known_system, folde
             return {"mode": "refused", "reason": "split_not_settled", "why": why}
         os.remove(state_path + ".journal")
         settled = 1
-    found, skipped = candidates(manifest, policy, held)
+    found, skipped = candidates(manifest, policy, held, known)
     remembered = {m: d for m, d in (state.get("skipped") or {}).items() if m in {_mark(c, i, recs) for c, i in found}}
     count = lambda box, key, n=1: box.__setitem__(key, box.get(key, 0) + n)  # noqa: E731
     by_case, would, for_jim, changed = {}, {}, {}, {}
@@ -1072,11 +1235,13 @@ def _run(manifest, policy, client, apply, now, report, held, known_system, folde
         except NotionError:
             count(skipped, "read_failed")  # not remembered: tried again next run
             continue
-        if plan["action"] in FOR_JIM:
-            count(for_jim, plan["action"])
-            waiting[plan["pages"][0]] = _name(plan)
+        action = plan["action"]
+        for listed in [action] if action in FOR_JIM else ["for_jim_dead_link"] if plan.get("card") else []:
+            count(for_jim, listed)
+            waiting[plan["pages"][0]] = _name(plan) + (" (dead link card)" if listed == "for_jim_dead_link" else "")
             if report is not None:
-                report.append({"case": case, "pages": plan["pages"], "for_jim": plan["action"], "jim_yes": ""})
+                report.append({"case": case, "pages": plan["pages"], "for_jim": listed, "jim_yes": ""})
+        if action in FOR_JIM:
             continue
         cost = len(plan["parts"]) + 1 if plan["action"] == "split_at_headings" else 1  # the source page and each new one
         if apply and done_today + cost > MAX_PER_DAY:

@@ -5,7 +5,8 @@
 #   config IDS.json REPORT_ID     write the system pages (the LIFEOS_NOTION_IDS JSON, {name: id}) and the report page
 #                                 into the scan's policy file
 #   on | off                      changes on, or back to preview from the next run (off is the stop switch)
-#   restore FILE_NAME             put one page back from a saved copy in ~ubuntu/.local/state/lifeos-notion-fixer/saved
+#   restore CASE                  put one page back. CASE is the part after the dash in the saved copy's name (in
+#                                 ~ubuntu/.local/state/lifeos-notion-fixer/saved), so no page id reaches the sudo log
 #   checked                       after a person has checked a page a run could not finish: drop its open entry and keep
 #                                 the fixer off that page
 #   uninstall                     remove the unit and the drop-in; saved copies and state stay
@@ -56,11 +57,13 @@ PY
   on) echo "NOTION_FIXER_SWITCH=on" > "$ETC/fixer.env"; chmod 644 "$ETC/fixer.env"; echo "changes on from the next run" ;;
   off) rm -f "$ETC/fixer.env"; echo "preview only from the next run" ;;
   restore)
-    name="${2:?FILE_NAME}"; case "$name" in */*) die "a file name, not a path" ;; esac
-    runuser -u ubuntu -- env HOME="$USER_HOME" python3 -I "$OPT/current/fixer.py" --restore "$STATE/saved/$name" \
+    case_no="${2:?CASE}"; [[ "$case_no" =~ ^[0-9]{8}T[0-9]{12}Z$ ]] || die "CASE is the part after the dash, without .json"
+    found=("$STATE/saved/"*-"$case_no".json)
+    [ "${#found[@]}" = 1 ] && [ -f "${found[0]}" ] || die "no single saved copy for that case"
+    runuser -u ubuntu -- env HOME="$USER_HOME" python3 -I "$OPT/current/fixer.py" --restore "${found[0]}" \
       --state "$STATE/state.json" --vault "$USER_HOME/.config/bws/openclaw.env" ;;
   checked)
     runuser -u ubuntu -- python3 -I "$OPT/current/fixer.py" --checked --state "$STATE/state.json" ;;
   uninstall) rm -f "$DROP/notion-fixer.conf" "$UNIT" "$ETC/fixer.env"; systemctl daemon-reload; echo "removed" ;;
-  *) die "usage: install SHA | config IDS.json REPORT_ID | on | off | restore FILE_NAME | checked | uninstall" ;;
+  *) die "usage: install SHA | config IDS.json REPORT_ID | on | off | restore CASE | checked | uninstall" ;;
 esac

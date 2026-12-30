@@ -180,6 +180,16 @@ class Words(unittest.TestCase):
             self.assertEqual([(v["words"], v["caller"]) for v in [*record["earlier"], record]],
                              [("approved", "chat"), ("this replaces the old list", "chat")])
 
+    def test_a_saved_list_for_the_next_quarter_is_shown_as_approved_and_not_as_a_draft(self):
+        jira = Jira([issue("X-5", "X-1")])
+        jira.epics = {}
+        saved = {"approved": "2026-12-20T09:00-06:00", "goals": [{"key": "X-1", "name": "Alpha", "tasks": ["X-5", "X-6"]}]}
+        text = goals.review(jira, "X", 2026, 4, [], True, saved)
+        self.assertIn("Q1 2027 list (approved 2026-12-20)\nAlpha:\n- X-5", text)
+        self.assertIn("- X-6", text)
+        self.assertNotIn("not approved", text)
+        self.assertIn("Draft for Q1 2027 (not approved)", goals.review(jira, "X", 2026, 4, [], True))
+
     def test_review_section_is_added_once_and_an_edit_inside_it_is_kept(self):
         kids, writes = {"p": [block("paragraph", "a", "their page")]}, []
 

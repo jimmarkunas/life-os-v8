@@ -369,13 +369,13 @@ def self_check(jira, project, year, n):
     ]
 
 
-def review(jira, project, year, n, rows, results):
+def review(jira, project, year, n, rows, results, saved=None):
     """The text of the review page's section: the self-check, and from the last week on also the results, the
-    carry-overs and a draft for the next quarter."""
+    carry-overs and the next quarter's saved list, or without one a draft."""
     out = []
     if results:
         coming = after(year, n)
-        next_goals = epics(jira, project, *coming)
+        next_goals = saved["goals"] if saved else epics(jira, project, *coming)
         keys = [g["key"] for g in next_goals]
         under = {i["key"]: state(i) for i in children(jira, keys + [r["key"] for r in rows])}
         named = lambda key: f"{key} {under[key]['title']}".strip() if key in under else key
@@ -384,10 +384,12 @@ def review(jira, project, year, n, rows, results):
         out += ["", "Carry-overs"]
         for r in rows:
             out += [f"{r['name']}:"] + ([f"- {named(k)}" for k in r["open"]] or ["- none"])
-        out += ["", f"Draft for Q{coming[1]} {coming[0]} (not approved)"]
+        at = f"Q{coming[1]} {coming[0]}"
+        out += ["", f"{at} list (approved {saved['approved'][:10]})" if saved else f"Draft for {at} (not approved)"]
         for goal in next_goals:
             out += [f"{goal['name']}:"]
-            tasks = [k for k, s in under.items() if s["parent"] == goal["key"] and s["task"] and not s["done"]]
+            drafted = (k for k, s in under.items() if s["parent"] == goal["key"] and s["task"] and not s["done"])
+            tasks = goal["tasks"] if saved else list(drafted)
             out += [f"- {named(k)}" for k in tasks] or ["- no tasks yet"]
         out += ["" if next_goals else "- no goals yet", ""]
     return "\n".join(out + ["Self-check"] + [f"- {line}" for line in self_check(jira, project, year, n)])
@@ -629,7 +631,8 @@ def review_pages(folder, jira, notion, once, index, project, person, today):
             out.append("no_review_page")
             continue
         rows = figures(folder, jira, project, y, q, today)
-        text = review(jira, project, y, q, rows, (bounds(y, q)[1] - today).days < 7)
+        saved = load(folder).get(name_of(project, *after(y, q)))
+        text = review(jira, project, y, q, rows, (bounds(y, q)[1] - today).days < 7, saved)
         out.append(write_section(folder, notion, once, page.group(), text))
     return " ".join(out)
 

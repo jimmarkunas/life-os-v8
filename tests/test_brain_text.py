@@ -227,6 +227,13 @@ class Text(unittest.TestCase):
         self.assertEqual([r["ref"] for r in found[f"notion:{GUIDE}"]["checked"]["refs"]], [f"notion:{ROW}"])
         self.assertNotIn("checked", found[f"notion:{ROW}"])
 
+    def test_each_company_of_a_compound_employer_is_marked_and_a_general_word_is_not(self):
+        self.change("UPDATE passage SET text = 'Employer or client: Kite Works — Loft / Sail Yard, Digital\nStatus: Reviewed' WHERE ref = ?", f"notion:{ROW}")
+        for body, marked in (("At Sail Yard two people launch a kite.", True), ("Two people launch a digital kite.", False)):
+            self.change(f"UPDATE passage SET text = '{body}' WHERE ref = ?", f"notion:{GUIDE}")
+            found = {p["ref"]: p for p in text.brain_search(self.host, "pat", "launch a kite")["passages"]}
+            self.assertEqual("checked" in found[f"notion:{GUIDE}"], marked)
+
     def test_history_is_newest_first_and_never_shows_a_revoked_version(self):
         self.host.history = [
             {"status": "in force", "day": "2027-03-05", "source": "fixture", "text": "The current kite plan."},

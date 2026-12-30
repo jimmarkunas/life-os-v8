@@ -33,6 +33,10 @@ PIECE, DEPTH, NEST, SHORT, DAYS, PAGES = 2000, 3, 8, 192, 92, 100
 SPLIT, NAV, SECTIONS, LEVELS = "reconstruction/v1", "Source navigation:", 64, 3  # a split page: its block, its pointer line
 RECENT, PROVED = 7, 40  # days that brain_read "recent" covers; entries it reads live, newest first
 CHECKED = "A reviewed Career Evidence record exists for this employer. Open it, and take its facts over this passage."
+_JOINED = re.compile(r"\s*[—–/,]\s*|\s+-\s+|\s+and\s+")
+_GENERAL = graph._WIDE | {"the", "and", "inc", "ltd", "llc", "plc", "company", "client", "clients", "agency", "consulting",
+            "services", "digital", "media", "marketing", "health", "healthcare", "research", "development", "design",
+            "product", "sales", "data", "international", "europe", "usa", "various", "confidential", "freelance"}  # fmt: skip
 # A secret, key or account number is replaced by [hidden] before a text is indexed or given.
 _KEY = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)|\b(?:sk|rk)-[A-Za-z0-9_-]{16,}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bAKIA[0-9A-Z]{16}\b"
@@ -641,6 +645,14 @@ def _turns(own, rest):
     return [p for pair in itertools.zip_longest(own, rest) for p in sorted((x for x in pair if x), key=near)]
 
 
+def _employers(name):
+    """Each company one employer line names ("Made Up — Kite / Sail Yard and Loft"), and the whole line. A part under three
+    letters or made only of general words names no company. A hyphen with no spaces belongs to its name."""
+    whole = graph._brands(name)
+    parts = [one for brand in whole for part in _JOINED.split(brand) for one in graph._brands(part)]
+    return {b for b in [*whole, *(p for p in parts if not set(re.findall(r"\w+", p)) <= _GENERAL)] if len(b) >= 3}
+
+
 def _mark(host, found, allowed):
     """Marks a passage that names an employer of a reviewed Career Evidence row, with the ref of that row. A row is known by
     its properties as indexed; the loader holds only rows that may be used."""
@@ -657,9 +669,8 @@ def _mark(host, found, allowed):
     for ref, (title, body) in rows.items():
         name = re.search(r"(?m)^Employer or client: (.+)$", body)
         if name and re.search(r"(?mi)^Status: reviewed$", body):
-            for brand in graph._brands(name[1].strip()):
-                if len(brand) >= 3:
-                    known.setdefault(brand, {})[ref] = title
+            for brand in _employers(name[1].strip()):
+                known.setdefault(brand, {})[ref] = title
     for p in found:
         if p["source"] == "memory" or p["ref"] in rows:
             continue

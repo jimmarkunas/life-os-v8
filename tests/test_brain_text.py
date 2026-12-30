@@ -210,12 +210,15 @@ class Text(unittest.TestCase):
         self.change("UPDATE passage SET text = 'Decision Date: 2027-03-08\nStatus: Replaced' WHERE ref = ?", f"notion:{ROW}")
         moved = {"created": "2027-03-09T08:00", "items": [{"field": "duedate", "from": "2027-03-20", "to": "2027-04-01"}]}
         fields = {"summary": "Fly the kite", "status": {"statusCategory": {"key": "done"}}, "statuscategorychangedate": "2027-03-06T08:00"}
-        self.host.jira = lambda path, params: {"issues": [{"key": "KITE-1", "fields": fields, "changelog": {"histories": [moved]}}], "isLast": True}
+        found = {"issues": [{"key": "KITE-1", "fields": fields, "changelog": {"histories": [moved]}}], "isLast": True}
+        self.host.jira = lambda path, params: found if path.endswith("/search/jql") else {"fields": fields}
         said = text.brain_read(self.host, "bea", "recent")["text"]
         order = ["due date changed, 2027-03-20 to 2027-04-01", "decision, Replaced", "page changed", "ticket done: KITE-1"]
         self.assertEqual(sorted(order, key=said.index), order)
         mine = text.brain_read(self.host, "pat", "recent")
         self.assertEqual((mine["ws"], "KITE" in mine["text"], "page changed" in mine["text"]), ("Personal", False, True))
+        self.host.blocks[GUIDE] = [para("Now for TGP.")]  # since the index pass
+        self.assertNotIn("page changed", text.brain_read(self.host, "pat", "recent")["text"])
 
     def test_a_passage_that_names_an_employer_of_a_checked_record_is_marked(self):
         self.change("UPDATE passage SET text = 'Employer or client: Kite Works Ltd\nStatus: Reviewed' WHERE ref = ?", f"notion:{ROW}")

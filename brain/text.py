@@ -31,7 +31,7 @@ V7_WS = "Personal"  # V7's section file has no workspace column; what V8 does no
 SHOWN, READ, LIMIT, MOST = 2500, 12000, 8, 20  # characters shown of a passage and of a read part; passages given, at most
 PIECE, DEPTH, NEST, SHORT, DAYS, PAGES = 2000, 3, 8, 192, 92, 100
 SPLIT, NAV, SECTIONS, LEVELS = "reconstruction/v1", "Source navigation:", 64, 3  # a split page: its block, its pointer line
-RECENT = 7  # days that brain_read "recent" covers
+RECENT, PROVED = 7, 40  # days that brain_read "recent" covers; entries it reads live, newest first
 CHECKED = "A reviewed Career Evidence record exists for this employer. Open it, and take its facts over this passage."
 # A secret, key or account number is replaced by [hidden] before a text is indexed or given.
 _KEY = re.compile(
@@ -846,14 +846,10 @@ def _shown(host, held, ref, title, allowed):
 
 def _recent(host, allowed):
     """What changed in the last RECENT days, newest first: decisions and listed pages from the text index, tickets that
-    became Done or changed their due date from Jira."""
+    became Done or changed their due date from Jira. An entry is given only after it was read live, as a direct read."""
     today = datetime.date.fromisoformat(host.today())
     since, held = (today - datetime.timedelta(days=RECENT)).isoformat(), _held(host)
-    items, spaces, notes = [], set(), []
-
-    def add(day, ws, line, ref):
-        items.append((day, f"{day} [{ws}] {line} ({ref})"))
-        spaces.add(ws)
+    found, notes = [], []  # found: (day, ref, stored title, what to say of the live title)
 
     with _own(host) as db:
         docs = db.execute("SELECT ref, title, edited, src FROM doc WHERE ref LIKE 'notion:%' AND edited >= ?", (since,)).fetchall()
@@ -865,11 +861,11 @@ def _recent(host, allowed):
                 status = status[1].strip() if status else "no status"
                 if not decided or status.casefold() == "deleted":
                     continue
-                line = f"decision, {status}, decided {decided[1][:10]}: {title}"
+                said = f"decision, {status}, decided {decided[1][:10]}: {{}}"
             else:
-                line = f"page changed: {title}"
-            if not _is_list(ref.partition(":")[2]) and (ws := _shown(host, held, ref, title, allowed)):
-                add(edited[:10], ws, line, ref)
+                said = "page changed: {}"
+            if not _is_list(ref.partition(":")[2]):
+                found.append((edited[:10], ref, title, said))
     projects = sorted(r.split()[-1] for r, (_, use) in held.listed.items() if r.startswith("jira:project ") and use in ("load", "text"))
     projects = [p for p in projects if _PROJECT.match(p)]
     try:
@@ -881,24 +877,42 @@ def _recent(host, allowed):
             for issue in got.get("issues", []):
                 f, key = issue.get("fields", {}), issue["key"]
                 title, ref = f.get("summary", ""), f"jira:{key}"
-                ws = _shown(host, held, ref, title, allowed)
-                if not ws:
-                    continue
                 done = str(f.get("statuscategorychangedate") or "")[:10]
                 if ((f.get("status") or {}).get("statusCategory") or {}).get("key") == "done" and done >= since:
-                    add(done, ws, f"ticket done: {key} {title}", ref)
+                    found.append((done, ref, title, f"ticket done: {key} {{}}"))
                 moves = [(h["created"], x) for h in (issue.get("changelog") or {}).get("histories", [])
                          for x in h.get("items", []) if x.get("field") == "duedate" and h["created"][:10] >= since]  # fmt: skip
                 if moves:
                     when, x = max(moves, key=lambda m: m[0])
-                    add(when[:10], ws, f"due date changed, {x.get('from') or 'none'} to {x.get('to') or 'none'}: {key} {title}", ref)
+                    said = f"due date changed, {x.get('from') or 'none'} to {x.get('to') or 'none'}: {key} {{}}"
+                    found.append((when[:10], ref, title, said))
             token = got.get("nextPageToken")
             if got.get("isLast", not token) or not token:
                 break
     except Exception:  # noqa: BLE001
         notes.append("Tickets could not be read.")
+    lines, spaces, live = [], set(), {}  # live: ref -> (title, workspace), or None when it is not to be given
+    for day, ref, title, said in sorted(found, key=lambda i: i[0], reverse=True):
+        if not (ws := _shown(host, held, ref, title, allowed)):
+            continue
+        if ref not in live:
+            if len(live) == PROVED:
+                notes.append("Older changes are not shown.")
+                break
+            live[ref] = None
+            try:  # what it says now decides, as in a direct read
+                kind, _, ident = ref.partition(":")
+                got = _original(host, None, kind, ident, allowed, kind == "notion" and _where(host, ref, held)[1])
+                now = sources.workspace(None, got["title"], got["text"], default=ws)
+                if {now} | got.get("spaces", set()) <= allowed:
+                    live[ref] = got["title"], now
+            except Exception:  # noqa: BLE001
+                notes += [] if "Some changes could not be checked." in notes else ["Some changes could not be checked."]
+        if live[ref]:
+            title, ws = live[ref]
+            lines.append(f"{day} [{ws}] {said.format(title)} ({ref})")
+            spaces.add(ws)
     head = f"Changes since {since}. Pages and decisions as of the last index pass; only what the brain holds is listed."
-    lines = [line for _, line in sorted(items, key=lambda i: i[0], reverse=True)]
     text = "\n".join([head, *notes, *(lines or ["Nothing found."])])
     return {"source": "changes", "title": f"Changes since {since}", "edited": today.isoformat(), "text": text, "spaces": spaces}
 

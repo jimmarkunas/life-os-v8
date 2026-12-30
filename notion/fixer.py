@@ -4,10 +4,11 @@ It reads the scan's saved manifest as V7 writes it today and changes nothing by 
 copies and empty pages only go on a list for Jim, one entry per page with his yes left blank. By itself it only:
 (The one exception: putting a split back trashes the subpages that split's own run created, never any other page.)
 
-    broken_link      repoints a mention or a text link to a page that is now in the trash to its one replacement (a live
-                     page with the same title under the same parent, never a numbered section page), else keeps its plain
-                     words; in a paragraph, heading, callout, list item, to-do, toggle, quote or table cell. A bookmark,
-                     embed, link preview or caption link to such a page is listed for Jim and left as it is
+    broken_link      repoints a mention or a text link to a page that is now in the trash, or cannot be opened, to its
+                     one proven live replacement (a live page with the same title under the same parent, never a numbered
+                     section page); in a paragraph, heading, callout, list item, to-do, toggle, quote or table cell. It
+                     never removes a link or turns it into plain words: any other such link, and every bookmark, embed,
+                     link preview, caption link or link block, goes on Jim's list as it is
     untitled         gives a page with content its first heading as title (an empty, unlinked page is listed for Jim)
     duplicate_title  lists for Jim the unlinked copy of two pages under one parent that are equal in every block, nesting,
                      property, icon and cover and have no comments
@@ -19,17 +20,19 @@ copies and empty pages only go on a list for Jim, one entry per page with his ye
                      its part before the old blocks go, and the page is proved to read the same after; a failed proof
                      puts the page back.
 
-Safety: a page changes only when its whole parent chain was read live up to the workspace and no step is protected,
-creative or a system page; any gap, unsupported block, database row or credential flag is a skip. Preview is the
-default.
+Safety: a page changes only when its whole parent chain was read live up to the workspace and no step is protected or
+creative, and the page itself is not a system page; any gap, unsupported block, database row or credential flag is a
+skip. After a change to a page's words or title every subpage is read back; one missing or in the trash is brought back
+and the change undone. Preview is the default.
 A change needs NOTION_FIXER_SWITCH=on and --apply or --nightly (deploy/notion-fixer.conf runs --nightly after the scan:
 preview until the switch is on). Reads use the scan's login; changes use the login that can already edit. Before each change the page and its blocks are
 saved to a new file (mode 0600) in a folder outside the repository. At most 10 pages change a day; a split counts as
 the pages it makes. One run at a time holds a lock beside the state file; a damaged state file stops the run. Output
 is counts only; page ids go only to --report FILE (mode 0600).
 
-The policy file may also hold "system" ({page id: name}: canon and rule pages, never changed) and "report_page" (the
-page that gets one line, with page names, when something changed or newly waits for Jim).
+The policy file may also hold "system" ({page id: name}: canon and rule pages, never changed; a listed database's rows
+are held too, the pages further below are not) and "report_page" (the page that is told, by name, what changed and what
+newly waits for Jim). "protected" and "creative" hold the page and everything under it.
 
 --restore SAVED_COPY puts one changed page back and keeps the fixer off it from then on. A split's subpages go to the
 trash, with anything written in them since. A run killed in the middle of a split leaves the copies where they are.
@@ -67,7 +70,7 @@ INSPECT_MAX = 100  # candidates read live per run; the rest wait
 COMMENT_CHECK_MAX = 400  # blocks whose comments are read before a page is listed or split; more is a skip
 TEXT_PIECE_MAX = 1900  # a longer text piece would be cut in two on write: skip
 TITLE_MAX = 120
-RULES = "2"  # raised when a page skipped under the old rules has to be looked at again
+RULES = "3"  # raised when a page skipped under the old rules has to be looked at again
 CHAIN_MAX = 40
 DEPTH_MAX = 12
 SWITCH = "NOTION_FIXER_SWITCH"
@@ -129,6 +132,14 @@ class Skip(Exception):
 
 class Damaged(Exception):
     """The state file cannot be trusted: the day's count would be lost."""
+
+
+class Holds(set):
+    """Ids held with everything under them. .single are the system pages: held themselves, and a database's rows."""
+
+    def __init__(self, tree=(), single=()) -> None:
+        super().__init__(tree)
+        self.single = set(single)
 
 
 class Client:
@@ -240,7 +251,8 @@ def policy_ids(policy: dict):
     return {_id(k) for k in listed}
 
 
-def candidates(manifest: dict, policy: dict, held: set, known: dict | None = None) -> tuple[list, dict]:
+def candidates(manifest: dict, policy: dict, held: set, known: dict | None = None,
+               system: set = frozenset()) -> tuple[list, dict]:
     """-> ([(case, page ids)], counts skipped) from the manifest and the links by address. Pure: no Notion calls."""
     pages = {_id(k): v for k, v in manifest["pages"].items() if isinstance(v, dict)}
     gone = {k for k, v in pages.items() if v.get("trashed") or v.get("archived")}
@@ -253,6 +265,13 @@ def candidates(manifest: dict, policy: dict, held: set, known: dict | None = Non
     accepted = {_id(k): set(v) for k, v in (policy.get("accepted") or {}).items() if isinstance(v, dict)}
     never = protected | creative | held
     found, skipped, titles = [], {}, {}
+    sources = {_id(k): _id((v.get("parent") or ["", ""])[1]) for k, v in (manifest.get("data_sources") or {}).items()
+               if isinstance(v, dict)}
+
+    def is_system(pid: str) -> bool:
+        kind, above = [*(pages[pid].get("parent") or []), "", ""][:2]
+        row = kind in ("data_source_id", "database_id") and {_id(above), sources.get(_id(above))} & system
+        return pid in system or bool(row)
 
     def skip(why: str, n: int = 1) -> None:
         skipped[why] = skipped.get(why, 0) + n
@@ -276,7 +295,7 @@ def candidates(manifest: dict, policy: dict, held: set, known: dict | None = Non
             titles.setdefault((parents.get(pid, ""), key), []).append(pid)
         cases = [c for c in cases if c not in accepted.get(pid, ())]
         for case in cases:
-            if never & up:
+            if never & up or is_system(pid):
                 skip("protected_or_creative")
             elif rec.get("findings") or rec.get("ok") is False:
                 skip("credential_or_unread")
@@ -288,7 +307,7 @@ def candidates(manifest: dict, policy: dict, held: set, known: dict | None = Non
         if len(same) < 2:
             continue
         same = [p for p in same if "duplicate_title" not in accepted.get(p, ())]
-        bad = [p for p in same if never & {p, *_ancestors(p, parents)} or pages[p].get("findings") or pages[p].get("ok") is False]
+        bad = [p for p in same if never & {p, *_ancestors(p, parents)} or is_system(p) or pages[p].get("findings") or pages[p].get("ok") is False]
         if bad or len(same) < 2:
             skip("duplicate_partly_held", len(same))
         else:
@@ -319,14 +338,18 @@ def _chain(client: Client, found: dict, never: set) -> None:
     raise Skip("parent_chain_incomplete")
 
 
-def _fresh(client: Client, pid: str, rec: dict, never: set) -> dict:
-    if pid in never:
+def _fresh(client: Client, pid: str, rec: dict, never: Holds) -> dict:
+    if pid in never or pid in never.single:
         raise Skip("protected_or_creative")
     page = client.call("GET", f"/pages/{pid}")
     if not isinstance(page, dict) or page.get("in_trash") or page.get("archived"):
         raise Skip("gone")
     if rec.get("edited") and str(page.get("last_edited_time") or "")[:30] != rec["edited"]:
         raise Skip("changed_since_scan")
+    parent = page.get("parent") or {}
+    if parent.get("type") in ("data_source_id", "database_id") and {
+            _id(v) for k, v in parent.items() if k.endswith("_id") and isinstance(v, str)} & never.single:
+        raise Skip("protected_or_creative")  # a row of a system database
     _chain(client, page, never)
     return page
 
@@ -600,7 +623,7 @@ def _rich(parts: list) -> list:
 
 
 def replacement(gone_id: str, recs: dict) -> str:
-    """The one live page with the trashed page's title under its parent; "" when none; a skip when several."""
+    """The one live page with the trashed page's title under its parent; "" when there is not exactly one."""
     rec = recs.get(gone_id) or {}
     key, parent = rec.get("title_key"), _parent_of(rec)
     if not key or not parent or key == "section" or key in SECTION_KEYS:
@@ -610,58 +633,86 @@ def replacement(gone_id: str, recs: dict) -> str:
         if pid != gone_id and not other.get("trashed") and not other.get("archived")
         and other.get("title_key") == key and _parent_of(other) == parent
     ]
-    if len(found) > 1:
-        raise Skip("replacement_unclear")
-    return found[0] if found else ""
+    return found[0] if len(found) == 1 else ""
+
+
+def _lost_subpages(client: Client, trees: list) -> list:
+    """The subpages among these blocks that cannot be opened now or are in the trash."""
+    lost = []
+    for block in _walk(trees):
+        if block.get("type") == "child_page":
+            try:
+                page = client.call("GET", f"/pages/{_id(block['id'])}")
+            except NotionError:
+                page = None
+            if not page or page.get("in_trash") or page.get("archived"):
+                lost.append(block["id"])
+    return lost
+
+
+def _bring_back(client: Client, trees: list) -> bool:
+    """Un-trash whatever subpage a change lost; True when each one opens again."""
+    for ident in _lost_subpages(client, trees):
+        _quiet(client, "PATCH", f"/pages/{_id(ident)}", {"in_trash": False})
+    return not _lost_subpages(client, trees)
 
 
 def _relink(client: Client, pid: str, rec: dict, gone: set, recs: dict, never: set) -> dict:
     page, trees = _fresh(client, pid, rec, never), _read(client, pid)
-    hits, cards = [], set()
+    found = []  # (block, pages its mentions and text links name, pages its cards name, its link previews)
     for block in _walk(trees):
         kind = block.get("type")
         body = block.get(kind) or {}
-        if kind == "link_to_page" and _id(body.get("page_id")) in gone:
-            raise Skip("link_block_has_no_words")
         parts = _parts(block)
         previews = [p for p in parts if (p.get("mention") or {}).get("type") in ("link_preview", "link_mention")]
-        cards |= addresses_in([body.get("url") and {"url": body["url"]} if kind in CARDS else None,
-                               body.get("caption"), previews]) & gone
-        if any((_target(p) or _linked(p)) in gone for p in parts):
-            if kind != "table_row" and kind not in EDITABLE + MORE_TEXT:
-                raise Skip("block_kind_not_editable")
-            if _long(block):
-                raise Skip("long_text_piece")
-            if previews:
-                raise Skip("part_cannot_be_written")
-            hits.append(block)
-    named = {_target(p) or _linked(p) for b in hits for p in _parts(b)} & gone
-    if not named and not cards:
+        cards = addresses_in([body.get("url") and {"url": body["url"]} if kind in CARDS else None,
+                              body.get("caption"), previews]) & gone
+        if kind == "link_to_page":
+            cards |= {_id(body.get("page_id"))} & gone
+        named = {_target(p) or _linked(p) for p in parts} & gone
+        if named or cards:
+            found.append((block, named, cards, previews))
+    if not found:
         raise Skip("link_not_found")
-    trashed = set()
-    for target in sorted(named | cards):
-        live = client.call("GET", f"/pages/{target}")  # the manifest may be a day old: it must be in the trash now
+    dead = {}  # page -> (its title, what can be done with it)
+    for target in sorted(set().union(*(named | cards for _, named, cards, _ in found))):
+        try:
+            live = client.call("GET", f"/pages/{target}")  # the manifest may be a day old: look now
+        except NotionError as error:
+            if str(error) not in ("http_403", "http_404"):
+                raise
+            dead[target] = ("", "cannot be opened (deleted, or no access)")
+            continue
         if isinstance(live, dict) and (live.get("in_trash") or live.get("archived")):
-            trashed.add(target)
-    if not trashed:
+            dead[target] = (page_title(live).strip(), "still in the Trash, can be restored")
+    if not dead:
         raise Skip("target_not_in_trash")
-    to = {target: replacement(target, recs) for target in sorted(named & trashed)}
-    hits = [b for b in hits if any((_target(p) or _linked(p)) in to for p in _parts(b))]
-    plan = {"case": "broken_link", "pages": [pid], "page": page, "trees": trees, "card": bool(cards & trashed)}
+    to = {target: new for target in dead if (new := replacement(target, recs))}
+    hits, listed = [], {}
+    for block, named, cards, previews in found:
+        parts, mine = _parts(block), named & set(dead)
+        kind = block.get("type")
+        # a mention with no replacement keeps its whole block as it is: writing it back might not keep the mention
+        write = ((kind == "table_row" or kind in EDITABLE + MORE_TEXT) and not _long(block) and not previews
+                 and all(_target(p) in to for p in parts if _target(p) in dead))
+        if write and mine & set(to):
+            hits.append(block)
+        for target in (cards & set(dead)) | (mine - set(to) if write else mine):
+            listed[target] = dead[target]
+    plan = {"case": "broken_link", "pages": [pid], "page": page, "trees": trees, "dead": listed}
     if not hits:
         return {**plan, "action": "for_jim_dead_link"}
+    if _lost_subpages(client, trees):
+        raise Skip("subpage_unreadable")  # it could not be proved afterwards
 
     def swap(parts: list) -> list:
         out = []
         for p in parts:
             if _target(p) in to:
-                new = to[_target(p)]
-                item = {"type": "mention", "mention": {"type": "page", "page": {"id": new}}} if new else {
-                    "type": "text", "text": {"content": str(p.get("plain_text") or "")}}
+                item = {"type": "mention", "mention": {"type": "page", "page": {"id": to[_target(p)]}}}
             elif _linked(p) in to:  # a text link: the words stay as they are
-                new = to[_linked(p)]
-                link = {"link": {"url": f"https://www.notion.so/{new}"}} if new else {}
-                item = {"type": "text", "text": {"content": p["text"].get("content", ""), **link}}
+                link = {"url": f"https://www.notion.so/{to[_linked(p)]}"}
+                item = {"type": "text", "text": {"content": p["text"].get("content", ""), "link": link}}
             else:
                 out += _rich([p])
                 continue
@@ -677,8 +728,7 @@ def _relink(client: Client, pid: str, rec: dict, gone: set, recs: dict, never: s
         else:
             rich = body.get("rich_text") or []
             edits.append({"block": block["id"], "kind": kind, "field": "rich_text", "new": swap(rich), "old": _rich(rich)})
-    action = "relink" if any(to.values()) else "unlink"
-    return {**plan, "action": action, "edits": edits}
+    return {**plan, "action": "relink", "edits": edits}
 
 
 def _duplicate(client: Client, ids: list, recs: dict, inbound: dict, never: set) -> dict:
@@ -724,6 +774,8 @@ def _untitled(client: Client, pid: str, rec: dict, inbound: dict, never: set) ->
     title = " ".join(_text(heading).split())[:TITLE_MAX]
     if secret_shaped(title):
         raise Skip("heading_not_usable")
+    if _lost_subpages(client, trees):
+        raise Skip("subpage_unreadable")
     return {**plan, "action": "title_from_heading", "title": title}
 
 
@@ -928,7 +980,11 @@ def _change(client: Client, plan: dict) -> str:
     pid = plan["pages"][0]
     if plan["action"] == "title_from_heading":
         client.call("PATCH", f"/pages/{pid}", {"properties": {"title": {"title": [{"type": "text", "text": {"content": plan["title"]}}]}}}, tries=1)
-        return "titled"
+        if not _lost_subpages(client, plan["trees"]):
+            return "titled"
+        old = next((p.get("title") for p in plan["page"].get("properties", {}).values() if p.get("type") == "title"), [])
+        ok = _quiet(client, "PATCH", f"/pages/{pid}", {"properties": {"title": {"title": _rich(old)}}})
+        return "put_back" if _bring_back(client, plan["trees"]) and ok else "put_back_unverified"
     if plan["action"] == "split_at_headings":
         return _split_apply(client, plan)
     done = []
@@ -941,10 +997,12 @@ def _change(client: Client, plan: dict) -> str:
             want = [p for item in edit["new"] for p in (item if isinstance(item, list) else [item])]
             if _said(_parts(block)) != _said(want):
                 raise NotionError("read_back_differs")
+        if _lost_subpages(client, plan["trees"]):
+            raise NotionError("subpage_lost")
         return plan["action"] + "ed"
     except Exception:  # noqa: BLE001 - any failure puts the words back
         back = [_quiet(client, "PATCH", f"/blocks/{_id(e['block'])}", {e["kind"]: {e["field"]: e["old"]}}) for e in done]
-        return "put_back" if all(back) else "put_back_unverified"
+        return "put_back" if _bring_back(client, plan["trees"]) and all(back) else "put_back_unverified"
 
 
 def _saved(plan: dict) -> dict:
@@ -1040,20 +1098,28 @@ def restore(saved_path: str, client, state_path: str) -> dict:
 
 
 def _tell(client: Client, page_id: str, today: str, fixed: list, waiting: list) -> None:
-    """One paragraph on the report page. Page names only."""
+    """Paragraphs on the report page, as many as the list needs. Page names only."""
     words = f"{today} Notion cleanup."
     if fixed:
         words += f" Fixed {len(fixed)}: {', '.join(fixed)}."
     if waiting:
         words += f" Waiting for you {len(waiting)}: {', '.join(waiting)}."
+    chunks = _pieces([{"type": "text", "text": {"content": words}, "plain_text": words}])
     body = {"children": [{"object": "block", "type": "paragraph", "paragraph": {
-        "rich_text": [{"type": "text", "text": {"content": words[:_reach(words)]}}]}}]}
+        "rich_text": [{"type": "text", "text": {"content": c[0]["text"]["content"]}}]}} for c in chunks[:100]]}
     client.call("PATCH", f"/blocks/{page_id}/children", body, tries=1)
 
 
 def _name(plan: dict) -> str:
     title = plan.get("title") or page_title(plan["page"]).strip() or "(untitled)"
     return "(name withheld)" if secret_shaped(title) else title[:TITLE_MAX]
+
+
+def _dead_words(dead: dict) -> str:
+    """What Jim's list says about the links a page keeps."""
+    said = [f"link to {'(name withheld)' if secret_shaped(title) else title[:TITLE_MAX] or 'a page of unknown title'}, "
+            f"{state}" for title, state in dead.values()]
+    return f" ({'; '.join(said)})" if said else ""
 
 
 def _mark(case: str, ids: list, recs: dict) -> str:
@@ -1122,7 +1188,7 @@ def run(manifest, policy, client, apply=False, env=None, now=None, report=None, 
     if not isinstance(policy, dict) or not policy.get("protected") or not policy.get("creative"):
         return {"mode": "refused", "reason": "policy_missing"}
     listed = policy_ids(policy)
-    held = system_ids(env) | (listed or set())  # ids from the environment only add holds; they never open the gate
+    system = system_ids(env) | (listed or set())  # ids from the environment only add holds; they never open the gate
     folder = (env.get("NOTION_FIXER_BACKUP_DIR") or "").strip()
     state_path = (env.get("NOTION_FIXER_STATE") or "").strip()
     if not state_path:
@@ -1142,7 +1208,7 @@ def run(manifest, policy, client, apply=False, env=None, now=None, report=None, 
         os.close(lock)
         return {"mode": "refused", "reason": "another_run_holds_the_lock"}
     try:
-        return _run(manifest, policy, client, apply, now, report, held, listed is not None, folder, state_path,
+        return _run(manifest, policy, client, apply, now, report, system, listed is not None, folder, state_path,
                     fill_seconds, time.monotonic() + run_seconds)
     except Damaged:
         return {"mode": "refused", "reason": "state_damaged"}
@@ -1150,13 +1216,13 @@ def run(manifest, policy, client, apply=False, env=None, now=None, report=None, 
         os.close(lock)
 
 
-def _run(manifest, policy, client, apply, now, report, held, known_system, folder, state_path, fill_seconds, end) -> dict:
+def _run(manifest, policy, client, apply, now, report, system, known_system, folder, state_path, fill_seconds, end) -> dict:
     today = now.astimezone(CT).strftime("%Y-%m-%d")
     state = load_state(state_path)
     report_page = _id(policy.get("report_page"))
     restored = list(state.get("restored") or [])
-    held = held | set(restored) | ({report_page} if report_page else set())
-    never = {_id(k) for name in ("protected", "creative") for k in policy.get(name) or {}} | held
+    held = set(restored) | ({report_page} if report_page else set())
+    never = Holds({_id(k) for name in ("protected", "creative") for k in policy.get(name) or {}} | held, system)
     done_today = int(state.get("changed") or 0) if state.get("day") == today else 0
     recs = {_id(k): v for k, v in manifest["pages"].items() if isinstance(v, dict)}
     gone = {k for k, v in recs.items() if v.get("trashed") or v.get("archived")}
@@ -1171,7 +1237,7 @@ def _run(manifest, policy, client, apply, now, report, held, known_system, folde
     entry, settled = _journal(state_path), 0
     if entry:
         held = held | {entry["page"]}  # not tried again in this run, settled or not
-        never = never | {entry["page"]}
+        never.add(entry["page"])
     if entry and apply:
         try:
             with open(entry["saved"], encoding="utf-8") as handle:
@@ -1193,7 +1259,7 @@ def _run(manifest, policy, client, apply, now, report, held, known_system, folde
             return {"mode": "refused", "reason": "split_not_settled", "why": why}
         os.remove(state_path + ".journal")
         settled = 1
-    found, skipped = candidates(manifest, policy, held, known)
+    found, skipped = candidates(manifest, policy, held, known, system)
     remembered = {m: d for m, d in (state.get("skipped") or {}).items() if m in {_mark(c, i, recs) for c, i in found}}
     count = lambda box, key, n=1: box.__setitem__(key, box.get(key, 0) + n)  # noqa: E731
     by_case, would, for_jim, changed = {}, {}, {}, {}
@@ -1235,12 +1301,14 @@ def _run(manifest, policy, client, apply, now, report, held, known_system, folde
         except NotionError:
             count(skipped, "read_failed")  # not remembered: tried again next run
             continue
-        action = plan["action"]
-        for listed in [action] if action in FOR_JIM else ["for_jim_dead_link"] if plan.get("card") else []:
+        action, dead = plan["action"], plan.get("dead") or {}
+        for listed in [action] if action in FOR_JIM else ["for_jim_dead_link"] if dead else []:
             count(for_jim, listed)
-            waiting[plan["pages"][0]] = _name(plan) + (" (dead link card)" if listed == "for_jim_dead_link" else "")
+            waiting[plan["pages"][0]] = _name(plan) + _dead_words(dead)
             if report is not None:
-                report.append({"case": case, "pages": plan["pages"], "for_jim": listed, "jim_yes": ""})
+                links_kept = [{"target": t, "title": title, "state": state} for t, (title, state) in dead.items()]
+                report.append({"case": case, "pages": plan["pages"], "for_jim": listed, "jim_yes": "",
+                               **({"links": links_kept} if links_kept else {})})
         if action in FOR_JIM:
             continue
         cost = len(plan["parts"]) + 1 if plan["action"] == "split_at_headings" else 1  # the source page and each new one
@@ -1282,7 +1350,7 @@ def _run(manifest, policy, client, apply, now, report, held, known_system, folde
         unsettled = split and outcome not in ("split", "put_back", "page_changed_while_staging")
         if split and not unsettled:
             os.remove(state_path + ".journal")
-        if outcome in ("split", "titled", "relinked", "unlinked"):
+        if outcome in ("split", "titled", "relinked"):
             fixed.append(_name(plan))
         elif outcome != "page_changed_while_staging":
             waiting[plan["pages"][0]] = f"check {_name(plan)} ({outcome})"

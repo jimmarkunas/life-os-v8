@@ -147,6 +147,10 @@ REFS = {
     "goals": "Vision Master and the current quarter",
 }
 
+# The lookup log (server.py) opens as brain_read "lookups" for these callers only: Jim's claude.ai chat. It is not in REFS,
+# so brain_map offers it to nobody.
+LOOKUP_READERS = ("claude",)
+
 # ---------------------------------------------------------------------------------------------- the source list
 # What V8 indexes and loads besides V7's sources is ONE Notion table Jim can edit. Columns: Ref, What, Workspace, Use.
 # Ref: notion:<page id> (with the pages below it), notiondb:<data source id> (its rows), drive:<file id>, jira:project <KEY>.

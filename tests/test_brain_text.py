@@ -334,11 +334,32 @@ class Text(unittest.TestCase):
             self.reindex()
         opens()
 
-    def test_one_stored_chain_that_cannot_be_read_counts_for_its_own_page_only(self):
-        with sqlite3.connect(":memory:") as db:
-            db.execute("CREATE TABLE above (ref TEXT, chain TEXT)")
-            db.executemany("INSERT INTO above VALUES (?, ?)", [("a", "["), ("b", "5"), ("c", None), ("d", "[[]]"), ("e", '["x"]')])
-            self.assertEqual(text._chains(db), {"e": ["x"]})
+    def test_a_damaged_stored_chain_keeps_its_page_and_what_is_below_hidden_until_a_fresh_read(self):
+        rules, under, box, free = "c" * 32, "e" * 32, "d" * 32, "f" * 32
+        self.host.list([*self.host.cells, [f"notion:{rules}", "sheet", "Personal", "text"], [f"notion:{box}", "box", "Personal", "out"]])
+        self.v7_page(rules, "", "Weigh the wind first.")
+        self.v7_page(under, f"page:{rules}", "Mind the gust.")
+        self.v7_page(free, "", "Fold the sail.")
+
+        def read(ref):
+            return text.brain_read(self.host, "pat", f"notion:{ref}")["status"]
+
+        self.host.parents[rules] = {"type": "page_id", "page_id": box}
+        self.reindex()
+        self.host.parents[rules] = {"type": "block_id", "block_id": "12" * 16}  # no fresh chain: that block cannot be read
+        for stored in ("[", "5", "[[]]", None):
+            with sqlite3.connect(f"{self.host.folder}/text.sqlite") as db:
+                db.execute("UPDATE above SET chain = ? WHERE ref = ?", (stored, f"notion:{rules}"))
+            for ref in (rules, under):
+                with self.assertRaisesRegex(Refused, "UNKNOWN_REF"):
+                    read(ref)
+            self.assertEqual(read(free), "ok")
+        self.assertEqual(self.reindex()["status"], "partial")
+        with self.assertRaisesRegex(Refused, "UNKNOWN_REF"):
+            read(rules)
+        self.host.parents[rules] = {"type": "workspace"}
+        self.reindex()
+        self.assertEqual((read(rules), read(under)), ("ok", "ok"))
 
     def test_the_source_list_page_is_never_a_search_result_and_is_still_read_as_the_list(self):
         self.v7_page(LIST, "", "Made-up list: a kite needs a test page.")

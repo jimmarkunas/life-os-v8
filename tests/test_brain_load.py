@@ -3,6 +3,7 @@ import types
 import unittest
 
 from brain import load, sources
+from brain import text as brain_text
 from brain.contract import AREA_V8, SOURCES_MARK, SOURCES_TITLE, Refused
 
 PAGE = "a" * 8 + "-0000-0000-0000-" + "b" * 12
@@ -170,6 +171,23 @@ class LoadTest(unittest.TestCase):
         with self.assertRaises(Refused):
             load.rows(Readers(), v7=Fake())
         sources.SOURCES_MARK = self.real
+
+    def test_a_set_page_id_is_read_without_search_and_a_failure_names_its_step(self):
+        class Known(Readers):
+            sources_page = PAGE
+
+            def notion(self, path, body=None):
+                if path == "search":
+                    raise OSError("down")
+                return page(PAGE, name=prop("title", text(SOURCES_TITLE))) if path == f"pages/{PAGE}" else super().notion(path, body)
+
+        self.assertEqual(len(sources.read(Known())[0]), 6)
+        unfound = Readers()
+        unfound.notion = lambda path, body=None: {"results": []}
+        for readers, step in ((unfound, "proof"), (Known(table=[["Ref"]]), "columns")):
+            with self.assertRaises(Refused) as ctx:
+                sources.read(readers)
+            self.assertEqual((ctx.exception.detail["step"], brain_text.failure(ctx.exception)), (step, step))
 
     def test_bad_columns_refuse(self):
         with self.assertRaises(Refused):

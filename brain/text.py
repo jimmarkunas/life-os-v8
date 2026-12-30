@@ -336,14 +336,14 @@ def _chains(db):
 
 def failure(error):
     """A fixed word for why a refresh failed; never anything of the error's own text."""
-    refused = isinstance(error, Refused)
+    refused = error.detail.get("step", "source_list") if isinstance(error, Refused) else None
     while error:
         if re.search(r"NOTION_HTTP_429|NOTION_RATE_LIMITED|HTTP Error 429", str(error)):
             return "rate_limited"
         if isinstance(error, sqlite3.Error):
             return "database"
         error = error.__context__
-    return "source_list" if refused else "notion"
+    return refused or "notion"
 
 
 def _parents(db):

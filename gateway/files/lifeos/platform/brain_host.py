@@ -233,7 +233,6 @@ class Host(Readers):
             except Exception:  # noqa: BLE001  its text may hold a name
                 raise BrainError("source_unavailable") from None
             try:  # the list is kept whatever happens to the page
-                ports.pop("once")
                 block = goals.publish(folder, environ=self._environ, now=now, people=(project,), **ports)["block"]
             except Exception:  # noqa: BLE001  the next pass writes it
                 block = "failed"

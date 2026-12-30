@@ -1,0 +1,22 @@
+# The Notion cleanup (notion/fixer.py). Started by the nightly scan's drop-in; no timer. Preview until
+# /etc/lifeos-notion-grooming/fixer.env holds NOTION_FIXER_SWITCH=on. Installed by v8-fixer-install.sh.
+[Unit]
+Description=LIFE OS Notion cleanup after the nightly scan
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+EnvironmentFile=-/etc/lifeos-notion-grooming/fixer.env
+ExecStart=/usr/bin/python3 -I /opt/lifeos-notion-fixer/current/fixer.py --nightly --vault ~/.config/bws/openclaw.env --manifest /var/lib/lifeos-notion-grooming/manifest.json --policy /etc/lifeos-notion-grooming/policy.json --state ~/.local/state/lifeos-notion-fixer/state.json --backup-dir ~/.local/state/lifeos-notion-fixer/saved
+# The cleanup stops opening pages after 40 minutes; a run killed here is settled by the next one.
+TimeoutStartSec=3600
+MemoryMax=768M
+Nice=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes

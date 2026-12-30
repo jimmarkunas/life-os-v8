@@ -21,6 +21,10 @@ def text(words):
     return {"type": "text", "text": {"content": words}, "plain_text": words}
 
 
+class Killed(BaseException):
+    """The process dies: nothing in the fixer may catch it."""
+
+
 def block(n, kind, *parts):
     return {"id": ident(n), "type": kind, "has_children": False, kind: {"rich_text": list(parts)}}
 
@@ -31,6 +35,7 @@ class FakeNotion:
     def __init__(self, pages, kids):
         self.pages, self.kids, self.calls, self.writes, self.next, self.mangle = pages, kids, 0, [], 1000, False
         self.trash, self.hook, self.drop = {}, None, None  # drop: (method, nth) whose reply is lost after it is done
+        self.kill = None  # (nth write, True when it dies after Notion has done it)
 
     def _made(self, payload):
         self.next += 1
@@ -52,7 +57,12 @@ class FakeNotion:
         self.calls += 1
         if method != "GET":
             self.writes.append(method)
+        dies = self.kill if method != "GET" and self.kill and self.kill[0] == len(self.writes) else None
+        if dies and not dies[1]:
+            raise Killed
         out = copy.deepcopy(self._do(method, path.split("?")[0].strip("/").split("/"), body))  # JSON, as Notion sends
+        if dies:
+            raise Killed
         if self.drop == (method, self.writes.count(method)):
             raise fixer.NotionError("network")
         return out
@@ -91,13 +101,18 @@ class FakeNotion:
                 parent, b = self.trash.pop(parts[1])
                 self.kids[parent].append(b)
             return {}
+        if parts[0] == "pages" and "properties" in body:
+            self.pages[parts[1]].setdefault("properties", {})["Name"] = {"type": "title", "title": [
+                {**p, "plain_text": p["text"]["content"]} for p in body["properties"]["title"]["title"]]}
+            return {}
         if parts[0] == "pages":  # a split's own new page trashed on put-back
             parent, n, _ = self._find(parts[1])
             del self.kids[parent][n]
             return {}
         kind = next(iter(body))
         self._find(parts[1])[2][kind]["rich_text"] = [
-            {**p, "plain_text": p["text"]["content"]} if p["type"] == "text" else p for p in body[kind]["rich_text"]]
+            {**p, "plain_text": p["text"]["content"] if p["type"] == "text" else "old notes"}  # Notion fills it in
+            for p in body[kind]["rich_text"]]
         return {}
 
 
@@ -126,7 +141,7 @@ def world():
               block(12, "heading_2", text("Two")), block(13, "paragraph", text("second"))],
         linker: [block(20, "paragraph", text("see "), mention)],
     }
-    policy = {"protected": {ident(90): {}}, "creative": {ident(91): {}}}
+    policy = {"protected": {ident(90): {}}, "creative": {ident(91): {}}, "system": {ident(92): "canon"}}
     return manifest, policy, FakeNotion(pages, kids)
 
 
@@ -242,6 +257,126 @@ class FixerTests(unittest.TestCase):
         kept = fake.kids[ident(2)]
         self.assertEqual([fixer._text(b) for b in kept if b["type"] != "child_page"], ["One", "first", "Two", "second"])
         self.assertEqual([b["child_page"]["title"] for b in kept if b["type"] == "child_page"], ["Two", "Two"])
+
+
+    def test_only_a_whole_policy_list_opens_the_gate_whatever_the_environment_holds(self):
+        on = {fixer.SWITCH: "on", "NOTION_FIXER_BACKUP_DIR": self.backups}
+        manifest, policy, fake = world()
+        bare = {k: v for k, v in policy.items() if k != "system"}
+        for listed in ({}, {"system": {}}, {"system": []}, {"system": {"not-an-id": "x"}},
+                       {"system": {ident(2): "a rule page", "not-an-id": "x"}}):
+            self.assertEqual(self.run_fixer(fake, manifest, {**bare, **listed}, True, **on)["reason"], "system_ids_missing")
+        self.assertEqual(fake.writes, [])
+        summary = self.run_fixer(fake, manifest, {**bare, "system": {ident(2): "a rule page"}}, True, **on)
+        self.assertEqual((summary["changed"], summary["system_ids"]), ({"unlinked": 1}, "known"))
+
+    def test_the_report_names_the_pages_and_a_restore_puts_a_split_back_for_good(self):
+        on = {fixer.SWITCH: "on", "NOTION_FIXER_BACKUP_DIR": self.backups}
+        manifest, policy, fake = world()
+        policy["report_page"] = ident(80)
+        fake.pages[ident(2)]["properties"] = {"Name": {"type": "title", "title": [text("Big page")]}}
+        before = [b["id"] for b in fake.kids[ident(2)]]
+        self.assertEqual(self.run_fixer(fake, manifest, policy, True, **on)["changed"], {"split": 1, "unlinked": 1})
+        self.assertIn("Big page", fake.kids[ident(80)][0]["paragraph"]["rich_text"][0]["plain_text"])
+        copy_of_big = next(f for f in os.listdir(self.backups) if f.startswith(ident(2)))
+        done = fixer.restore(os.path.join(self.backups, copy_of_big), fake, self.env["NOTION_FIXER_STATE"])
+        self.assertEqual(done["result"], "restored")
+        self.assertEqual([b["id"] for b in fake.kids[ident(2)]], before)
+        fake.kids[ident(2)][1]["paragraph"]["rich_text"].append(text(" more"))  # the read-back is not the saved copy
+        done = fixer.restore(os.path.join(self.backups, copy_of_big), fake, self.env["NOTION_FIXER_STATE"])
+        self.assertEqual(done["result"], "restore_unverified")
+        fake.kids[ident(2)][1]["paragraph"]["rich_text"].pop()
+        linker = next(f for f in os.listdir(self.backups) if f.startswith(ident(4)))
+        done = fixer.restore(os.path.join(self.backups, linker), fake, self.env["NOTION_FIXER_STATE"])
+        self.assertEqual(done["result"], "restored")
+        fake.writes.clear()
+        self.run_fixer(fake, manifest, policy, True, **on)
+        self.assertNotIn("POST", fake.writes)
+
+
+def split_only():
+    manifest, policy, fake = world()
+    manifest["pages"][ident(4)]["links"] = []
+    return manifest, policy, fake
+
+
+class KilledSplitTests(unittest.TestCase):
+    def setUp(self):
+        self.manifest, self.policy, _ = split_only()
+        self.original = self.page(split_only()[2])
+
+    def page(self, fake):
+        return [(b["id"], fixer._line(b)) for b in fake.kids[ident(2)]]
+
+    def start(self):
+        where = tempfile.mkdtemp()
+        os.mkdir(os.path.join(where, "saved"))
+        self.env = {fixer.SWITCH: "on", "NOTION_FIXER_BACKUP_DIR": os.path.join(where, "saved"),
+                    "NOTION_FIXER_STATE": os.path.join(where, "state.json")}
+        return split_only()[2]
+
+    def run_on(self, fake):
+        fake.kill_done = True
+        return fixer.run(self.manifest, self.policy, fake, True, self.env, fill_seconds=60)
+
+    def killed(self, kill):
+        fake = self.start()
+        fake.kill = kill
+        with self.assertRaises(Killed):
+            self.run_on(fake)
+        fake.kill, fake.writes = None, []
+        return fake
+
+    def open_entry(self):
+        return os.path.exists(self.env["NOTION_FIXER_STATE"] + ".journal")
+
+    def test_a_kill_at_every_write_is_settled_or_stops_and_nothing_is_doubled(self):
+        fake = self.start()
+        self.assertEqual(self.run_on(fake)["changed"], {"split": 1})
+        writes = list(fake.writes)
+        self.assertEqual(sorted(set(writes)), ["DELETE", "PATCH", "POST"])
+        for nth, method in enumerate(writes, 1):
+            for after in (False, True):
+                with self.subTest(nth=nth, method=method, after=after):
+                    fake = self.killed((nth, after))
+                    state = json.loads(Path(self.env["NOTION_FIXER_STATE"]).read_text())
+                    self.assertEqual((state["changed"], self.open_entry()), (3, True))  # the page and its two new ones
+                    summary = self.run_on(fake)
+                    if method == "POST" and after:  # a page was made and its id never came back: a person looks
+                        self.assertEqual((summary["why"], fake.writes), ("unknown_block_on_page", []))
+                        self.assertEqual(self.page(fake)[:4], self.original)
+                        self.assertEqual(self.run_on(fake)["reason"], "split_not_settled")
+                        self.assertEqual(fake.writes, [])
+                        self.assertEqual(fixer.checked(self.env["NOTION_FIXER_STATE"])["result"], "closed")
+                        self.assertNotIn("split_at_headings", self.run_on(fake)["would_change"])
+                    else:
+                        self.assertEqual(summary["changed"], {"split_put_back": 1})
+                        self.assertNotIn("POST", fake.writes)  # not tried again in the run that settles it
+                        self.assertEqual((self.page(fake), self.open_entry()), (self.original, False))
+
+    def test_a_kill_while_settling_is_settled_by_the_run_after(self):
+        fake = self.start()
+        self.run_on(fake)
+        last = len(fake.writes)  # every new page made and every block removed
+        fake = self.killed((last, True))
+        self.assertEqual(self.run_on(fake)["changed"], {"split_put_back": 1})
+        for nth in range(1, len(fake.writes) + 1):
+            with self.subTest(nth=nth):
+                fake = self.killed((last, True))
+                fake.kill = (nth, True)
+                with self.assertRaises(Killed):
+                    self.run_on(fake)
+                fake.kill, fake.writes = None, []
+                self.assertEqual(self.run_on(fake)["changed"], {"split_put_back": 1})
+                self.assertEqual(self.page(fake), self.original)
+
+    def test_words_added_after_a_kill_are_kept_and_nothing_more_is_changed(self):
+        for edit, why in (("copy", "copy_was_edited"), ("page", "page_was_edited")):
+            fake = self.killed((2, True))  # one new page made and filled, the source not yet touched
+            child = next(b["id"] for b in fake.kids[ident(2)] if b["type"] == "child_page")
+            target = fake.kids[child][1] if edit == "copy" else fake.kids[ident(2)][1]
+            target["paragraph"]["rich_text"].append(text(" and more"))
+            self.assertEqual((self.run_on(fake)["why"], fake.writes), (why, []))
 
 
 if __name__ == "__main__":

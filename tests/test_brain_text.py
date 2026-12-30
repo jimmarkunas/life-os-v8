@@ -27,7 +27,7 @@ def para(s, kind="paragraph"):
 class Host:
     def __init__(self, folder):
         self.folder, self.calls, self.grants = folder, [], {"pat": {"Personal"}, "bea": {"Personal", "Bytalos"}}
-        self.history = []
+        self.history, self.parents = [], {}  # id -> Notion's parent; else the top of the workspace
         cells = [["Ref", "What", "Workspace", "Use"], [f"notion:{GUIDE}", "kite guide", "Personal", "text"],
                  [f"notion:{OLD}", "old notes", "Personal", "out"], ["drive:file1", "kite file", "Bytalos", "text"],
                  ["jira:project KITE", "kite tickets", "Bytalos", "text"], [f"notiondb:{DB}", "kite log", "Personal", "text"],
@@ -62,7 +62,10 @@ class Host:
         if part[0] == "search":
             return {"results": [{"id": LIST, "properties": {"t": {"type": "title", "title": rich(SOURCES_TITLE)}}}]}
         if part[0] == "pages":
-            return {"id": part[1], "last_edited_time": "2027-03-01", "properties": {"t": {"type": "title", "title": rich("Kite guide")}}}
+            return {"id": part[1], "last_edited_time": "2027-03-01", "properties": {"t": {"type": "title", "title": rich("Kite guide")}},
+                    "parent": self.parents.get(part[1], {"type": "workspace"})}
+        if part[0] in ("blocks", "databases") and len(part) == 2:
+            return {"parent": self.parents[part[1]]}
         if part[0] == "data_sources" and len(part) == 2:
             return {"properties": {"Name": {}, "Note": {}}}  # no shape load.py knows: the row's workspace holds
         if part[0] == "data_sources":
@@ -269,6 +272,34 @@ class Text(unittest.TestCase):
             for ref in (one, two, three):
                 with self.assertRaisesRegex(Refused, "UNKNOWN_REF"):
                     text.brain_read(self.host, "pat", f"notion:{ref}")
+
+    def test_a_listed_page_below_an_out_page_that_v7_does_not_know_is_asked_of_notion(self):
+        one, block, two, kid = "c" * 32, "d" * 32, "e" * 32, "f" * 32
+        self.host.list([*self.host.cells, [f"notion:{two}", "sheet", "Personal", "text"]])
+        self.host.parents = {two: {"type": "block_id", "block_id": block}, block: {"type": "page_id", "page_id": one},
+                             one: {"type": "page_id", "page_id": OLD}}  # fmt: skip
+        self.host.blocks[two] = [para("Made-up answer: a kite needs rope."), {"id": kid, "type": "child_page", "child_page": {"title": "Deeper"}}]
+        self.v7_page(kid, "page_id:" + two, "Made-up answer below: a kite needs rope.")
+
+        def shut_out():
+            self.assertNotIn("answer", str(text.brain_search(self.host, "pat", "a kite needs rope")))
+            for ref in (two, kid):
+                with self.assertRaisesRegex(Refused, "UNKNOWN_REF"):
+                    text.brain_read(self.host, "pat", f"notion:{ref}")
+
+        self.host.calls.clear()
+        self.assertEqual(self.reindex()["status"], "ok")
+        self.assertFalse([c for c in self.host.calls if f"blocks/{two}/children" in str(c)])
+        self.assertEqual(self.host.calls.count(f"pages/{two}"), 1)
+        self.host.calls.clear()
+        shut_out()
+        self.assertFalse(self.host.calls)  # brain_read uses what the refresh stored
+        self.host.parents[one] = {"type": "workspace"}  # moved out from below the out page
+        self.reindex()
+        self.assertEqual(text.brain_read(self.host, "pat", f"notion:{two}")["status"], "ok")
+        del self.host.parents[block]  # a step of the chain cannot be read
+        self.assertEqual(self.reindex()["status"], "partial")
+        shut_out()
 
     def test_the_source_list_page_is_never_a_search_result_and_is_still_read_as_the_list(self):
         self.v7_page(LIST, "", "Made-up list: a kite needs a test page.")

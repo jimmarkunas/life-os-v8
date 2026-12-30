@@ -3,6 +3,8 @@ import json
 import pathlib
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from unittest import mock
@@ -213,7 +215,10 @@ class Lookups(unittest.TestCase):
         self.addCleanup(patch.stop)
 
     def call(self, op, caller="claude", **args):
-        return server.run(op, {"_client": caller, **args}, {"host": self.host})
+        try:
+            return server.run(op, {"_client": caller, **args}, {"host": self.host})
+        finally:
+            server._WAITING.join()  # the line is written by its own thread
 
     def lines(self):
         return [json.loads(x) for x in self.path.read_text().splitlines()]
@@ -225,14 +230,14 @@ class Lookups(unittest.TestCase):
         self.call("brain_read", ref=self.page)
         server.text.brain_read.side_effect = Refused("UNKNOWN_REF")
         with self.assertRaises(Refused):
-            self.call("brain_read", "codex", ref="notion:a secret page name")
+            self.call("brain_read", "codex", ref=self.page)
         got = self.lines()
-        self.assertEqual([sorted(x) for x in got], [["caller", "ms", "n", "op", "refs", "status", "t"]] * 5)
+        self.assertEqual([sorted(x) for x in got], [["caller", "ms", "n", "op", "refs", "status", "t", "ws"]] * 4 + [["op", "status", "t"]])
         self.assertEqual([x["op"] for x in got], ["brain_map", "brain_find", "brain_search", "brain_read", "brain_read"])
-        self.assertEqual([x["refs"] for x in got], [[], [self.row], [self.page, "memory"], [self.page], ["notion"]])
-        self.assertEqual([x["n"] for x in got], [1, 30, 2, 1, 0])
+        self.assertEqual([x["refs"] for x in got[:4]], [[], [self.row], [self.page, "memory"], [self.page]])
+        self.assertEqual([x["n"] for x in got[:4]], [1, 30, 2, 1])
         self.assertEqual([x["status"] for x in got], ["ok", "ok", "partial", "ok", "UNKNOWN_REF"])
-        self.assertEqual((got[0]["caller"], got[4]["caller"], self.path.stat().st_mode & 0o777), ("claude", "codex", 0o600))
+        self.assertEqual((got[0]["caller"], got[3]["caller"], self.path.stat().st_mode & 0o777), ("claude", "claude", 0o600))
         self.assertNotIn("secret", self.path.read_text().casefold())
         self.assertNotIn("Made Up", self.path.read_text())
         server.graph.brain_find.return_value = {"status": "ok", "rows": [{"id": f"Personal/Task:{n:016x}"} for n in range(30)]}
@@ -252,6 +257,34 @@ class Lookups(unittest.TestCase):
         server.text.brain_read.side_effect = Refused("UNKNOWN_REF")
         with self.assertRaisesRegex(Refused, "UNKNOWN_REF"):
             self.call("brain_read", ref=self.page)
+
+    def test_refs_are_shown_only_to_who_holds_every_workspace_they_came_from(self):
+        server.graph.brain_find.return_value = {"status": "ok", "rows": [{"id": self.row, "ws": "Personal"}, {"id": "TGP/Person:" + "c3" * 8, "ws": "TGP"}]}
+        self.call("brain_find", query="q")
+
+        def shown():
+            return json.loads(self.call("brain_read", ref="lookups")["text"].splitlines()[-1])
+
+        self.assertEqual((shown()["op"], "refs" in shown(), "ws" in shown(), shown()["n"]), ("brain_find", False, False, 2))
+        self.host.held = frozenset({"Personal", "TGP"})
+        self.assertEqual(len(shown()["refs"]), 2)
+
+    def test_the_answer_does_not_wait_for_the_log(self):
+        hold, started = threading.Event(), threading.Event()
+
+        def slow(*_):
+            started.set()
+            hold.wait(5)
+
+        with mock.patch.object(server, "_append", side_effect=slow) as written:
+            began = time.monotonic()
+            for _ in range(server.LOG_QUEUE + 5):  # the writer is stuck: the queue fills and further lines are dropped
+                self.assertEqual(server.run("brain_map", {"_client": "claude"}, {"host": self.host})["status"], "ok")
+            self.assertLess(time.monotonic() - began, 2)
+            self.assertTrue(started.wait(2))
+            hold.set()
+            server._WAITING.join()
+        self.assertLessEqual(written.call_count, server.LOG_QUEUE + 1)
 
     def test_only_jims_chat_reads_the_log_newest_first(self):
         self.call("brain_map", "codex")

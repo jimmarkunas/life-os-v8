@@ -4,6 +4,7 @@ import types
 import unittest
 from datetime import date
 from pathlib import Path
+from unittest import mock
 
 
 _MODULES = (
@@ -46,7 +47,18 @@ workspace.UNKNOWN = "unknown"
 workspace.NS_REAL = "real"
 workspace_read = types.ModuleType("lifeos.platform.graph.graph_workspace_read")
 workspace_read.TARGETS = {"notion:target-companies", "drive:target-companies"}
-workspace_read.Reader = object
+class FakeReader:
+    def __init__(self, *_args, **_kwargs):
+        pass
+
+    def _scope(self):
+        return "test", ("Personal",)
+
+    def may(self, _operation):
+        return True
+
+
+workspace_read.Reader = FakeReader
 for child in (graph_index, graph_life_key, workspace, workspace_read):
     setattr(graph_package, child.__name__.rsplit(".", 1)[1], child)
     sys.modules[child.__name__] = child
@@ -169,19 +181,43 @@ class ProactiveOverlay(unittest.TestCase):
         return proactive.late_signals([row], {"Todoist": "Dec 29, 2026"}, TODAY)[0]
 
     def briefing(self, found, late=(), answers=(), down=(), graph=True):
-        def rows(_run):
+        def rows(_host, _caller, _own):
             if not graph:
                 raise OSError
-            return found
+            return [], [], {"Personal"}
 
         def answered():
             if answers is None:
                 raise OSError
             return {m.group(1).lower() for a in answers if (m := proactive.FEEDBACK.match(a))}
 
-        reader = types.SimpleNamespace(_scope=lambda: None, cached=lambda _key, read: rows(read), may=lambda _op: True)
-        workspace_read.Reader = lambda *_args, **_more: reader
-        return proactive.for_caller(None, answered, "client", TODAY, access=None, late=list(late), down=down)
+        host = types.SimpleNamespace(scope=lambda _caller: {"Personal"}, aura=lambda *_a, **_k: [], today=lambda: TODAY.isoformat())
+        with mock.patch.object(proactive, "_brain_rows", side_effect=rows), mock.patch.object(proactive, "detect", return_value=found):
+            return proactive.for_caller(None, answered, "client", TODAY, access=None, late=list(late), down=down,
+                                        brain_host=host)
+
+    def test_daily_briefing_uses_the_merged_brain_graph_and_names_a_failed_read(self):
+        from brain import graph as brain_graph
+
+        current = record("Task", "current", "Current JFM task", source="jira:jfm", status="To Do")
+        stale = record("Task", "stale", "Old V7 JFM task", source="jira:jfm", status="To Do")
+        rows_seen = []
+        snapshot = types.SimpleNamespace(records={current["id"]: current}, links={})
+        host = types.SimpleNamespace(scope=lambda _caller: {"Personal"}, aura=lambda *_a, **_k: [],
+                                     today=lambda: TODAY.isoformat())
+        reader = FakeReader()
+        with mock.patch.object(workspace_read, "Reader", lambda *_a, **_k: reader), \
+             mock.patch.object(brain_graph, "_graph", return_value=snapshot), \
+             mock.patch.object(proactive, "detect", side_effect=lambda nodes, links, scope, today: rows_seen.extend(nodes) or []):
+            answer = proactive.for_caller(None, lambda: set(), "client", TODAY, access=None, brain_host=host)
+        self.assertEqual([row["name"] for row in rows_seen], ["Current JFM task"])
+        self.assertNotIn(stale["name"], [row["name"] for row in rows_seen])
+        self.assertEqual((answer["status"], answer["not_checked"]), ("ok", []))
+        with mock.patch.object(brain_graph, "_graph", side_effect=OSError("not read")):
+            unread = proactive.for_caller(None, lambda: set(), proactive.BRIEFING, TODAY, access=None, brain_host=host)
+        self.assertEqual(unread["status"], "partial")
+        self.assertEqual(unread["not_checked"], [proactive.GRAPH])
+        self.assertIn(proactive.GRAPH, unread["text"])
 
     def test_an_answer_holds_until_the_evidence_or_the_snooze_date_changes(self):
         item = self.late("t1", "2026-12-20")

@@ -76,6 +76,30 @@ def _scope(allowed):
     return {BUILD} if allowed == {BUILD} else allowed - {BUILD, "TGP"}  # TGP never comes out, whatever is asked
 
 
+def _brain_rows(host, caller, own):
+    """The same merged, permission-checked graph that brain_find reads; no separate V7-area view."""
+    from brain import graph as brain_graph
+
+    class ScopedHost:
+        def scope(self, asked):
+            return ("Personal",) if own else host.scope(asked)
+
+        def aura(self, statement, **params):
+            return host.aura(statement, **params)
+
+        def today(self):
+            return host.today()
+
+    scoped = ScopedHost()
+    scope = brain_graph._scope(scoped, caller)
+    graph = brain_graph._graph(scoped, caller, scope)
+    links = [
+        {"type": key[0], "src": key[1], "dst": key[2], **link}
+        for key, link in graph.links.items()
+    ]
+    return list(graph.records.values()), links, scope
+
+
 def _seen(item):
     """The day a record or link was last seen: a link says it (`seen_on`), a record says it in its source version."""
     return _day(item.get("seen_on")) or _day(item.get("source_version"))
@@ -604,21 +628,14 @@ def code(signal):
     return "sig-" + digest.translate(str.maketrans("0123456789", "ghijklmnop"))
 
 
-def wire(environ, answers):
+def wire(environ, answers, brain_host=None):
     """-> `signals(client id, today)` for jim_context, or None while the switch is off. `answers()` gives what `FEEDBACK`
-    finds in memory: the codes Jim answered."""
+    finds in memory: the codes Jim answered. Graph candidates come from brain_find's merged, permission-checked read."""
     if not enabled(environ.get("GRAPH_PROACTIVE")):
         return None
-    login = [
-        (environ.get("NEO4J_AURA_FREE_URI") or "").strip(),
-        (environ.get("NEO4J_AURA_FREE_USERNAME") or "").strip(),
-        (environ.get("NEO4J_AURA_FREE_PASSWORD") or "").strip(),
-    ]
-    try:
-        run = gw.AuraArea(gwr.Driver(*login, timeout=5)).run
-    except Exception:  # noqa: BLE001  no or a wrong login: the part says unknown and the gateway starts
-        run = None
-    return lambda client_id, today, **more: for_caller(run, answers, client_id, today, **more)
+    return lambda client_id, today, **more: for_caller(
+        None, answers, client_id, today, brain_host=brain_host, **more
+    )
 
 
 BRIEFING = object()  # stands for the `daily_briefing` operation in place of a client id; no caller can send it
@@ -635,7 +652,7 @@ class _Briefing(gwr.Reader):
         return tool == "memory_recall"  # only the codes of Jim's answers are read, never a memory
 
 
-def for_caller(run, answers, client_id, today, access=mcp_access.load, projects=(), late=(), down=()):
+def for_caller(run, answers, client_id, today, access=mcp_access.load, projects=(), late=(), down=(), brain_host=None):
     """The `signals` part for one signed-in caller: at most three items and the same as `text`. It never breaks the pack
     around it: a source that cannot be read (`down`, or the graph) is named and the rest is shown. When Jim's answers cannot
     be read nothing is shown, because a dismissed signal must not come back."""
@@ -651,9 +668,10 @@ def for_caller(run, answers, client_id, today, access=mcp_access.load, projects=
         except Exception:  # noqa: BLE001  an unreadable grant file is a no
             break
         try:
-            found = reader.cached(
-                ("signals", today.isoformat()), lambda r: detect(*r.signal_rows(), r._scope()[1], today)
-            )
+            if brain_host is None:
+                raise gi.Refused("SOURCE_UNAVAILABLE")
+            records, links, scope = _brain_rows(brain_host, client_id, own)
+            found = detect(records, links, scope, today)
         except Exception:  # noqa: BLE001  never a message or a value
             found, down = [], [*down, GRAPH]
         # a stored commitment or task cannot be matched to an answered item while its own source is down

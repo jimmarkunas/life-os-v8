@@ -16,6 +16,37 @@ from brain.contract import Refused
 
 
 class Server(unittest.TestCase):
+    def test_a_slow_memory_warm_does_not_delay_the_first_answer(self):
+        warm_started, release_warm, index_started = threading.Event(), threading.Event(), threading.Event()
+        state = {}
+
+        def slow_warm(_host):
+            warm_started.set()
+            self.assertTrue(release_warm.wait(2))
+
+        def index(_host):
+            index_started.set()
+            return {"status": "ok"}
+
+        with mock.patch.object(server.text, "warm", side_effect=slow_warm), \
+                mock.patch.object(server.text, "index", side_effect=index), \
+                mock.patch.object(server.text, "_recent"), \
+                mock.patch.object(server, "_run", return_value={"status": "ok"}), \
+                mock.patch.object(server, "_log"):
+            try:
+                started = time.monotonic()
+                server.wire(object(), state)
+                self.assertTrue(warm_started.wait(1))
+                answer = server.run("brain_map", {"_client": "claude"}, state)
+                elapsed = time.monotonic() - started
+                self.assertEqual(answer, {"status": "ok"})
+                self.assertLess(elapsed, 0.15)
+                self.assertFalse(index_started.is_set())
+            finally:
+                release_warm.set()
+                state["stop"].set()
+            self.assertTrue(index_started.wait(1))
+
     def test_gateway_notion_clients_are_thread_local_and_share_attempt_pacing(self):
         path = pathlib.Path(__file__).parents[1] / "gateway/files/lifeos/platform/brain_host.py"
         spec = importlib.util.spec_from_file_location("made_up_paced_host", path)

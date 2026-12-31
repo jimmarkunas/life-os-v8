@@ -25,6 +25,7 @@ def load():
         "_commitment_answer",
         "_with_overdue_signal",
         "_briefing_input",
+        "wire",
     }
     values = {"LABELS", "DIRECTIONS", "LISTS", "NOTE", "_NAME", "_OWES", "_STEP_OWNER", "_NOBODY", "PARTY_NOTE"}
     body = [
@@ -33,6 +34,12 @@ def load():
         if isinstance(node, ast.FunctionDef) and node.name in names
         or isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") in values
     ]
+    wired = {}
+
+    def signal_wire(environ, answers, brain_host=None):
+        wired.update(environ=environ, brain_host=brain_host, answers=answers)
+        return "signals"
+
     scope = {
         "date": date,
         "hashlib": hashlib,
@@ -47,13 +54,19 @@ def load():
         "JIRA_OWED_SHOWN": 30,
         "MERGED_OWED_SHOWN": 100,
         "TITLE_CHARS": 120,
-        "graph_proactive": SimpleNamespace(late_signals=lambda rows, seen, today: rows),
+        "graph_proactive": SimpleNamespace(late_signals=lambda rows, seen, today: rows,
+                                            FEEDBACK=object(), wire=signal_wire),
+        "followup_threads": SimpleNamespace(switched_on=lambda _environ: False),
+        "memory_honcho": SimpleNamespace(client_from_env=lambda _environ: None, live_codes=lambda *_args: set()),
+        "configured_id": lambda _name, _environ: "",
+        "read_people_table": lambda _since, _environ: [],
+        "CT": timezone.utc,
         "_held_back": lambda text: "secret" in str(text),
         "_ct": str,
         "_unknown": lambda source: {"status": "unknown", "source": source},
     }
     exec(compile(ast.Module(body=body, type_ignores=[]), str(path), "exec"), scope)
-    return SimpleNamespace(**{name: scope[name] for name in names})
+    return SimpleNamespace(**{name: scope[name] for name in names}, wired=wired)
 
 
 JIM = load()
@@ -69,6 +82,14 @@ def source(name, **groups):
 
 
 class CommitmentView(unittest.TestCase):
+    def test_jim_context_passes_its_brain_host_to_the_signal_reader(self):
+        host = object()
+        state = {"host": host}
+        environ = {"GRAPH_PROACTIVE": "on"}
+        JIM.wire(environ, state, {})
+        self.assertEqual(JIM.wired["brain_host"], host)
+        self.assertEqual(state["signals"], "signals")
+
     def test_full_count_then_cut_keeps_legacy_sections(self):
         threads = [
             {

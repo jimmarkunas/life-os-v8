@@ -34,6 +34,7 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 
 STATE = Path.home() / ".lifeos" / "v8"
@@ -43,6 +44,10 @@ STEMS = {("vscode", "claude"): "vsc-cc", ("vscode", "codex"): "vsc-cx", ("orca",
 NAME = re.compile("(?:" + "|".join(STEMS.values()) + ")[1-9][0-9]?")
 APP_CHATS = 2
 APP_FILES = Path.home() / "Library" / "Application Support" / "Claude" / "claude-code-sessions"  # the app's own record of each chat
+CLAUDE = Path.home() / ".claude"  # sessions/<pid>.json of each running chat, projects/<folder>/<chat>.jsonl of each transcript
+CHAT_ID = re.compile(r"local_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+CHAT_LINK = "claude://claude.ai/epitaxy/"  # the app's own link to one chat; the app may change it, so `show` proves what happened
+FOUND_MAX, FIND_BY, PROMPT_MAX = 20, 12, 5000  # rows of one answer; seconds for reading transcripts; characters of a first message
 WAKE_BY = 120  # seconds a Claude chat has to begin a task it took
 ORCA = "/usr/local/bin/orca"
 ORCA_FOLDERS = Path.home() / "orca" / "workspaces" / "life-os-v8"  # each chat's own worktree is <name>-v8
@@ -646,6 +651,93 @@ def app_place(chat):
     return ("on_screen" if chat.get("session") in layout.get("on_screen", []) else "hidden"), when
 
 
+def ran_with(about):
+    """The words that find a chat, in one lower-case text: its agent name, titles, folder, ticket keys and the days it began and was last used."""
+    session = about["cliSessionId"]
+    days = [time.strftime("%Y-%m-%d", time.localtime(about[key] / 1000)) for key in ("createdAt", "lastActivityAt") if isinstance(about.get(key), (int, float))]
+    tickets = [task.get("ticket") for task in once("tasks", lambda: [read(path) for path in (STATE / "tasks").glob("*.json")]) if task.get("session") == session]
+    branches = [about.get("branch"), *(about.get("writtenBranches") or []), *(about.get("previousTitles") or [])]
+    return " ".join(map(str, [named(session).get("name", ""), about.get("title"), about.get("cwd"), *days, *tickets, *branches])).lower()
+
+
+def spoke(path, words):
+    """Do all these words stand in what was said in this transcript? Only yes or no leaves here, never a line of it."""
+    try:
+        text = path.read_bytes().lower()
+    except OSError:
+        return False
+    left = {word.encode() for word in words}
+    if not all(word in text for word in left):
+        return False
+    for line in text.splitlines():
+        if b'"type":"user"' in line or b'"type":"assistant"' in line:
+            left = {word for word in left if word not in line}
+    return not left
+
+
+def find_chats(asked):
+    """The chats of the Claude app that all these words find, archived ones too, newest first, as JSON. Read live; nothing is kept."""
+    words = asked.lower().split()
+    with snapshot():
+        records = sorted((about for about in app_records() if CHAT_ID.fullmatch(str(about.get("sessionId")))),
+                         key=lambda about: about.get("lastActivityAt") or 0, reverse=True)
+        found, where, late = [about for about in records if all(word in ran_with(about) for word in words)], "records", False
+        found.sort(key=lambda about: named(about["cliSessionId"]).get("name") not in words)  # who holds that name now, before titles that mention it
+        if not found and words:
+            where, until = "transcripts", time.monotonic() + FIND_BY
+            paths = {path.stem: path for path in (CLAUDE / "projects").glob("*/*.jsonl")}
+            for about in records:
+                if late := time.monotonic() > until:
+                    break
+                if about["cliSessionId"] in paths and spoke(paths[about["cliSessionId"]], words):
+                    found.append(about)
+        running = {one.get("sessionId") for one in map(read, (CLAUDE / "sessions").glob("*.json")) if os.path.basename(ps("comm", one.get("pid", 0))) == "claude"}
+        rows = [{"agent": named(about["cliSessionId"]).get("name", ""), "id": about["sessionId"], "title": str(about.get("title") or ""),
+                 "folder": Path(str(about.get("cwd") or "")).name,
+                 "last_activity": time.strftime("%Y-%m-%d %I:%M %p %Z", time.localtime((about.get("lastActivityAt") or 0) / 1000)),
+                 "open": about["cliSessionId"] in running or live(named(about["cliSessionId"])), "archived": about.get("isArchived") is True,
+                 "helper": bool(starter(about["cliSessionId"])), "link": CHAT_LINK + about["sessionId"]} for about in found[:FOUND_MAX]]
+    return json.dumps({"total": len(found), "found_in": where, "complete": not late, "chats": rows})
+
+
+def open_link(link):
+    try:
+        return subprocess.run(["/usr/bin/open", link], stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=False).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def show_chat(chat):
+    """Bring one chat on Jim's screen. `open` succeeds even when the app ignores the link, so only a newer focus time in the app's record is proof."""
+    path = next(APP_FILES.glob(f"*/*/{chat}.json"), None) if CHAT_ID.fullmatch(chat) else None
+    before = read(path) if path else {}
+    if before.get("sessionId") != chat:
+        return "refused unknown_chat", 3
+    if not open_link(CHAT_LINK + chat):
+        return "refused open_failed", 7
+    for _ in range(16):
+        time.sleep(0.5)
+        if (read(path).get("lastFocusedAt") or 0) > (before.get("lastFocusedAt") or 0):
+            return f"shown {chat}", 0
+    return f"{'archived' if before.get('isArchived') is True else 'not_confirmed'} {chat}", 0
+
+
+def new_chat(text):
+    """Fill in a new chat: the first line is the folder, the rest the first message. Jim confirms the folder and presses Enter, so it is his own chat."""
+    folder, _, words = text.partition("\n")
+    base = (Path.home() / "Developer").resolve()
+    try:
+        where = (base / re.sub(r"^~/Developer(/|$)", "", folder.strip())).resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return "refused unknown_folder", 3
+    if base not in where.parents or not where.is_dir():
+        return "refused unknown_folder", 3
+    if not words.strip() or len(words) > PROMPT_MAX:
+        return "refused bad_text", 2
+    link = "claude://code/new?" + urllib.parse.urlencode({"folder": str(where), "q": words.strip()}, quote_via=urllib.parse.quote)
+    return ("waiting_for_jim", 0) if open_link(link) else ("refused open_failed", 7)
+
+
 RESET = ("App windows reset that Jim asked for. Use only your own window tools (mcp__ccd_window__*), never a mouse or keys. "
          "1. Read the layout with get_window_layout. 2. Wanted: two chats in split view, you (APP-CC1) on the left and APP-CC2 on the right, "
          "each once. If it is already so, change nothing. 3. Otherwise open APP-CC2 ({right}) on the right with open_session_in "
@@ -1158,6 +1250,14 @@ def gateway(command, text):
     if verb == "reset" and len(words) == 3 and words[2] == "jim_asked" and TICKET.fullmatch(words[0]) and TASK.fullmatch(words[1]):
         said, code = reset(*words[:2])  # The Edge Gateway adds jim_asked only for CHAT-CL1 quoting Jim: the only time the screen may change
         return (f"reset_sent app-cc1 {words[1]}", 0) if not code else (said, code)
+    if verb == "chats" and not words:  # the words come as text: a title is private, and a command can end up in a log
+        return find_chats(text), 0
+    if verb in ("show", "new") and words[-1:] != ["jim_asked"]:
+        return "refused jim_asked_missing", 2  # both change Jim's screen
+    if verb == "show" and len(words) == 2:
+        return show_chat(name)
+    if verb == "new" and len(words) == 1:
+        return new_chat(text)
     if verb == "natives" and not words:
         return "{}", 0
     if verb == "window" and len(words) in (3, 4) and words[1].isdigit():  # which chat runs the bridge that just signed a post?
@@ -1262,7 +1362,8 @@ def _main(argv):
         print("\n".join(rows().values()))
         return 0
     if argv == ["gateway"]:
-        said, code = gateway(os.environ.get("SSH_ORIGINAL_COMMAND", ""), sys.stdin.read(8000) if "start " in os.environ.get("SSH_ORIGINAL_COMMAND", "") else "")
+        asked = os.environ.get("SSH_ORIGINAL_COMMAND", "")
+        said, code = gateway(asked, sys.stdin.read(8000) if re.match(r"\s*(?:v[0-9]+\s+)?(?:start|chats|new)\b", asked) else "")
     elif argv[:1] == ["whoami"] and len(argv) in (2, 3):
         said, code = whoami(argv[1].split(","), *argv[2:]), 0
     elif argv[:1] == ["send"] and len(argv) == 4:

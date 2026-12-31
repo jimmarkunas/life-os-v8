@@ -75,11 +75,13 @@ class Release(unittest.TestCase):
         self.assertEqual(r.unmet(held), [])
 
     def test_a_release_keeps_the_switched_on_grants(self):
-        rows = json.loads((r.ROOT / r.GRANTS).read_text())
-        self.tree[r.GRANTS] = json.dumps(rows).encode()
-        whole = {p: json.dumps({part: type(rows[part])() for part in parts}).encode() for p, parts in r.ACCESS.items()}
+        self.tree.update({name: (r.ROOT / name).read_bytes() for name in r.GRANTS})
+        whole = {p: json.dumps({part: {} if part == "tool_purpose" else [] for part in parts}).encode() for p, parts in r.ACCESS.items()}
         got = {p: json.loads(data) for p, data in r.granted("c", whole).items()}
-        self.assertEqual({part: got[p][part] for p, parts in r.ACCESS.items() for part in parts}, {k: v for k, v in rows.items() if k != "note"})
+        held = {(row["principal"], row["tool"]) for row in got["lifeos/platform/mcp_access.json"]["grants"]}
+        self.assertEqual(held, {("claude-chat", "goals_save"), ("chatgpt-chat", "goals_save"),
+                                *(("claude-chat", tool) for tool in ("app_chats", "app_chat_show", "app_chat_new"))})
+        self.assertEqual(len(got["lifeos/platform/capability_catalog.json"]["capabilities"]), 5)
 
     def test_the_real_list_is_well_formed(self):
         _, files = r.base((r.ROOT / "gateway/base.txt").read_text())

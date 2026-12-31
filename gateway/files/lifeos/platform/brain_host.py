@@ -14,7 +14,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from lifeos.platform import drive_text, google_read, memory_honcho
+from lifeos.platform import app_chats, drive_text, google_read, memory_honcho
 from lifeos.platform.clock import CT
 from lifeos.platform.gate import authorization_gate, mcp_access
 from lifeos.platform.graph import graph_aura, graph_connected, graph_workspace as gw
@@ -37,7 +37,7 @@ OPS = {
     row["name"]: (row["summary"], {k: (v["type"], v["required"]) for k, v in row["parameters"].items()})
     for listed in ("gateway_ops.json", "gateway_ops_v8.json")  # V7's frozen list, then V8's own
     for row in json.loads((Path(__file__).parents[1] / "buzz" / listed).read_text())["operations"]
-    if row["name"].startswith("brain_") or row["name"] == "goals_save"
+    if row["name"].startswith(("brain_", "app_chat")) or row["name"] == "goals_save"
 }
 
 
@@ -365,7 +365,7 @@ def jira_login(base, email, token):
 
 
 def route(op, args, tenant):
-    return "personal", "write" if op == "goals_save" else "read", "buzz", "buzz"
+    return "personal", "write" if op in ("goals_save", "app_chat_show", "app_chat_new") else "read", "buzz", "buzz"
 
 
 def pointing(ask, state):
@@ -386,6 +386,7 @@ def pointing(ask, state):
 
 def wire(environ, state=STATE):
     """Start the brain when the release holds it and its tools are the ones registered here. Off with BRAIN=off."""
+    app_chats.STATE["environ"] = environ  # the chat finder works without the brain
     state.pop("server", None)
     state.pop("host", None)
     if (environ.get("BRAIN") or "").strip().lower() == "off":
@@ -406,6 +407,8 @@ def wire(environ, state=STATE):
 
 
 def run(op, args, state):
+    if op.startswith("app_chat"):
+        return app_chats.run(op, args)
     if op == "goals_save":
         if state.get("host") is None:
             raise BrainError("source_unavailable")

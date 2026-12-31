@@ -58,6 +58,8 @@ _MONEY = (
     )
 )
 _JIRA_REF = re.compile(r"^jira:project ([A-Z][A-Z0-9]+)$")
+_JFM_REF = "jira:project JFM"
+_JFM_QUARTER = re.compile(r"^goals-20\d\d-q[1-4]$")
 _META = ("name", "day", "decided")  # a `meta` row keeps its title, its day and its workspace only
 _SPLIT, _DAY = re.compile(r"[,;/\n]+"), re.compile(r"^20\d\d-\d\d-\d\d$")
 _SUPERSEDED = re.compile(r"\bsuperseded by\b", re.IGNORECASE)
@@ -71,10 +73,17 @@ def _v7():
     """V7's fixed statements and key functions: the only place that imports lifeos."""
     from lifeos.platform.graph import graph_index as gi
     from lifeos.platform.graph import graph_workspace as gw
+    from lifeos.platform.graph import graph_workspace_exclude
     from lifeos.platform.graph.graph_life_key import id_key, key, term
 
+    def jfm_reason(issue):
+        checked = graph_workspace_exclude.jira_without_link_addresses(issue)
+        return ("WORKSPACE_UNCLEAR" if graph_workspace_exclude.names_bytalos(checked)
+                else graph_workspace_exclude.ticket_left_out(checked))
+
     return types.SimpleNamespace(
-        gw=gw, totals=(gi.READ_TOTAL_NODES, gi.READ_TOTAL_RELS), id_key=id_key, key=key, term=term
+        gw=gw, jfm_reason=jfm_reason,
+        totals=(gi.READ_TOTAL_NODES, gi.READ_TOTAL_RELS), id_key=id_key, key=key, term=term
     )
 
 
@@ -234,6 +243,75 @@ def _jira(rows, build, rules=()):
                 build.link("BLOCKS", ids[r["key"]], ids[other])
 
 
+def _jfm(rows, build):
+    """JFM Epics are V7-compatible Projects and Goals; their child issues are Tasks in Personal."""
+    v7 = build.v7
+    projects, goals, allowed_epics, direct_tasks, tasks = {}, {}, set(), {}, {}
+
+    def leave(reason):
+        if reason:
+            build.notes[f"jfm_left_out:{reason}"] += 1
+
+    for row in rows:
+        if row.get("type") != "Epic":
+            continue
+        key = row.get("key")
+        if not isinstance(key, str) or not key.startswith("JFM-"):
+            raise ValueError("JFM_SOURCE_SHAPE")
+        reason = v7.jfm_reason(row.get("raw_issue") or {})
+        if reason:
+            leave(reason)
+            continue
+        quarters = sorted(label for label in row.get("labels", ()) if isinstance(label, str) and _JFM_QUARTER.fullmatch(label))
+        project = build.node("Project", "Personal", v7.id_key("project", key), name=_text(row.get("summary")),
+                             status=_text(row.get("status"), 40), due=_day(row.get("due")), ticket=key)
+        goal = build.node("Goal", "Personal", v7.id_key("goal", key), name=_text(row.get("summary")),
+                          status=_text(row.get("status"), 40), quarter=quarters[-1] if quarters else None)
+        projects[key], goals[key] = project, goal
+        allowed_epics.add(key)
+
+    # Jira's second reader asks direct children of kept epics, then one level of children below those tasks.
+    for row in rows:
+        parent, epic = row.get("parent"), row.get("epic")
+        key = row.get("key")
+        if row.get("type") == "Epic" or parent not in allowed_epics or epic not in allowed_epics:
+            continue
+        if not isinstance(key, str) or not key.startswith("JFM-"):
+            raise ValueError("JFM_SOURCE_SHAPE")
+        reason = v7.jfm_reason(row.get("raw_issue") or {})
+        if reason:
+            leave(reason)
+            continue
+        task = build.node("Task", "Personal", v7.id_key("task", key), name=_text(row.get("summary")),
+                          status=_text(row.get("status"), 40), due=_day(row.get("due")), ticket=key)
+        tasks[key] = task
+        direct_tasks[key] = row
+
+    subtasks = {}
+    for row in rows:
+        key, parent = row.get("key"), row.get("parent")
+        if row.get("type") == "Epic" or key in tasks or parent not in direct_tasks:
+            continue
+        if not isinstance(key, str) or not key.startswith("JFM-"):
+            raise ValueError("JFM_SOURCE_SHAPE")
+        reason = v7.jfm_reason(row.get("raw_issue") or {})
+        if reason:
+            leave(reason)
+            continue
+        subtasks[key] = build.node("Task", "Personal", v7.id_key("task", key), name=_text(row.get("summary")),
+                                   status=_text(row.get("status"), 40), due=_day(row.get("due")), ticket=key)
+
+    for key, row in direct_tasks.items():
+        epic = row["epic"]
+        task = tasks[key]
+        build.link("PART_OF", task, projects[epic])
+        build.link("PART_OF", task, goals[epic])
+    for row in rows:
+        key, parent = row.get("key"), row.get("parent")
+        if key in subtasks and parent in tasks:
+            build.link("PART_OF", subtasks[key], tasks[parent])
+
+
 def _decisions(rows, build, _rules=()):
     """TGP when anything of the row names TGP, else Bytalos. A row with a money amount never enters the graph. Links only
     where the row itself holds one: to a page of the source list, and to the row that superseded it. None for TGP."""
@@ -369,8 +447,9 @@ def _database(readers, source_id):
 def _issues(readers, project):
     out, token = [], None
     for _ in range(100):
-        params = {"jql": f"project = {project} AND (issuetype = Epic OR statusCategory != Done)", "maxResults": 100,
-                  "fields": "summary,status,duedate,parent,issuetype,issuelinks",
+        jql = f"project = {project}" if project == "JFM" else f"project = {project} AND (issuetype = Epic OR statusCategory != Done)"
+        fields = "summary,status,duedate,parent,issuetype,issuelinks" + (",labels,description" if project == "JFM" else "")
+        params = {"jql": jql, "maxResults": 100, "fields": fields,
                   **({"nextPageToken": token} if token else {})}  # fmt: skip
         data = readers.jira("/rest/api/3/search/jql", params)
         out += data["issues"]
@@ -392,10 +471,14 @@ def _issues(readers, project):
             up = parent[up]
         live = (f.get("status") or {}).get("statusCategory", {}).get("key") != "done"
         links = [x for x in f.get("issuelinks") or () if x.get("type", {}).get("name") == "Blocks"]
-        rows.append({"key": i["key"], "type": f["issuetype"]["name"], "summary": f.get("summary"),
-                     "due": f.get("duedate"), "status": (f.get("status") or {}).get("name"),
-                     "parent": parent[i["key"]], "epic": up, "active": live, "open": live,
-                     "blocks": [x["outwardIssue"]["key"] for x in links if x.get("outwardIssue")]})  # fmt: skip
+        row = {"key": i["key"], "type": f["issuetype"]["name"], "summary": f.get("summary"),
+               "due": f.get("duedate"), "status": (f.get("status") or {}).get("name"),
+               "parent": parent[i["key"]], "epic": up, "active": live, "open": live,
+               "blocks": [x["outwardIssue"]["key"] for x in links if x.get("outwardIssue")]}  # fmt: skip
+        if project == "JFM":
+            row["labels"] = f.get("labels") or []
+            row["raw_issue"] = i
+        rows.append(row)
     return rows
 
 
@@ -434,7 +517,7 @@ def _read(name, ref, readers):
 
 def _label(ref):
     found = _JIRA_REF.match(ref)
-    return "jira:" + found.group(1) if found else ref
+    return "jira:jfm" if found and found.group(1) == "JFM" else "jira:" + found.group(1) if found else ref
 
 
 # ------------------------------------------------------------------------------------------------ rows and the load
@@ -458,7 +541,14 @@ def _collect(readers, v7, day, listing, extra=None, labels=None):
     `labels`, when given, is filled with {ref: the source name of its rows} for the tables that career.py reads."""
     table, rules = listing
     notes, done, failed = Counter(), {}, {}
-    uses = {r["ref"].strip("` "): r["use"].strip().lower() for r in table}
+    uses = {}
+    for row in table:
+        ref, use = row["ref"].strip("` "), row["use"].strip().lower()
+        # JFM keeps its existing text row and receives a separate load row. `load` also feeds text.py.
+        if ref == _JFM_REF and uses.get(ref) in ("load", "text") and use in ("load", "text"):
+            uses[ref] = "load" if "load" in (uses[ref], use) else "text"
+        else:
+            uses[ref] = use
     pages = {ref.split(":", 1)[1].replace("-", ""): (r["workspace"].strip(), _text(r["what"]))
              for r in table if (ref := r["ref"].strip("` ")).startswith("notion:") and uses[ref] in ("load", "text")}  # fmt: skip
     for ref, use in uses.items():
@@ -475,7 +565,11 @@ def _collect(readers, v7, day, listing, extra=None, labels=None):
                     labels[ref] = CAREER[name]
                 continue  # career.py reads it
             build = _Build(v7, label, day, notes, pages)
-            BUILDERS[name](_read(name, ref, readers), build, rules)
+            rows = _read(name, ref, readers)
+            if name == "jira" and ref == _JFM_REF:
+                _jfm(rows, build)
+            else:
+                BUILDERS[name](rows, build, rules)
             records, links = _checked(build.records, notes), build.links
             if use == "meta":  # title, day and workspace only
                 records = {i: {k: v for k, v in r.items() if k in (*_COMMON, *_META)} for i, r in records.items()}

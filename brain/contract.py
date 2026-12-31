@@ -44,7 +44,7 @@ FIELDS = {
     "Company": ("visa_route[]", "search_tier", "markets[]"),
     "Task": ("ticket", "status", "due"),
     "Project": ("ticket", "status", "due"),
-    "Goal": ("quarter",),
+    "Goal": ("status", "quarter"),
     "Commitment": ("status", "due", "owed", "due_basis", "ticket"),
     "Meeting": ("day",),
     "Person": ("job_title", "connected_on"),  # both of the LinkedIn export; the day they connected there, not how they met

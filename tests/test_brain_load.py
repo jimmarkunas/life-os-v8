@@ -2,6 +2,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import types
 import unittest
 from unittest import mock
@@ -43,9 +44,9 @@ RULES = [
 ]
 
 
-def issue(key, kind="Task", status="To Do", cat="new", parent=None, links=(), due=None, summary=None):
+def issue(key, kind="Task", status="To Do", cat="new", parent=None, links=(), due=None, summary=None, labels=()):
     fields = {"summary": summary or "Do " + key, "status": {"name": status, "statusCategory": {"key": cat}},
-              "issuetype": {"name": kind}, "duedate": due, "issuelinks": list(links)}  # fmt: skip
+              "issuetype": {"name": kind}, "duedate": due, "issuelinks": list(links), "labels": list(labels)}  # fmt: skip
     return {"key": key, "fields": {**fields, **({"parent": {"key": parent}} if parent else {})}}
 
 
@@ -110,6 +111,19 @@ class Readers:
             issue("BAD-13", "Sub-task", parent="BAD-10")]}  # fmt: skip
 
 
+class JfmReaders(Readers):
+    def __init__(self, issues, uses=("text", "load")):
+        table = [*TABLE, *[["jira:project JFM", "Jim's goals and tasks in Jira", "Personal", use] for use in uses]]
+        super().__init__(table=table)
+        self.jfm_issues, self.jfm_calls = issues, []
+
+    def jira(self, path, params):
+        if "project = JFM" in params.get("jql", ""):
+            self.jfm_calls.append(params)
+            return {"isLast": True, "issues": self.jfm_issues}
+        return super().jira(path, params)
+
+
 class Fake:
     """V7's statements as words, and a made-up area that answers them."""
 
@@ -119,7 +133,7 @@ class Fake:
             record_id=lambda n: f"{n['ws']}/{n['kind']}:{n['key']}",
             link_id=lambda e: f"{e['ws']}/{e['type']}|{e['src']}|{e['dst']}|{e['true_from']}|{e['source']}",
             LOAD_BUMP="bump", READ_AREA_NODES="rn", READ_AREA_LINKS="rl",
-            NODE_WRITE={k: "w:" + k for k in ("Company", "Industry", "Project", "Task", "Commitment", "Decision", "Meeting", "Person", "Skill", "Page")},
+            NODE_WRITE={k: "w:" + k for k in ("Company", "Industry", "Project", "Task", "Goal", "Commitment", "Decision", "Meeting", "Person", "Skill", "Page")},
             LINK_WRITE={k: "l:" + k for k in ("IN_INDUSTRY", "PART_OF", "BLOCKS", "ATTENDED", "DOCUMENTED_IN", "REPLACES", "OWES")},
             LINK_FIELDS=("ws", "true_from", "true_until", "seen_on", "source", "source_version", "basis", "confidence", "suppressed"),
         )  # fmt: skip
@@ -127,6 +141,16 @@ class Fake:
         self.id_key = lambda kind, ident: _h("id", kind, str(ident))
         self.key = lambda kind, name: _h("key", kind, str(name).lower())
         self.term = lambda t: t
+
+        def jfm_reason(issue_row):
+            summary = ((issue_row.get("fields") or {}).get("summary") or "")
+            if re.search(r"(?<![A-Za-z0-9])bytalos(?![A-Za-z0-9])", summary, re.I):
+                return "WORKSPACE_UNCLEAR"
+            if re.search(r"(?<![A-Za-z0-9])tgp(?![A-Za-z0-9])", summary, re.I):
+                return "TGP_LEFT_OUT"
+            return None
+
+        self.jfm_reason = jfm_reason
 
     def _run(self, text_, params):
         self.log.append((text_, params.get("ns")))
@@ -224,6 +248,76 @@ class LoadTest(unittest.TestCase):
         self.assertEqual([r.get("status") for r in by("Decision") if r["name"] == "Pick a vendor"], ["Approved"])
         self.assertEqual({r["name"]: r["ws"] for r in by("Meeting")}, {"Review": "TGP", "Sync TGP": "TGP"})
         self.assertEqual(by("Meeting")[0].get("people"), None)
+
+    def test_jfm_load_row_keeps_text_use_and_v7_project_goal_task_hierarchy_and_exclusions(self):
+        v7 = Fake()
+        for uses in (("text", "load"), ("load", "text")):
+            readers = JfmReaders([
+                issue("JFM-1", "Epic", status="In Progress", cat="indeterminate", due="2027-10-01",
+                      summary="Quarter plan", labels=("goals-2027-q1",)),
+                issue("JFM-2", parent="JFM-1", status="In Progress", due="2027-10-02", summary="Work item"),
+                issue("JFM-3", "Sub-task", parent="JFM-2", status="Done", due="2027-10-03", summary="Small step"),
+                issue("JFM-4", parent="JFM-1", summary="Bytalos work item"),
+                issue("JFM-5", parent="JFM-1", summary="TGP work item"),
+            ], uses=uses)
+            done, failed, notes, source_uses = load._collect(
+                readers, v7, "2026-12-31", sources.read(readers)
+            )
+            self.assertEqual(source_uses["jira:project JFM"], "load")
+            self.assertEqual(len(readers.jfm_calls), 1)
+            self.assertEqual(readers.jfm_calls[0]["jql"], "project = JFM")
+            self.assertIn("labels", readers.jfm_calls[0]["fields"])
+            self.assertIn("description", readers.jfm_calls[0]["fields"])
+            records, links = done["jira:jfm"]
+            project_id = f"Personal/Project:{v7.id_key('project', 'JFM-1')}"
+            goal_id = f"Personal/Goal:{v7.id_key('goal', 'JFM-1')}"
+            task_id = f"Personal/Task:{v7.id_key('task', 'JFM-2')}"
+            subtask_id = f"Personal/Task:{v7.id_key('task', 'JFM-3')}"
+            self.assertEqual((records[project_id]["name"], records[project_id]["status"], records[project_id]["due"]),
+                             ("Quarter plan", "In Progress", "2027-10-01"))
+            self.assertEqual((records[goal_id]["name"], records[goal_id]["status"], records[goal_id]["quarter"]),
+                             ("Quarter plan", "In Progress", "goals-2027-q1"))
+            self.assertEqual((records[task_id]["status"], records[task_id]["due"], records[task_id]["ticket"]),
+                             ("In Progress", "2027-10-02", "JFM-2"))
+            self.assertEqual((records[subtask_id]["status"], records[subtask_id]["ticket"]), ("Done", "JFM-3"))
+            self.assertNotIn("JFM-4", str(records))
+            self.assertNotIn("JFM-5", str(records))
+            self.assertEqual(notes["jfm_left_out:WORKSPACE_UNCLEAR"], 1)
+            self.assertEqual(notes["jfm_left_out:TGP_LEFT_OUT"], 1)
+            self.assertEqual({(e["type"], e["src"], e["dst"]) for e in links.values()},
+                             {("PART_OF", task_id, project_id), ("PART_OF", task_id, goal_id),
+                              ("PART_OF", subtask_id, task_id)})
+            self.assertNotIn("jira:jfm", failed)
+
+    def test_jfm_snapshot_withdraws_a_task_missing_after_a_move_without_a_same_source_conflict(self):
+        v7 = Fake()
+        day = "2026-12-31"
+        goal_id = f"Personal/Goal:{v7.id_key('goal', 'JFM-1')}"
+        staying_id = f"Personal/Task:{v7.id_key('task', 'JFM-2')}"
+        moved_id = f"Personal/Task:{v7.id_key('task', 'JFM-3')}"
+        old = {
+            goal_id: {"kind": "Goal", "ws": "Personal", "key": v7.id_key("goal", "JFM-1"), "source": "jira:jfm",
+                      "source_version": "2026-12-28", "name": "Plan", "quarter": "goals-2027-q1"},
+            staying_id: {"kind": "Task", "ws": "Personal", "key": v7.id_key("task", "JFM-2"), "source": "jira:jfm",
+                                      "source_version": "2026-12-28", "name": "Old name", "status": "To Do",
+                                      "due": "2026-12-30", "ticket": "JFM-2", "suppressed": False},
+            moved_id: {"kind": "Task", "ws": "Personal", "key": v7.id_key("task", "JFM-3"), "source": "jira:jfm",
+                                    "source_version": "2026-12-28", "name": "Moved away", "status": "To Do",
+                                    "ticket": "JFM-3", "suppressed": False},
+        }
+        v7.n.update(old)
+        readers = JfmReaders([
+            issue("JFM-1", "Epic", status="In Progress", cat="indeterminate", summary="Plan Q1",
+                  labels=("goals-2027-q1",)),
+            issue("JFM-2", parent="JFM-1", status="To Do", due="2027-11-08", summary="New name"),
+        ])
+        collected = load._collect(readers, v7, day, sources.read(readers))
+        written = load.load(v7, collected, v7)
+        self.assertNotIn("jira:jfm", written["failed"])
+        self.assertEqual(v7.n[staying_id]["due"], "2027-11-08")
+        self.assertEqual(v7.n[staying_id]["source_version"], day)
+        self.assertNotIn("conflicts", v7.n[staying_id])
+        self.assertTrue(v7.n[moved_id]["suppressed"])
 
     def test_checks(self):
         recs, links = self.rows()

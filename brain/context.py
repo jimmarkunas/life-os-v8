@@ -224,7 +224,7 @@ def account(op, given, shown, ref="", failed=(), room=60_000):
     check = {
         "found_but_left_out": _some(beyond),
         "sources_disagree": _some(differ),
-        "inferred_not_confirmed": _some([c["claim"] for c in known if c["basis"] in ("inferred", "unverified")]),
+        "inferred_not_confirmed": _some([c["claim"] for c in known if c["basis"] == "inferred"]),
         "could_not_read": _some([*shown.get("could_not_read", ()), *failed]),
         "superseded": ({"count": len(history), "first": history} if (history := [
             {"ref": _short(p.get("ref") or _UNKNOWN), "date": _on(p.get("edited")),

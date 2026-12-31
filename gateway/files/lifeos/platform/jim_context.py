@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 import re
 import time
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from lifeos.platform import ct_stamp, followup_threads, memory_honcho
 from lifeos.platform.clock import CT
@@ -516,11 +517,16 @@ def _todoist(state, now):
         for label, name in LABELS.items():
             if label in (row.get("labels") or []):
                 due = row.get("due") if isinstance(row.get("due"), dict) else {}
+                due_date = due.get("date")
                 out[name].append(
                     {
                         "task_id": str(row.get("id")),
                         "text": str(row.get("content") or "")[:TITLE_CHARS],
-                        "due": due.get("date"),
+                        "party": {"name": "unknown", "basis": "unknown"},
+                        "due": due_date,
+                        "date_basis": "source" if due_date else "unknown",
+                        "source": ["Todoist"],
+                        "source_refs": [],
                     }
                 )
     return {
@@ -551,12 +557,126 @@ def _followup(state, now):
         found = [t for t in threads if t.get("direction") == direction]
         out[direction] = {
             "count": len(found),
-            "items": [
-                {"id": t["id"], "next_move": t["next_move"], "checkpoint_due": t["checkpoint_due"]}
-                for t in found[:LIMIT]
-            ],
+            "items": [_followup_item(t) for t in found[:LIMIT]],
         }
     return out
+
+
+def _followup_item(thread):
+    due = thread.get("checkpoint_due")
+    return {
+        "thread_id": thread["id"],
+        "next_move": thread["next_move"],
+        "party": _thread_party(thread),
+        "due": due,
+        "date_basis": (thread.get("date_basis") or "source") if due else "unknown",
+        "source": ["Followup threads"],
+        "source_refs": list(thread.get("source_refs") or []),
+    }
+
+
+def _thread_party(thread):
+    """Keep a named party only when the followup reader marked it as a guess; Jim is not the other party."""
+    name = thread.get("person")
+    basis = thread.get("person_basis")
+    if not name or basis != "guess" or str(name).strip().casefold() == "jim":
+        return {"name": "unknown", "basis": "unknown"}
+    return {"name": str(name), "basis": "guess"}
+
+
+def _source_has_id(source_refs, ident):
+    """Match an exact identifier in the thread's own link, never in its wording."""
+    if not ident:
+        return False
+    token = str(ident)
+    for ref in source_refs or []:
+        if not isinstance(ref, str):
+            continue
+        parts = urlsplit(unquote(ref))
+        if token in parts.path.strip("/").split("/") or token in parts.fragment.split("/"):
+            return True
+        if any(value == token and re.search(r"(?:id|key)$", name, re.I) for name, value in parse_qsl(parts.query)):
+            return True
+    return False
+
+
+def _commitments(todoist, followup, jira, today):
+    """Merge only exact task ids or ticket keys carried by a followup source link."""
+    by_direction = {"owed_by_jim": [], "owed_to_jim": []}
+    source_status = {}
+    for name, part in (("todoist", todoist), ("followup", followup), ("jira", jira)):
+        if part is not None:
+            source_status[name] = {
+                key: part.get(key)
+                for key in ("status", "source", "fetched_ct", "freshness_ct", "truncated", "left_out")
+                if key in part
+            }
+    task_items = []
+    for direction in ("owed_by_jim", "owed_to_jim"):
+        task_items.extend(
+            (direction, item, "task_id")
+            for item in ((todoist or {}).get(direction) or {}).get("items") or []
+        )
+    if jira:
+        task_items.extend(("owed_by_jim", item, "key") for item in (jira.get("owed_by_jim") or {}).get("items") or [])
+
+    matched_threads = set()
+    for direction, task, id_field in task_items:
+        item = dict(task)
+        item["party"] = {"name": "unknown", "basis": "unknown"}
+        item["date_basis"] = item.get("date_basis") or ("source" if item.get("due") else "unknown")
+        item["source"] = list(item.get("source") or [])
+        item["source_refs"] = list(item.get("source_refs") or [])
+        ident = item.get(id_field)
+        for thread_index, thread in enumerate(((followup or {}).get(direction) or {}).get("items") or []):
+            if _source_has_id(thread.get("source_refs"), ident):
+                item["party"] = thread.get("party") or {"name": "unknown", "basis": "unknown"}
+                item["source"] = list(dict.fromkeys(item["source"] + list(thread.get("source") or [])))
+                item["source_refs"] = list(dict.fromkeys(item["source_refs"] + list(thread.get("source_refs") or [])))
+                item["thread_id"] = thread.get("thread_id")
+                item["next_move"] = thread.get("next_move")
+                matched_threads.add((direction, thread_index))
+                break
+        by_direction[direction].append(item)
+
+    for direction in ("owed_by_jim", "owed_to_jim"):
+        for thread_index, thread in enumerate(((followup or {}).get(direction) or {}).get("items") or []):
+            if (direction, thread_index) not in matched_threads:
+                by_direction[direction].append(dict(thread))
+        by_direction[direction].sort(
+            key=lambda item: (
+                item.get("due") or "9999",
+                str(item.get("task_id") or item.get("key") or item.get("thread_id") or ""),
+            )
+        )
+
+    overdue_items = []
+    for direction, items in by_direction.items():
+        for item in items:
+            due = item.get("due")
+            if not due:
+                continue
+            try:
+                due_day = date.fromisoformat(str(due)[:10])
+            except ValueError:
+                continue
+            if due_day < today:
+                overdue_items.append(
+                    {
+                        "direction": direction,
+                        "due": due,
+                        "source": item.get("source") or [],
+                        "task_id": item.get("task_id"),
+                        "key": item.get("key"),
+                        "thread_id": item.get("thread_id"),
+                    }
+                )
+    overdue_items.sort(key=lambda item: (str(item["due"]), str(item.get("task_id") or item.get("key") or item.get("thread_id") or "")))
+    return {
+        "source_status": source_status,
+        **{direction: {"count": len(items), "items": items} for direction, items in by_direction.items()},
+        "overdue": {"count": len(overdue_items), "items": overdue_items[:LIMIT]},
+    }
 
 
 def _jira_owed(state, now):
@@ -573,7 +693,15 @@ def _jira_owed(state, now):
         return _unknown(source)
     dated = [row for row in rows if row.get("due") and row["key"].partition("-")[0] in OWED_PROJECTS]
     items = [
-        {"key": row["key"], "text": str(row.get("summary") or "")[:TITLE_CHARS], "due": row["due"]}
+        {
+            "key": row["key"],
+            "text": str(row.get("summary") or "")[:TITLE_CHARS],
+            "party": {"name": "unknown", "basis": "unknown"},
+            "due": row["due"],
+            "date_basis": "source",
+            "source": ["Jira"],
+            "source_refs": [],
+        }
         for row in sorted(dated, key=lambda row: row["due"])
         if not _held_back(row.get("summary"))
     ]
@@ -645,9 +773,9 @@ def run(op, args, state):
         got["signals"] = signals(args["_client"], now.astimezone(CT).date(), listed_tickets)
         timing["signals"] = round(time.monotonic() - started, 2)
     vision, text = got["goals"]
-    commitments = {"todoist": got["todoist"], "followup": got["followup"]}
-    if "jira_owed" in got:
-        commitments["jira"] = got["jira_owed"]
+    commitments = _commitments(
+        got["todoist"], got["followup"], got.get("jira_owed"), now.astimezone(CT).date()
+    )
     return {
         "goals": vision,
         "location": _location(now, text, got["pointers"]),

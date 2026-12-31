@@ -155,6 +155,7 @@ class _Graph:
         self.links = {k: v for k, v in self.links.items() if k[1] in self.records and k[2] in self.records}
         sources = {row.get("source") for row in (*self.records.values(), *self.links.values())} - {None}
         self.stale = states.stale(refreshed or {}, sources) | ({"jira:jfm": old} if old else {})
+        self.unknown = not refreshed  # the result is missing or cannot be read: say so, never pass every row off as fresh
         self.twins = list(_namesakes(self.kinds["Company"]))
         for target, other, sure in self.twins:  # who works at the one works at the other
             for (name, src, dst, *rest), link in list(self.links.items()):
@@ -171,7 +172,7 @@ class _Graph:
             else f"{source} rows are stale: the last good load was {day}"
             for source, day in sorted(self.stale.items())
             if source in sources
-        ]
+        ] + [states.UNKNOWN] * self.unknown
 
     def around(self, step, rid):
         """-> [(id at the other end, link)] of the kind the step asks for"""

@@ -64,6 +64,11 @@ class Host:
 class Graph(unittest.TestCase):
     def setUp(self):
         graph._CACHE.clear()
+        folder = tempfile.mkdtemp()  # a refresh that ran and left a result
+        states.write({"notiondb:made-up": ("readable", None)}, folder)
+        patch = mock.patch.object(states, "RESULT", f"{folder}/{states.RESULT.rsplit('/', 1)[1]}")
+        patch.start()
+        self.addCleanup(patch.stop)
         self.addCleanup(setattr, graph, "PAGE", graph.PAGE)
         graph.PAGE = 2  # every read takes several pages
 

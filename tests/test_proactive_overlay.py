@@ -1,10 +1,13 @@
 import importlib.util
 import sys
+import tempfile
 import types
 import unittest
 from datetime import date
 from pathlib import Path
 from unittest import mock
+
+from tests import test_brain_graph as made
 
 
 _MODULES = (
@@ -184,7 +187,7 @@ class ProactiveOverlay(unittest.TestCase):
         def rows(_host, _caller, _own):
             if not graph:
                 raise OSError
-            return [], [], {"Personal"}, dict(stale)
+            return [], [], {"Personal"}, dict(stale), False
 
         def answered():
             if answers is None:
@@ -202,13 +205,30 @@ class ProactiveOverlay(unittest.TestCase):
         self.assertEqual((answer["status"], answer["items"], answer["not_checked"]),
                          ("partial", [], ["jira:jfm (stale, last good load 2026-12-28)"]))
 
+    def test_a_missing_or_broken_refresh_state_is_said_once_and_the_rows_stay(self):
+        from brain import graph as brain_graph, states
+
+        broken = Path(tempfile.mkdtemp(), "state.json")
+        broken.write_text("{broken")
+        for path in (f"{broken}.not-there", str(broken)):
+            brain_graph._CACHE.clear()
+            with mock.patch.object(states, "RESULT", path), mock.patch.object(workspace_read, "Reader", lambda *_a, **_k: FakeReader()):
+                host = made.Host("Personal")
+                found = brain_graph.brain_find(host, "caller", '{"kind": "Task"}')
+                stale = brain_graph.brain_map(host, "caller")["freshness"]["stale"]
+                briefing = proactive.for_caller(None, lambda: set(), proactive.BRIEFING, TODAY, access=None, brain_host=host)
+            self.assertTrue(found["rows"])
+            self.assertEqual((found["not_recorded"].count(states.UNKNOWN), stale), (1, [states.UNKNOWN]))
+            self.assertEqual((briefing["status"], briefing["not_checked"]), ("partial", ["refresh state (unknown)"]))
+        brain_graph._CACHE.clear()
+
     def test_daily_briefing_uses_the_merged_brain_graph_and_names_a_failed_read(self):
         from brain import graph as brain_graph
 
         current = record("Task", "current", "Current JFM task", source="jira:jfm", status="To Do")
         stale = record("Task", "stale", "Old V7 JFM task", source="jira:jfm", status="To Do")
         rows_seen = []
-        snapshot = types.SimpleNamespace(records={current["id"]: current}, links={}, stale={})
+        snapshot = types.SimpleNamespace(records={current["id"]: current}, links={}, stale={}, unknown=False)
         host = types.SimpleNamespace(scope=lambda _caller: {"Personal"}, aura=lambda *_a, **_k: [],
                                      today=lambda: TODAY.isoformat())
         reader = FakeReader()

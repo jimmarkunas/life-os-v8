@@ -20,6 +20,7 @@ RESULT = "/var/lib/lifeos-graph-refresh/brain-sources.json"
 OLD = timedelta(hours=9)  # two passes of four hours, and one hour: a state older than that says nothing of today
 STATES = ("readable", "empty", "partial", "unavailable")  # what a read can end with
 GOOD = ("readable", "empty")  # the read itself worked
+UNKNOWN = "the refresh state is unknown, so a row may be older than it reads"  # no result can be read at all
 _WORD = re.compile(r"[a-z_]{1,40}")
 
 

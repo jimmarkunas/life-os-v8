@@ -172,10 +172,12 @@ def decode_conflicts(conflicts):
     return decoded
 
 
-# link: (from, to). `basis` is "confirmed" or "inferred"; an inferred link is always shown as inferred.
+# link: (from, to). `basis` is "confirmed" or "inferred"; an inferred link is always shown as inferred. INVITED_TO is made
+# by graph.py when it reads: an ATTENDED of V7 that does not come from a Granola note. It is never written.
 LINKS = {
     "WORKS_AT": "Person > Company", "WORKED_FOR": "Person > Company", "CO_FOUNDER_OF": "Person > Company",
     "CONTACT_FOR": "Person > Role, Company", "KNOWS": "Person > Person", "ATTENDED": "Person > Meeting",
+    "INVITED_TO": "Person > Meeting",
     "ABOUT": "Meeting, Page, Asset > Company, Role, Goal, Project, Concept", "IN_INDUSTRY": "Role, Company > Industry",
     "AT": "Role, Experience > Company; Company, Meeting, Task > Place", "USES": "Role > Skill",
     "DEMONSTRATES": "Experience > Skill", "SUPPORTED_BY": "Experience, Outcome, Concept, Skill > Evidence",

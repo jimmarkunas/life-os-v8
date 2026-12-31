@@ -3,6 +3,7 @@ what the list names, table rows by their properties, a workspace per ticket from
 
 import hashlib
 import json
+import os
 import random
 import sqlite3
 import tempfile
@@ -243,6 +244,7 @@ class Text(unittest.TestCase):
         self.assertIn("The tail is blue", ask("bea"))
         self.assertNotIn("The tail is blue", ask("pat"))  # the same held rows, another caller
         whole = ask("bea")
+        os.utime(f"{self.host.folder}/text.sqlite", (1, 1))  # an index written this very moment is not kept
         with mock.patch.multiple(text, PART=2, ROWS=3):  # more than may be held: read in parts, the same answer
             text._KEPT.clear()
             self.assertEqual(ask("bea"), whole)

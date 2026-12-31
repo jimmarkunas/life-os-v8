@@ -940,8 +940,7 @@ class Connector(unittest.TestCase):
                    "statusCheckRollup": [{"conclusion": "SUCCESS"}], **pr}
         github = mock.patch.object(agents, "github", lambda verb, *_: [self.pr] if verb == "list" else self.pr)
         self.jira, self.passes, self.runs = {f"LOS8-{n}": {"status": "In Progress"} for n in (1, 2, 9, 30)}, {"LOS8-1", "LOS8-2", "LOS8-9"}, (True, "it runs")
-        for patch in (github, mock.patch.object(agents, "edge", self.edge), mock.patch.object(agents, "running", lambda *_: self.runs),
-                      mock.patch.object(agents, "CHECKED_FROM", 1)):
+        for patch in (github, mock.patch.object(agents, "edge", self.edge), mock.patch.object(agents, "running", lambda *_: self.runs)):
             patch.start()
             self.addCleanup(patch.stop)
         self.send("build-1")
@@ -959,7 +958,7 @@ class Connector(unittest.TestCase):
         if ticket not in self.jira:
             return {}, "source_unavailable"
         now = agents.datetime.datetime.now(agents.zoneinfo.ZoneInfo("America/Chicago")).strftime("%b %d %Y, %I:%M %p CT")
-        return {"key": ticket, "blocked_by": [], "parent": "LOS8-30", "provenance": {"source": "jira", "key": ticket, "fetched_at": now}, **self.jira[ticket]}, ""
+        return {"key": ticket, "blocked_by": [], "parent": "LOS8-30", "type": "Task", "created": "2026-12-26T09:00:00.000-0600", "provenance": {"source": "jira", "key": ticket, "fetched_at": now}, **self.jira[ticket]}, ""
 
     def merged(self):
         """Up to the proof, which ORCA-CC1 has."""
@@ -1171,32 +1170,26 @@ class Connector(unittest.TestCase):
                 agents.advance()
                 self.assertEqual(len(self.tasks()), 1)  # goes on once the whole list is read
 
-    def test_a_sub_task_is_held_because_nobody_checks_its_approval(self):
-        with mock.patch.object(agents, "reviewers", return_value=[]):
-            self.built()
-        self.jira["LOS8-1"]["parent"] = "LOS8-2"  # a task, not an epic
-        agents.advance()
-        self.says_why("held: ", "LOS8-1 is a sub-task")
-        self.assertEqual((self.tasks(), len(agents.due())), ({}, 1))
-        said = self.edge
-        with mock.patch.object(agents, "edge", lambda what, **asked: ({}, "late") if "LOS8-2" in asked.get("proposed", "") else said(what, **asked)):
-            self.assertIn("nothing shows whether LOS8-1 is a sub-task (late)", agents.not_ready("LOS8-1", "vsc-cx1"))
+    def test_only_a_task_made_after_the_approval_check_goes_on_from_the_first_stage(self):
+        for change, word in (({"type": "Bug"}, "is a Bug"), ({"type": "Sub-task"}, "is a Sub-task"), ({"type": None}, "is a ticket of unknown type"),
+                             ({"created": "2026-12-20T09:00:00.000-0600"}, "made before the approval check"),  # moved here since: a new number, its old date
+                             ({"created": "2026-12-25T12:59:59.000-0600"}, "made before the approval check"), ({"created": None}, "creation date of LOS8-1 could not be read"),
+                             ({"created": "Dec 26"}, "creation date of LOS8-1 could not be read")):
+            with self.subTest(change=change):
+                self.setUp()
+                with mock.patch.object(agents, "reviewers", return_value=[]):
+                    self.built()
+                self.jira["LOS8-1"].update(change)
+                agents.advance()
+                self.says_why("held: ", word)
+                self.assertEqual((self.tasks(), len(agents.due())), ({}, 1))  # not even the first automatic stage
+                self.assertIn(word.replace("LOS8-1", "LOS8-9"), self.next_one(change))
+                self.assertEqual(self.send("by-hand-1", "LOS8-2", "vsc-cc2"), "sent vsc-cc2 by-hand-1")  # what the coordinator sends asks nothing of this
+        self.assertEqual(self.next_one({"created": "2026-12-25T13:00:00.000-0600"}), "")
 
-    def test_a_ticket_under_a_closed_or_unread_parent_is_held(self):
-        self.built()
-        self.assertEqual(agents.not_ready("LOS8-1", "vsc-cx1"), "")
-        for change, word in (({"status": "Done"}, "LOS8-30 is Done"), ({"status": "Cancelled"}, "LOS8-30 is Cancelled"), ({"key": "LOS8-3"}, "not its Jira record")):
-            with self.subTest(word=word), mock.patch.dict(self.jira, {"LOS8-30": change}):
-                self.assertIn(word, agents.not_ready("LOS8-1", "vsc-cx1"))
-
-    def test_a_ticket_older_than_the_approval_check_is_held(self):
-        with mock.patch.object(agents, "edge", side_effect=AssertionError("asked")):
-            self.assertIn("older than the approval check", agents.not_ready("LOS8-40", "vsc-cc1"))
-        self.built()
-        self.jira["LOS8-41"] = {"status": "In Progress"}
-        self.passes.add("LOS8-41")
-        with mock.patch.object(agents, "CHECKED_FROM", 41):
-            self.assertEqual(agents.not_ready("LOS8-41", "vsc-cc1"), "")
+    def next_one(self, change):
+        with mock.patch.dict(self.jira, {"LOS8-9": {"status": "Agent Go", **change}}):
+            return agents.not_ready("LOS8-9", "vsc-cx1")
 
     def test_the_edge_gateway_is_asked_over_the_configured_bridge_and_a_refusal_is_no_answer(self):
         def says(**said):

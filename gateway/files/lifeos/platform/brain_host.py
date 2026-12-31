@@ -259,6 +259,9 @@ class Host(Readers):
     def embed(self, text, query):
         return self._embed(text, query)
 
+    def embed_model(self):
+        return graph_connected.Embedder().version  # a new one each time: it remembers the first digest it read
+
     def embed_questions(self, texts):
         """As V7's Embedder does for one question, in one call for all: documents wait while questions are asked."""
         with graph_connected._TURN:

@@ -40,11 +40,12 @@ SPLIT, NAV, SECTIONS, LEVELS = "reconstruction/v1", "Source navigation:", 64, 3 
 FAILED = 20  # rows that brain_map names, of those the last pass could not read
 RECENT, PROVED = 7, 40  # days that brain_read "recent" covers; entries it reads live, newest first
 # seconds after its start at which a search has its question's vector, and those of its memories, or goes on without; seconds of
-# one model call; memory vectors held; passages read into one _Pile; passages held of each index, about 1 KB each
+# one model call; memory vectors held; passages read into one _Pile; passages held of each of the two indexes, about 1 KB each: 120 MB at most for both
 TURN, END, CALL, VECTORS, PART, ROWS = 8.0, 11.0, 4.0, 1000, 5000, 60000
 SETTLED = 120  # seconds after its last edit from which a page's edit time, which Notion gives by the minute, tells every later edit
 # the questions that wait for the model; hash of a memory's text -> its vector
 _MODEL, _BUSY, _ASKING, _VECTORS = threading.Condition(), [False], [], OrderedDict()
+_MADE_BY = [""]  # the model that made _VECTORS, as the host names it
 _KEPT, _KEEP, _PASS = {}, threading.Lock(), threading.Lock()  # name -> (the state of its file, what was made of it)
 CHECKED = "A reviewed Career Evidence record exists for this employer. Open it, and take its facts over this passage."
 # a list row's What that names a career document, unless it also names what never gets the mark ("CV review")
@@ -74,7 +75,7 @@ CREATE TABLE IF NOT EXISTS passage (id INTEGER PRIMARY KEY, ref TEXT, ws TEXT, t
 CREATE INDEX IF NOT EXISTS passage_ref ON passage (ref);
 CREATE TABLE IF NOT EXISTS above (ref TEXT PRIMARY KEY, chain TEXT);
 CREATE TABLE IF NOT EXISTS row (n INTEGER PRIMARY KEY, ref TEXT, ws TEXT, use TEXT, state TEXT, reason TEXT, at TEXT, good TEXT);
-CREATE TABLE IF NOT EXISTS meant (key BLOB PRIMARY KEY, vector BLOB);
+CREATE TABLE IF NOT EXISTS meant (key BLOB PRIMARY KEY, model TEXT, vector BLOB);
 CREATE TABLE IF NOT EXISTS judged (ref TEXT PRIMARY KEY, edited TEXT, given TEXT, ws TEXT);
 DROP TABLE IF EXISTS clear;
 """
@@ -900,10 +901,18 @@ def _memory(host, caller, question, query, allowed, n, until):
 def warm(host):
     """Before each index pass: the vectors of the current memories, so that searches at once do not queue for them. They are
     kept beside the index, by the hash of the text and without it, so that a restart needs no model call; that of a memory that
-    is gone is deleted here. Which memories there are is never kept: each search reads that live."""
+    is gone is deleted here. Which memories there are is never kept: each search reads that live. A vector is used only with the
+    model that made it; where the host cannot name the model, nothing is taken from the file or put there."""
+    try:
+        model = getattr(host, "embed_model", str)()
+    except Exception:  # noqa: BLE001
+        model = ""
     with _own(host) as db:
-        kept = dict(db.execute("SELECT key, vector FROM meant"))
+        kept = dict(db.execute("SELECT key, vector FROM meant WHERE model = ?", (model,))) if model else {}
     with _MODEL:
+        if model and _MADE_BY[0] not in ("", model):
+            _VECTORS.clear()
+        _MADE_BY[0] = model or _MADE_BY[0]
         for key, vector in kept.items():
             _VECTORS.setdefault(key, vector)
     failed, live, every = 0, {}, False
@@ -921,10 +930,11 @@ def warm(host):
     finally:
         new = {k: v for k, v in live.items() if v}
         gone = [k for k in kept if k not in live] if every else []
-        if gone or new.items() - kept.items():
+        if model and (gone or new.items() - kept.items()):
             with _own(host) as db, db:
+                db.execute("DELETE FROM meant WHERE model != ?", (model,))
                 db.executemany("DELETE FROM meant WHERE key = ?", [(k,) for k in gone])
-                db.executemany("INSERT OR REPLACE INTO meant VALUES (?, ?)", list(new.items()))
+                db.executemany("INSERT OR REPLACE INTO meant VALUES (?, ?, ?)", [(k, model, v) for k, v in new.items()])
         with _MODEL:
             for key in gone:
                 _VECTORS.pop(key, None)

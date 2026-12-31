@@ -226,6 +226,8 @@ class Text(unittest.TestCase):
         self.assertEqual(batches, [1, 9])
         live[:] = [{"text": "Kite memory corrected", "source": "memory", "day": "2027-03-02"}]  # one corrected, the rest revoked
         self.assertEqual([p["text"] for p in search(11)["passages"] if p["source"] == "memory"], ["Kite memory corrected"])
+        model = ["one"]
+        self.host.embed_model = lambda: model[0]
         self.host.memories = lambda: [f"Old {n}" for n in range(9)]
         with mock.patch.object(text, "VECTORS", 3):
             text.warm(self.host)
@@ -236,11 +238,19 @@ class Text(unittest.TestCase):
         del asked[:]
         text.warm(self.host)
         self.assertEqual((asked, set(text._VECTORS)), ([], {hashlib.sha256(t.encode()).digest() for t in ("Old 1", "Old 2")}))
+        for restart in (True, False):  # another model: its own vectors, after a restart and while it runs
+            model[0] += " more"
+            if restart:
+                text._VECTORS.clear()
+                text._MADE_BY[0] = ""
+            del asked[:]
+            text.warm(self.host)
+            self.assertEqual(asked, ["Old 1", "Old 2"])
         self.host.memories = mock.Mock(side_effect=OSError)
         with self.assertRaises(OSError):
             text.warm(self.host)
         with sqlite3.connect(f"{self.host.folder}/text.sqlite") as db:  # a list that failed deletes nothing
-            self.assertEqual(db.execute("SELECT count(*) FROM meant").fetchone(), (2,))
+            self.assertEqual(db.execute("SELECT model, count(*) FROM meant GROUP BY model").fetchall(), [(model[0], 2)])
 
     def test_a_model_that_hangs_costs_its_own_call_only_and_what_is_missing_is_named(self):
         text._VECTORS.clear()

@@ -23,6 +23,7 @@ FIELDS = "summary,parent,status,resolution,resolutiondate,labels,issuetype,creat
 # The two lists approved before this code existed. Each is rebuilt once from Jira history, at the moment given.
 BEFORE = (("JFM", 2026, 4, "2026-12-29T16:14:00-06:00"), ("JFM", 2027, 1, "2026-12-29T23:59:00-06:00"))
 PEOPLE = ("JFM", "MEJ")
+OPEN_FROM = (2027, 1)  # the first quarter in which an unfinished project task counts while the quarter runs
 V7_WORKFLOW = "https://raw.githubusercontent.com/jimmarkunas/life-os-v7/main/.github/workflows/v3-pages.yml"
 V7_STAGE = "accountability-goals"
 STUCK_DAYS, BEHIND = 14, 0.2
@@ -302,15 +303,23 @@ def row(key, name, done, total, status, dropped=0, added=0, open_tasks=()):
     }
 
 
-def live(jira, project, year, n):
-    """No saved list: count what is under each goal now, as V7 does."""
+def live(jira, project, year, n, today):
+    """No saved list: count what is under each goal now, as V7 does. Once the quarter is over, an unfinished project
+    task belongs to the next one (from OPEN_FROM on)."""
     first, last = bounds(year, n)
     found = epics(jira, project, year, n)
     parents = parents_of(jira, project, found)
     under = tasks_under(jira, parents).values()
+    gone = (year, n) >= OPEN_FROM and today > last
     rows = []
     for g in found:
-        mine = [s for s in under if s["parent"] in parents[g["key"]] and counted(s, first, last)]
+        mine = [
+            s
+            for s in under
+            if s["parent"] in parents[g["key"]]
+            and counted(s, first, last)
+            and (s["done"] or s["parent"] == g["key"] or not gone)
+        ]
         rows.append(row(g["key"], g["name"], sum(s["done"] for s in mine), len(mine), "No list"))
     return rows
 
@@ -330,7 +339,8 @@ def judge(done, total, last_done, today, first, last):
 def score(jira, project, year, n, record, today):
     """Done / all from the saved list. A task that left for a later quarter's goal is not done here; a cancelled or
     deleted one stays in `all` and is counted as dropped. A task not on the list, under the goal or its lane's project
-    epics, counts in done and in all once it is finished inside the quarter."""
+    epics, counts in done and in all once it is finished inside the quarter. From OPEN_FROM on a project task counts in
+    one quarter: unfinished in the running one, also off the list, and finished before this quarter not here."""
     first, last = bounds(year, n)
     parents = parents_of(jira, project, record["goals"])
     now = tasks_under(jira, parents)
@@ -338,7 +348,8 @@ def score(jira, project, year, n, record, today):
     listed = {task for g in record["goals"] for task in g["tasks"]}
     rows = []
     for goal in record["goals"]:
-        done, dropped, last_done, still_open = 0, 0, None, []
+        done, dropped, last_done, still_open, before = 0, 0, None, [], 0
+        projects = parents[goal["key"]] - {goal["key"]} if (year, n) >= OPEN_FROM else set()
         for task in goal["tasks"]:
             if task not in now:
                 try:
@@ -353,6 +364,8 @@ def score(jira, project, year, n, record, today):
             elif done_in(s, first, last) and s["parent"] not in later:
                 done += 1
                 last_done = max(last_done or first, date.fromisoformat(s["resolved"]))
+            elif s["done"] and s["parent"] in projects and "" < s["resolved"] < first.isoformat():
+                before += 1
             else:
                 still_open.append(task)
         added = [
@@ -360,10 +373,15 @@ def score(jira, project, year, n, record, today):
             for key, s in now.items()
             if s and key not in listed and s["parent"] in parents[goal["key"]] and s["task"] and done_in(s, first, last)
         ]
-        done, total = done + len(added), len(goal["tasks"]) + len(added)
+        loose = [
+            k for k, s in now.items() if s and k not in listed and s["parent"] in projects and s["task"] and not s["done"]
+        ]
+        still_open += loose  # shown as carried over also when the quarter is over and they count in the next one
+        extra = len(added) + (len(loose) if today <= last else 0)
+        done, total = done + len(added), len(goal["tasks"]) - before + extra
         last_done = max([*added, *([last_done] if last_done else [])], default=None)
         status = judge(done, total, last_done, today, first, last)
-        rows.append(row(goal["key"], goal["name"], done, total, status, dropped, len(added), still_open))
+        rows.append(row(goal["key"], goal["name"], done, total, status, dropped, extra, still_open))
     return rows
 
 
@@ -371,7 +389,7 @@ def figures(folder, jira, project, year, n, today):
     """A quarter that is over is counted once more, kept, and never changes."""
     record = load(folder).get(name_of(project, year, n))
     if not record:
-        return live(jira, project, year, n)
+        return live(jira, project, year, n, today)
     if "final" in record:
         return record["final"]
     rows = score(jira, project, year, n, record, today)

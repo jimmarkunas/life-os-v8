@@ -158,14 +158,64 @@ class Case(unittest.TestCase):
         self.assertEqual(self.world.tasks["t1"]["due"]["date"], "2")
 
     def test_a_target_changed_after_the_preview_is_kept(self):
-        for op, target in (("todoist_task_update", "tasks"), ("calendar_event_update", "events")):
-            key = self.key(op)
-            row = getattr(self.world, target)["t1" if target == "tasks" else "event1"]
-            row["updated_at" if target == "tasks" else "updated"] = "other"
-            row["content" if target == "tasks" else "summary"] = "theirs"
-            answer = self.call(op, key=key)
-            self.assertEqual((answer["status"], answer["written"], self.world.sent), ("target_changed", False, []))
-            self.assertNotEqual(answer["key"], key)
+        def touch(rows, key, **change):
+            return lambda: rows()[key].update(change)
+
+        tasks, events = lambda: self.world.tasks, lambda: self.world.events
+        changes = {
+            "todoist_task_create": lambda: tasks().update(x={**tasks()["t1"], "id": "x", "content": "new"}),
+            "todoist_task_update": touch(tasks, "t1", updated_at="2", content="theirs"),
+            "todoist_task_move": touch(tasks, "t1", updated_at="2"),
+            "todoist_task_complete": touch(tasks, "t1", updated_at="2"),
+            "todoist_task_reopen": touch(tasks, "t2", updated_at="2"),
+            "todoist_comment_add": touch(tasks, "t1", note_count=1),
+            "calendar_event_create": lambda: self.call("calendar_event_create"),  # someone else makes it first
+            "calendar_event_update": touch(events, "event1", updated="2", summary="theirs"),
+        }
+        self.assertEqual(set(changes), set(WRITES))
+        for op, change in changes.items():
+            with self.subTest(op):
+                self.setUp()
+                key = self.key(op)
+                change()
+                self.world.sent.clear()
+                answer = self.call(op, key=key)
+                self.assertEqual((answer["status"], answer["written"], self.world.sent), ("target_changed", False, []))
+                self.assertNotEqual(answer.get("key"), key)
+
+    def test_the_store_is_capped_and_one_client_cannot_fill_it(self):
+        gate = types.SimpleNamespace(gate=lambda op, args, who, orch: (args, None))
+        with mock.patch.dict(sys.modules, {"lifeos.platform.native_first": gate}), mock.patch.object(sys.modules["lifeos.platform"], "native_first", gate, create=True):
+            KEYS.install({"operations": []})
+        self.addCleanup(vars(KEYS.CALLER).clear)
+
+        def preview(who):  # calendar calls carry no client name: only the gate knows it
+            gate.gate("calendar_event_update", {}, {"client": who}, None)
+            return self.call("calendar_event_update", preview="yes")
+
+        with mock.patch.object(KEYS, "MAX", 3), mock.patch.object(KEYS, "SHARE", 2):
+            used = preview("greedy")["key"]
+            first = self.call("calendar_event_update", key=used)
+            self.world.events["event1"]["summary"] = "old"  # or the next preview has nothing to do
+            preview("greedy")
+            with self.assertRaisesRegex(ValueError, "too_many_previews"):
+                preview("greedy")
+            preview("other")
+            with self.assertRaisesRegex(ValueError, "too_many_previews"):
+                preview("third")
+            gate.gate("calendar_event_update", {}, {"client": "greedy"}, None)
+            self.assertEqual(self.call("calendar_event_update", key=used), {**first, "repeat": True})
+            self.assertEqual(len(self.world.sent), 1)
+            with mock.patch.object(KEYS, "clock", lambda: 4e9):  # expired keys are dropped first
+                self.assertIn("key", preview("third"))
+                self.assertEqual(len(KEYS.KEYS), 1)
+
+    def test_a_stored_answer_has_a_size_limit(self):
+        key = self.key("todoist_task_update")
+        with mock.patch.object(KEYS, "ENTRY_MAX", 1):
+            self.assertTrue(self.call("todoist_task_update", key=key)["verified"])
+        self.assertEqual(self.call("todoist_task_update", key=key)["status"], "receipt_not_kept")
+        self.assertEqual(len(self.world.sent), 1)
 
     def test_a_key_dies_with_time_a_restart_or_another_request(self):
         for drop, later in ((KEYS.KEYS.clear, KEYS.clock), (lambda: None, lambda: 4e9)):

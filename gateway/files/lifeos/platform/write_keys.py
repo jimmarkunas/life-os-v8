@@ -3,7 +3,8 @@
 A request with `preview: "yes"` reads the target and answers with before, after and a key; nothing is written. The same request
 with that `key` writes only if the target still reads the same. The same key again returns the first answer. After an unclear
 answer the key is used up: the target is read, and the write is never sent again from here. Keys live in memory only, so a
-restart refuses every older key. A request with neither field goes to the frozen code as before. A key is not consent: the
+restart refuses every older key. The store is small and fixed: when it is full a new preview is refused, and no unexpired key is
+ever dropped to make room, since forgetting a used one would allow a second write. A request with neither field goes to the frozen code as before. A key is not consent: the
 gate, the guard's approvals and its limit all run as they always did."""
 
 import datetime as dt
@@ -17,11 +18,14 @@ import urllib.parse
 import urllib.request
 
 TTL = 900
+MAX, SHARE, ENTRY_MAX = 1000, 100, 2000  # keys held in all, keys of one client, characters of a stored answer
 TASK = tuple(f"todoist_task_{verb}" for verb in ("create", "update", "move", "complete", "reopen")) + ("todoist_comment_add",)
 EVENT = ("calendar_event_create", "calendar_event_update")
 FIELDS = ("content", "description", "due", "project_id", "checked", "completed_at", "updated_at", "note_count")
 REFUSED = ("rejected", "not_found", "conflict", "consent_revoked")  # the provider said no, so nothing changed
-KEYS, LOCK = {}, threading.Lock()  # one keyed write at a time, so two keys cannot both pass the same check
+KEYS, LOCK = {}, threading.Lock()  # LOCK covers the store only and is never held across a provider call
+WRITES = threading.Lock()  # one keyed write at a time, so two keys cannot both pass the same check
+CALLER = threading.local()  # calendar calls carry no client name, so the gate's is noted for this request
 clock = time.time
 
 
@@ -181,27 +185,47 @@ def keyed(module, original, look, op, args, state):
         return original(op, args, state)
     if preview not in (None, "yes") or (preview and key):
         raise Refused("bad_argument", expected='preview "yes" or key, not both')
-    client = str(plain.get("_client") or "")
+    client = str(plain.get("_client") or getattr(CALLER, "name", ""))
+    owner = digest(client)[:16]
     request = digest([client, op, {k: v for k, v in plain.items() if k != "_client"}])
     seen = plain if look is look_event else {k: v for k, v in plain.items() if k != "_client"}
 
     def read():
         return look(module, op, seen, state, client) if look is look_task else look(module, op, seen, state)
 
+    def room():  # call with LOCK held
+        for old in [k for k, v in KEYS.items() if v["until"] <= clock()]:
+            del KEYS[old]
+        mine = [v["until"] for v in KEYS.values() if v["owner"] == owner]
+        if len(mine) >= SHARE or len(KEYS) >= MAX:
+            first = min(mine if len(mine) >= SHARE else [v["until"] for v in KEYS.values()])
+            raise Refused("too_many_previews", retry_after=int(first - clock()) + 1, note="nothing was read or written")
+
     def offer():
+        with LOCK:
+            room()
         target, before, after, nothing, _ = read()
         if nothing:
             return {"written": False, "nothing_to_do": nothing, "before": before}
         fresh = secrets.token_urlsafe(18)
-        KEYS[fresh] = {"request": request, "target": digest(target), "until": clock() + TTL}
+        with LOCK:
+            room()
+            KEYS[fresh] = {"owner": owner, "request": request, "target": digest(target), "until": clock() + TTL}
         return {"written": False, "before": before, "after": after, "key": fresh, "expires_in": TTL, "note": "a key is not consent"}
 
-    with LOCK:
-        for old in [k for k, v in KEYS.items() if v["until"] <= clock()]:
-            del KEYS[old]
-        if preview:
-            return offer()
-        entry = KEYS.get(key)
+    def keep(answer):
+        if len(json.dumps(answer)) <= ENTRY_MAX:
+            return answer
+        return {"status": "receipt_not_kept", "note": "this key is used; read the target to see the result"}
+
+    if preview:
+        return offer()
+    with WRITES:
+        with LOCK:
+            entry = KEYS.get(key)
+            if entry is not None and entry["until"] <= clock():
+                del KEYS[key]
+                entry = None
         if entry is None:
             raise Refused("key_expired")
         if entry["request"] != request:
@@ -210,7 +234,8 @@ def keyed(module, original, look, op, args, state):
             return {**entry["answer"], "repeat": True}
         target, _, _, _, met = read()
         if digest(target) != entry["target"]:
-            del KEYS[key]
+            with LOCK:
+                KEYS.pop(key, None)
             return {"status": "target_changed", **offer()}
         sent, send = [], state.get("opener") or urllib.request.urlopen
 
@@ -220,7 +245,7 @@ def keyed(module, original, look, op, args, state):
             return send(req, *rest, **named)
 
         try:
-            entry["answer"] = original(op, plain, {**state, "opener": watch})
+            answer = original(op, plain, {**state, "opener": watch})
         except Exception as error:
             if not sent:
                 raise  # refused before writing: the key stays usable
@@ -231,14 +256,27 @@ def keyed(module, original, look, op, args, state):
                     outcome = "not_done"
             except Exception:  # noqa: BLE001 - an unreadable target is just unknown
                 outcome = "unknown"
-            entry["answer"] = {"status": "unclear_answer", "write": outcome, "reason": reason or "error", "verified": False}
-        return entry["answer"]
+            answer = {"status": "unclear_answer", "write": outcome, "reason": str(reason or "error")[:200], "verified": False}
+        entry["answer"] = keep(answer)
+        return answer
 
 
 def install(source):
     """Puts the check in front of the two frozen `run` functions and adds the two fields to the eight operations."""
     from lifeos.platform import google_write, todoist_governed
 
+    try:
+        from lifeos.platform import native_first
+    except ImportError:  # without the gate, calendar clients share one unnamed share
+        native_first = None
+    if native_first and not getattr(native_first.gate, "noted", False):
+
+        def gate(op, args, who, *rest, original=native_first.gate, **named):
+            CALLER.name = str((who.get("facts") or {}).get("credential") or who.get("client") or "")
+            return original(op, args, who, *rest, **named)
+
+        gate.noted = True
+        native_first.gate = gate
     for module, look, names in ((todoist_governed, look_task, TASK), (google_write, look_event, EVENT)):
         if getattr(module.run, "keyed", False):
             continue

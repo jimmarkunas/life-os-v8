@@ -324,6 +324,14 @@ class Graph(unittest.TestCase):
             {"field": "status", "value": "Done", "source": "todoist:personal", "date": "2026-12-29"}
         ])
 
+    def test_brain_find_decodes_conflicts_from_neo4j_string_properties(self):
+        conflict = {"field": "status", "value": "Done", "source": "todoist:personal", "date": "2026-12-29"}
+        row = rec(P, "Task", "conflict", "A fixture task", V8, source="jira:project LOS8", status="To Do",
+                  conflicts=c.encode_conflicts([conflict]))
+        with mock.patch(f"{__name__}.RECORDS", [*RECORDS, row]):
+            answer = self.ask(kind="Task", where=[["key", "is", "conflict"]])
+        self.assertEqual(answer["rows"][0]["conflicts"], [conflict])
+
     def test_equal_owner_uses_newer_date_and_missing_dates_keep_v8_fallback(self):
         base = {"kind": "Decision", "ws": P, "key": "fixture", "status": "old"}
         newer = c.merge_versions(

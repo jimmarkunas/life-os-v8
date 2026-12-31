@@ -1,5 +1,6 @@
 import hashlib
 import http.client
+import json
 import os
 import types
 import unittest
@@ -344,6 +345,65 @@ class LoadTest(unittest.TestCase):
         done, _, notes, _ = collect(Readers(rules=[]), v7)
         self.assertEqual(notes["own_rule_missing"], 1)
         self.assertEqual({r["ws"] for r in done["jira:BAD"][0].values() if r["kind"] == "Project"}, {"TGP"})
+
+    def test_fresh_same_source_replaces_held_row_including_removed_fields(self):
+        rid = "Personal/Task:fixture"
+        old = {"kind": "Task", "ws": "Personal", "key": "fixture", "source": "jira:project LOS8",
+               "source_version": "2026-12-20", "name": "Old", "status": "Blocked", "due": "2026-12-21"}
+        fresh = {"kind": "Task", "ws": "Personal", "key": "fixture", "source": "jira:project LOS8",
+                 "source_version": "2026-12-31", "name": "Current"}
+        records, _ = load._merge({"jira:project LOS8": ({rid: fresh}, {})}, ({rid: old}, {}))
+        self.assertEqual(records[rid], fresh)
+
+    def test_same_source_held_replacement_is_independent_of_two_source_order(self):
+        rid = "Personal/Task:fixture"
+        held = {"kind": "Task", "ws": "Personal", "key": "fixture", "source": "jira:project LOS8",
+                "source_version": "2026-12-20", "name": "Old title", "status": "Blocked", "due": "2026-12-21"}
+        jira = {"kind": "Task", "ws": "Personal", "key": "fixture", "source": "jira:project LOS8",
+                "source_version": "2026-12-31", "status": "To Do"}
+        todoist = {**jira, "source": "todoist:personal", "source_version": "2026-12-30", "name": "Fresh title",
+                   "status": "Done"}
+        for order in ((todoist, jira), (jira, todoist)):
+            done = {row["source"]: ({rid: row}, {}) for row in order}
+            records, _ = load._merge(done, ({rid: held}, {}))
+            self.assertEqual((records[rid].get("due"), records[rid]["name"]), (None, "Fresh title"))
+            self.assertEqual([conflict["field"] for conflict in records[rid]["conflicts"]], ["status"])
+
+    def test_conflicts_are_stored_as_json_strings_read_back_and_removed_when_resolved(self):
+        rid = "Personal/Task:fixture"
+        jira = {"kind": "Task", "ws": "Personal", "key": "fixture", "source": "jira:project LOS8",
+                "source_version": "2026-12-20", "status": "To Do"}
+        todoist = {**jira, "source": "todoist:personal", "source_version": "2026-12-29", "status": "Done"}
+        wanted = [{"field": "status", "value": "Done", "source": "todoist:personal", "date": "2026-12-29"}]
+        collected = ({"jira:project LOS8": ({rid: jira}, {}), "todoist:personal": ({rid: todoist}, {})}, {}, {}, {})
+        v7 = Fake()
+
+        first = load.load(v7, collected, v7)
+        stored = v7.n[rid]["conflicts"]
+        self.assertEqual(len(stored), 1)
+        self.assertIsInstance(stored[0], str)
+        self.assertEqual(list(json.loads(stored[0])), ["field", "value", "source", "date"])
+        self.assertEqual(load._area(v7, v7)[0][rid]["conflicts"], wanted)
+        writes = sum(text_.startswith("w:") for text_, _ in v7.log)
+        self.assertGreater(first["written"], 0)
+
+        again = load.load(v7, collected, v7)
+        self.assertEqual((again["written"], sum(text_.startswith("w:") for text_, _ in v7.log)), (0, writes))
+
+        withdrawn = ({"jira:project LOS8": ({rid: jira}, {})}, {}, {}, {})
+        load.load(v7, withdrawn, v7)
+        self.assertNotIn("conflicts", v7.n[rid])
+
+        load.load(v7, collected, v7)
+        resolved = {**todoist, "status": "To Do"}
+        clean = ({"jira:project LOS8": ({rid: jira}, {}), "todoist:personal": ({rid: resolved}, {})}, {}, {}, {})
+        load.load(v7, clean, v7)
+        self.assertNotIn("conflicts", v7.n[rid])
+
+        suppressed = {**todoist, "suppressed": True}
+        merged = load.merge_versions(jira, suppressed)
+        self.assertNotIn("conflicts", merged)
+        self.assertEqual(merged["status"], "To Do")
 
     def test_owner_wins_in_either_reader_order_and_keeps_the_other_value(self):
         rid = "Personal/Task:fixture"

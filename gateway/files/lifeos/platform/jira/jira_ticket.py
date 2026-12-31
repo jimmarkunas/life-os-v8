@@ -1,7 +1,7 @@
 """Two read-only Jira reads for the governed MCP: one ticket's ids, and Jim's open work.
 
-`jira_ticket` returns the ids of one ticket's status, blocking links and parent, its type and creation date, never any text; asked with
-`done_when`, also how many lines its Done when list has and a hash of them. `jira_open_work` (Jim,
+`jira_ticket` returns the ids of one ticket's status, blocking links and parent, its type, its creation date and how many of its steps are
+open, never any text; asked with `done_when`, also how many lines its Done when list has and a hash of them. `jira_open_work` (Jim,
 Nov 30 2026: the unified layer, so no assistant needs its own Jira connector) returns one small page of Jim's open work from
 one fixed query, each issue with its key, a trimmed summary, status, priority and due date. Both send one GET with a fixed
 path to the Jira site the service already reads for dispatch checks, with provenance, behind their own grants. A key that is
@@ -26,7 +26,7 @@ from lifeos.platform.jira import ticket_check
 TICKET = re.compile(r"^(?:LIFE|LOS8)-[0-9]{1,6}$")
 LINKED = re.compile(r"^[A-Z][A-Z0-9]{1,9}-[0-9]{1,7}$")
 TENANT = {"Personal": "personal"}
-FIELDS = "summary,status,issuelinks,parent,issuetype,created"
+FIELDS = "summary,status,issuelinks,parent,issuetype,created,description,subtasks"
 TIMEOUT = 10
 WORK_JQL = (
     "(project = JFM OR assignee = currentUser()) AND statusCategory != Done AND issuetype != Epic "
@@ -44,7 +44,7 @@ OPEN_JQL = "project = JFM AND statusCategory != Done ORDER BY updated DESC"
 WORK_DEFAULT, WORK_MAX, SUMMARY_MAX = 15, 25, 120
 OPS = {
     "jira_ticket": (
-        "The canonical Jira record of one ticket as ids only: its key, status word, the tickets it blocks, the tickets that block it, its parent key, its type and its creation date; never any text. With done_when=yes also the number of lines in its Done when list and a hash of them, or why there is no such list. Or ask before making a LOS8 ticket: give proposed (and no ticket) as JSON text with type, summary, description, parent, components and fix_versions; the answer is allow or refuse with a code, one sentence, the ticket to reuse and similar keys. Read only, with provenance.",
+        "The canonical Jira record of one ticket as ids only: its key, status word, the tickets it blocks, the tickets that block it, its parent key, its type, its creation date and open_steps, the number of its unticked checkboxes and unfinished sub-tasks; never any text. With done_when=yes also the number of lines in its Done when list and a hash of them, or why there is no such list. Or ask before making a LOS8 ticket: give proposed (and no ticket) as JSON text with type, summary, description, parent, components and fix_versions; the answer is allow or refuse with a code, one sentence, the ticket to reuse and similar keys. Read only, with provenance.",
         {"ticket": ("str", False), "proposed": ("str", False), "done_when": ("str", False), "workspace": ("str", False)},
     ),
     "jira_open_work": (
@@ -99,13 +99,21 @@ def done_when(description):
     return {"count": len(lines), "sha256": hashlib.sha256(json.dumps(lines).encode()).hexdigest()}
 
 
+def _open_steps(fields):
+    """How many checkboxes of the ticket's text are not ticked and how many of its sub-tasks are not done, or None when Jira did not say."""
+    if "description" not in fields or not isinstance(fields.get("subtasks"), list):
+        return None
+    text = json.dumps(fields["description"])
+    states = [((one.get("fields") or {}).get("status") or {}).get("statusCategory") or {} for one in fields["subtasks"]]
+    return text.count('"state": "TODO"') + text.count("[ ]") + sum(state.get("key") != "done" for state in states)
+
+
 def reader(base, email, token, opener=urllib.request.urlopen):
     """-> fetch(key, listed=False): the ids-only record, with `done_when` when `listed`, or raises TicketError (not_found, source_unavailable)."""
     auth = "Basic " + base64.b64encode(f"{email}:{token}".encode()).decode()
 
     def fetch(key, listed=False):
-        asked = FIELDS + (",description" if listed else "")
-        url = f"{base.rstrip('/')}/rest/api/3/issue/{urllib.parse.quote(key, safe='')}?fields={asked}"
+        url = f"{base.rstrip('/')}/rest/api/3/issue/{urllib.parse.quote(key, safe='')}?fields={FIELDS}"
         request = urllib.request.Request(
             url, headers={"Authorization": auth, "Accept": "application/json"}, method="GET"
         )
@@ -140,6 +148,7 @@ def reader(base, email, token, opener=urllib.request.urlopen):
             "parent": parent if isinstance(parent, str) and LINKED.match(parent) else None,
             "type": kind if isinstance(kind, str) else None,
             "created": created if isinstance(created, str) else None,  # a ticket moved from another project keeps its first date
+            "open_steps": _open_steps(fields),
             **({"done_when": done_when(fields.get("description"))} if listed else {}),
         }
 

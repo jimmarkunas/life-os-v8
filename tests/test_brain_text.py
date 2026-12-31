@@ -158,7 +158,21 @@ class Text(unittest.TestCase):
     def test_a_source_whose_workspaces_fail_is_named_and_not_guessed(self):
         with mock.patch("brain.sources.SOURCES_MARK", MARK), mock.patch.object(load, "workspaces", side_effect=ValueError):
             got = text.index(self.host)
-        self.assertEqual(got["could_not_read"], ["source list row 4"])
+        self.assertEqual(got["could_not_read"], [(4, "jira", "Bytalos")])
+
+    def test_a_row_that_cannot_be_read_is_named_only_to_who_holds_its_workspace(self):
+        self.host.list([*self.host.cells[:-1], [f"notion:{MAP}", "kite map", "nowhere", "meta"]])
+        self.host.broken = {GUIDE, MAP}
+        self.host.drive = mock.Mock(side_effect=OSError("kite file"))
+        with mock.patch("brain.sources.SOURCES_MARK", MARK), mock.patch.object(load, "workspaces", rule, create=True):
+            got = text.index(self.host)
+        guide, drive, unknown = ({"row": n, "reason": why} for n, why in ((1, "notion"), (3, "drive"), (6, "notion")))
+        self.host.grants["all"] = {"Personal", "Bytalos", "TGP"}
+        self.assertEqual(text.failed_rows(self.host, "pat", got), {"failed_rows": [guide], "failed_total": 1})
+        self.assertEqual(text.failed_rows(self.host, "bea", got), {"failed_rows": [guide, drive], "failed_total": 2})
+        self.assertEqual(text.failed_rows(self.host, "all", got), {"failed_rows": [guide, drive, unknown], "failed_total": 3})
+        many = text.failed_rows(self.host, "pat", {"could_not_read": [(n, "notion", "Personal") for n in range(30)]})
+        self.assertEqual((len(many["failed_rows"]), many["failed_total"]), (20, 30))
 
     def test_search_skips_out_pages_and_v7_copies_of_what_v8_holds(self):
         got = text.brain_search(self.host, "pat", "how many people launch a kite in the wind")
@@ -293,7 +307,7 @@ class Text(unittest.TestCase):
         self.host.broken = {GUIDE}
         with mock.patch("brain.sources.SOURCES_MARK", MARK), mock.patch.object(load, "workspaces", rule, create=True):
             got = text.index(self.host)
-        self.assertEqual((got["could_not_read"], f"notion:{KID}" in self.held(), f"notion:{GUIDE}" in self.held()), (["source list row 1"], False, True))
+        self.assertEqual((got["could_not_read"], f"notion:{KID}" in self.held(), f"notion:{GUIDE}" in self.held()), ([(1, "notion", "Personal")], False, True))
         self.assertEqual(got["failure"], "notion")
 
     def test_v8_decides_before_v7_mark_and_an_out_above_still_wins(self):

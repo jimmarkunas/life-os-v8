@@ -282,6 +282,11 @@ class Lookups(unittest.TestCase):
         with self.assertRaisesRegex(Refused, "UNKNOWN_REF"):
             self.call("brain_read", ref=self.page)
 
+    def test_times_that_cannot_be_written_change_no_answer(self):
+        self.stub(server.text, "Timed", return_value=mock.Mock(spent={"page": "no number"}, requests=1))
+        self.assertEqual(self.call("brain_read", ref=self.page)["text"], "secret words")
+        self.assertFalse(self.path.exists())
+
     def test_refs_are_shown_only_to_who_holds_every_workspace_they_came_from(self):
         server.graph.brain_find.return_value = {"status": "ok", "rows": [{"id": self.row, "ws": "Personal"}, {"id": "TGP/Person:" + "c3" * 8, "ws": "TGP"}]}
         self.call("brain_find", query="q")

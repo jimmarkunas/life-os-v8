@@ -916,7 +916,7 @@ class Connector(unittest.TestCase):
 
     HEAD, MERGE = "a" * 40, "b" * 40
 
-    def built(self, *more, **pr):
+    def built(self, said=f"[built 7 {'a' * 12}]", **pr):
         """VSC-CX1 ends build-1 with a pull request; ORCA-CC1 and VSC-CC2 are open. -> the pull request GitHub shows, to change in a test."""
         self.event("SessionStart")
         for name, session in (("orca-cc1", "R"), ("vsc-cc2", "S")):
@@ -925,11 +925,11 @@ class Connector(unittest.TestCase):
         self.pr = {"number": 7, "title": "LOS8-1 x", "state": "OPEN", "isDraft": False, "isCrossRepository": False, "headRefName": "LOS8-1/x",
                    "headRefOid": self.HEAD, "mergeCommit": None, "commits": [{"committedDate": now, "authors": [{"name": "VSC-CX1"}]}],
                    "statusCheckRollup": [{"conclusion": "SUCCESS"}], **pr}
-        github = mock.patch.object(agents, "github", lambda verb, *_: [self.pr, *more] if verb == "list" else self.pr)
+        github = mock.patch.object(agents, "github", lambda verb, *_: [self.pr] if verb == "list" else self.pr)
         github.start()
         self.addCleanup(github.stop)
         self.send("build-1")
-        self.ends("build-1", "A", "Built.")
+        self.ends("build-1", "A", f"Built.\n{said}")
 
     def ends(self, task, session, said):
         self.assertTrue(agents.take(task, session), task)
@@ -965,7 +965,7 @@ class Connector(unittest.TestCase):
         fix = agents.read(agents.task_path("fix-7-aaaaaaaaaaaa-1"))
         self.assertEqual((fix["name"], "Line 3 is wrong." in fix["text"]), ("vsc-cx1", True))
         self.pr["headRefOid"] = "c" * 40
-        self.ends("fix-7-aaaaaaaaaaaa-1", "A", "Fixed.")
+        self.ends("fix-7-aaaaaaaaaaaa-1", "A", f"[built 7 {'c' * 12}]")
         self.verdict("problems", "review-7-cccccccccccc-1", revision="c" * 12)
         self.assertEqual((len(self.tasks()), agents.due()), (3, []))
         self.assertIn("failed twice", agents.reply("build-1")[0])
@@ -986,7 +986,13 @@ class Connector(unittest.TestCase):
         self.ends("land-7-aaaaaaaaaaaa-1", "A", "The release needs Jim's yes.")  # not merged: nothing follows
         self.assertEqual((len(self.tasks()), agents.due()), (2, []))
 
-    def test_only_a_revision_of_this_task_goes_on(self):
+    def test_only_a_revision_that_its_builder_names_goes_on(self):
+        for said in ("I reviewed 7.", "Write [built 7 aaaaaaaaaaaa] later", f"[built 8 {'a' * 12}]", f"[built 7 {'d' * 12}]"):
+            with self.subTest(said=said):
+                self.setUp()
+                self.built(said)
+                self.assertEqual((self.tasks(), agents.due()), ({}, []))
+                self.assertEqual("Next stage" in agents.reply("build-1")[0], said.startswith("["))  # ordinary work is left alone
         for change in ({"title": "LOS8-12 x"}, {"headRefName": "other"}, {"isCrossRepository": True}, {"isDraft": True},
                        {"commits": [{"committedDate": "2026-01-01T00:00:00Z", "authors": []}]}):
             with self.subTest(change=change):

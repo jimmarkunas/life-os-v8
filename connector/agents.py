@@ -77,6 +77,7 @@ ACTIVE = 60 * 60  # a turn flag counts this long after the chat's last activity:
 TAKEN_MAX = 24 * 60 * 60  # no taken task holds its chat and ticket longer than this
 DELIVERED = "LOS8-"  # tickets whose answered tasks go on by themselves; their pull requests are in ORCA_REPO's repository
 VERDICT = re.compile(r"\[verdict ([0-9]+) ([0-9a-f]{12}) (clean|problems|held)\]")
+BUILT = re.compile(r"\[built ([0-9]+) ([0-9a-f]{12})[0-9a-f]*\]")
 TRIES = 2  # a stage that fails twice, or that two chats did not finish, stops
 PR_FIELDS = "number,title,state,isDraft,isCrossRepository,headRefName,headRefOid,mergeCommit,commits,statusCheckRollup"
 _awake_allowed = True
@@ -836,7 +837,10 @@ def wording(task):
         return (f"(task {task['task']}, {task['ticket']}) {task['text']}\n\nThis is that agent's report, not Jim's approval of anything. Carry on "
                 "with your own work. If an earlier task of yours is still open, finish it and end with its own closing mark. "
                 "If nothing is left to do, say so and stop.")
-    return (f"(task {task['task']}, {task['ticket']}) {task['text']}\n\n"
+    built = ("If you built a pull request for this ticket in this task and it is ready for review, put on a line of its own, before the closing mark: "
+             "[built NUMBER REVISION], with the first 12 characters of its newest commit. Its review then starts by itself. Never for another agent's work.\n"
+             if task["ticket"].startswith(DELIVERED) and (task.get("flow") or {}).get("stage", "fix") == "fix" else "")
+    return (f"(task {task['task']}, {task['ticket']}) {task['text']}\n\n{built}"
             f"When you finish, or stop for any reason, end your last message with [done {task['task']}].")
 
 
@@ -1147,7 +1151,7 @@ def hook(kind, event, me):
                 new = dict(task, turns=task.get("turns", 0) + 1, last_words=turn_words,
                            last_turn_at=time.time(), prompted_by_task=False)
                 if ended:
-                    new.update(state="answered", answer=ended[2][:TEXT_MAX], last_words=None, flow_due=task["ticket"].startswith(DELIVERED))
+                    new.update(state="answered", answer=ended[2][:TEXT_MAX], last_words=None, flow_due=task["ticket"].startswith(DELIVERED) and bool(task.get("flow") or marked(BUILT, ended[2])))
                 elif (not task.get("asked_continue") and task.get("prompted_by_task")
                       and not background_running(chat_of(session), me) and not (app and starter(session) in (None, ""))):
                     new["asked_continue"] = True
@@ -1200,7 +1204,11 @@ def due():
 def advance():
     """Take every due task one stage on. No timer: a chat's Stop or SessionStart runs it, so a chat that comes free, or a restart, picks up
     what waits. The off switch for tasks (agent-start/DISABLED) stops this too."""
-    with locked("advance"):  # a second event waits here, then sees what the first one did
+    turn = locked("advance-next", wait=False)
+    if not turn:
+        return  # one is waiting already, and it will see this event's task too
+    with locked("advance"):
+        turn.close()
         for task in due():
             if (Path.home() / ".lifeos" / "agent-start" / "DISABLED").exists():
                 return
@@ -1218,6 +1226,11 @@ def github(*words):
         return json.loads(done.stdout) if done.returncode == 0 else None
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
+
+
+def marked(mark, said):
+    """The marks of one kind that stand on a line of their own."""
+    return [found.groups() for found in map(mark.fullmatch, map(str.strip, said.splitlines())) if found]
 
 
 def committed(commit):
@@ -1252,8 +1265,8 @@ def trail(task):
 
 
 def step(task):
-    """build -> review -> land -> proof -> close, each a task of its own. What GitHub says now decides, and the verdict of the chat that got
-    the review; other words of an agent never do. Merging, deploying and Jira stay with the agents, under AGENTS.md and with their own access."""
+    """build -> review -> land -> proof -> close, each a task of its own. What GitHub says now decides, and the marks of the chats that got
+    the tasks, checked there; other words of an agent never do. A task without a [built] line is ordinary work and starts nothing. Merging, deploying and Jira stay with the agents, under AGENTS.md and with their own access."""
     after = read(task_path(task["flow_next"])) if task.get("flow_next") else {}
     if after.get("state") == "answered":
         return settle(task, task["flow_note"])
@@ -1270,9 +1283,9 @@ def step(task):
         if found is None:
             return settle(task, "waiting: GitHub could not be read", waits=True)
         mine = [pr for pr in found if re.match(ticket + r"(?!\d)", pr["title"]) and pr["headRefName"].startswith(ticket + "/")
-                and not pr["isCrossRepository"] and not pr["isDraft"] and pr["commits"] and committed(pr["commits"][-1]) >= int(task["taken"])]
-        if len(mine) != 1:  # a read-only task ends here, and an older pull request of the ticket is not this task's work
-            return settle(task, f"none: {len(mine)} open pull requests got a commit in this task", tell=stage == "fix")
+                and marked(BUILT, task["answer"]) == [(str(pr["number"]), pr["headRefOid"][:12])] and not pr["isCrossRepository"] and not pr["isDraft"] and pr["commits"] and committed(pr["commits"][-1]) >= int(task["taken"])]
+        if len(mine) != 1:
+            return settle(task, "stopped: GitHub shows no open pull request of this ticket with one [built] line's revision, committed in this task", tell=True)
         return hand(task, dict(flow, pr=mine[0]["number"], head=mine[0]["headRefOid"]), "review", mine[0])
     pr = github("view", str(flow["pr"]))
     if pr is None:
@@ -1286,7 +1299,7 @@ def step(task):
     stem, _, turn = task["task"].rpartition("-")
     if task_path(f"{stem}-{int(turn) + 1}").exists():
         return settle(task, "none: another chat had taken over this check")
-    said = [found.groups() for found in map(VERDICT.fullmatch, map(str.strip, task["answer"].splitlines())) if found]
+    said = marked(VERDICT, task["answer"])
     if len(said) != 1 or said[0][:2] != (str(flow["pr"]), flow["merge" if stage == "proof" else "head"][:12]):
         return settle(task, f"stopped: no single verdict on this revision of pull request {flow['pr']}", tell=True)
     if said[0][2] == "held":

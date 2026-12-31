@@ -1,5 +1,5 @@
-"""Previews and keys on the eight writes (LOS8-37 comment 20206), on the frozen write code itself (public, checked against
-base.txt) and a made-up Todoist and Google. Nothing live is read or written."""
+"""Previews and keys on the eight writes (LOS8-37 comment 20206), on the write code of a release (V8's own files, the frozen
+ones checked against base.txt) and a made-up Todoist and Google. Nothing live is read or written."""
 
 import hashlib
 import importlib
@@ -41,7 +41,8 @@ def setUpModule():
         path = f"lifeos/platform/{name}.py"
         target = pathlib.Path(tmp.name, path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(release.frozen(commit, path, files[path]))
+        mine = ROOT / "gateway/files" / path  # V8's own version wins, as in a release
+        target.write_bytes(mine.read_bytes() if mine.exists() else release.frozen(commit, path, files[path]))
     (target.parent / "write_keys.py").write_bytes((PLATFORM / "write_keys.py").read_bytes())
     held = mock.patch.dict(sys.modules)
     held.start()

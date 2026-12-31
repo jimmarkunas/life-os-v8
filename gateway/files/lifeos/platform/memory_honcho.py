@@ -11,6 +11,7 @@ import json
 import os
 import re
 import sys
+import threading
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -84,9 +85,13 @@ class MemoryError_(ValueError):
         self.reason, self.detail = reason, detail
 
 
+_JOIN = threading.Lock()
+
+
 class Honcho:
     def __init__(self, base, token, opener=urllib.request.urlopen):
         self.base, self.token, self.opener = base.rstrip("/"), token, opener
+        self._turn, self._next = threading.Lock(), {}  # shared_listing: one read at a time; by workspace, the one not yet begun
 
     def call(self, path, body=None, method="POST"):
         request = urllib.request.Request(
@@ -143,6 +148,23 @@ class Honcho:
                 return rows
             page += 1
         raise MemoryError_("memory_unavailable")  # an incomplete tombstone list would let a revoked item show
+
+    def shared_listing(self, workspace):
+        """The list, by one read for all that wait at this moment. A read that has begun is never joined, so what was revoked
+        before the call is known here. Nothing is kept for a later call; if the read fails, it fails for all who share it."""
+        with _JOIN:
+            mine = self._next.setdefault(workspace, {})
+        with self._turn:
+            if not mine:
+                with _JOIN:
+                    self._next.pop(workspace, None)  # from here on, who comes waits for the next one
+                try:
+                    mine["rows"] = self.listing(workspace)
+                except MemoryError_ as error:
+                    mine["error"] = error.reason
+        if "error" in mine:
+            raise MemoryError_(mine["error"])
+        return mine["rows"]
 
     def get(self, workspace, cid):
         return self.call(f"/v3/workspaces/{workspace}/conclusions/{cid}", None, "GET")
@@ -459,13 +481,15 @@ def _ranked(rows, query, dead):
     return [rows[n] for n in order]
 
 
-def _recall(honcho, ws, query, top_k, listed, dead):
+def _recall(honcho, ws, query, top_k, listed, dead, rows=None):
     """-> (items, excluded): at most top_k current facts, in Honcho's order with the query's words as a help
     (`_ranked`). `listed` is the peer's whole list, already read for the tombstones: a fact in it that holds a
     word of the query is a candidate even when Honcho's rank left it out. Each candidate is read again just before
-    output; one that is gone or whose stored envelope changed since the query is dropped and counted."""
+    output; one that is gone or whose stored envelope changed since the query is dropped and counted. With `rows`, the
+    answer Honcho gave before `listed` was read, that list itself is the second read."""
     items, excluded = [], {"revoked": 0, "changed_since_read": 0}
-    rows = honcho.query(ws, query, POOL)
+    now = None if rows is None else {row.get("id"): row for row in listed}
+    rows = honcho.query(ws, query, POOL) if rows is None else rows
     near = {row.get("id") for row in rows}
     for row in listed:
         env = _envelope(row)
@@ -486,7 +510,7 @@ def _recall(honcho, ws, query, top_k, listed, dead):
             excluded["revoked"] += 1
             continue
         try:
-            fresh = honcho.get(ws, row["id"])
+            fresh = honcho.get(ws, row["id"]) if now is None else now.get(row["id"])
         except MemoryError_ as error:
             if error.reason != "memory_not_found":
                 raise
@@ -505,10 +529,11 @@ def live_texts(honcho, query):
     """-> the current memories nearest `query` (id, text, stored day), one read for a whole question: a corrected or revoked
     memory is never among them. The gateway's own recall stays capped at RECALL_MAX; this is for a check and a summary."""
     ws = _workspace({"workspace": "Personal"})
-    listed = honcho.listing(ws)
+    rows = honcho.query(ws, query, POOL)
+    listed = honcho.shared_listing(ws)  # after the query, so that it also shows what changed since
     return [
         {"id": i["id"], "text": i["text"], "stored_at_ct": i["stored_at_ct"]}
-        for i in _recall(honcho, ws, query, LINK_READ, listed, _dead(listed))[0]
+        for i in _recall(honcho, ws, query, LINK_READ, listed, _dead(listed), rows)[0]
     ]
 
 

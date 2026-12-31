@@ -42,6 +42,7 @@ RECENT, PROVED = 7, 40  # days that brain_read "recent" covers; entries it reads
 # seconds after its start at which a search has its question's vector, and those of its memories, or goes on without; seconds of
 # one model call; memory vectors held; passages read into one _Pile; passages held of each of the two indexes, about 1 KB each: 120 MB at most for both
 TURN, END, CALL, VECTORS, PART, ROWS = 8.0, 11.0, 4.0, 1000, 5000, 60000
+TOGETHER = 10  # memories that warm() asks for at once
 SETTLED = 120  # seconds after its last edit from which a page's edit time, which Notion gives by the minute, tells every later edit
 # the questions that wait for the model; hash of a memory's text -> its vector
 _MODEL, _BUSY, _ASKING, _VECTORS = threading.Condition(), [False], [], OrderedDict()
@@ -925,7 +926,10 @@ def warm(host):
     texts = {hashlib.sha256(t.encode()).digest(): t for t in getattr(host, "memories", list)()}  # it fails: nothing is deleted
     failed, held = 0, {k: v for k, v in kept.items() if k in texts}
     try:
-        for key, words in itertools.islice(texts.items(), VECTORS):
+        wanted = list(itertools.islice(texts.items(), VECTORS))
+        for n, (key, words) in enumerate(wanted):
+            if n % TOGETHER == 0:  # what fails here is asked for alone below
+                _meanings(host, [t for _, t in wanted[n : n + TOGETHER]], False, time.monotonic() + 60)
             try:
                 vector = _meaning(host, words, False, time.monotonic() + 60)
                 held.pop(key, None)

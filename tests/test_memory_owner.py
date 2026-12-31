@@ -1,8 +1,11 @@
 import importlib.util
 import json
 import sys
+import threading
+import time
 import types
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -59,6 +62,45 @@ class MemoryOwner(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.mh = memory_module()
+
+    def test_searches_at_once_share_a_listing_that_begins_after_them_and_a_revoked_memory_stays_away(self):
+        fact = lambda n: {"id": f"m{n}", "content": json.dumps({"lifeos_memory": 1, "kind": "fact", "text": f"kite {n}"})}
+        held, client, began, one = [fact(n) for n in range(4)], self.mh.Honcho("http://made.up", "none"), [], threading.Lock()
+
+        def listing(_workspace, *_peer):
+            self.assertTrue(one.acquire(blocking=False))
+            rows = list(held)
+            began.append(time.monotonic())
+            time.sleep(0.2)
+            one.release()
+            return rows
+
+        def search(_n):
+            came = time.monotonic()
+            found = {m["id"] for m in self.mh.live_texts(client, "kite")}
+            self.assertTrue(any(b >= came for b in began))
+            return found
+
+        client.query, client.listing = lambda *_args: [fact(n) for n in range(4)], listing  # its answer may be old
+        client.get = mock.Mock(side_effect=AssertionError)
+        with ThreadPoolExecutor(10) as pool:
+            started = time.monotonic()
+            found = list(pool.map(search, range(10)))
+            self.assertLess(time.monotonic() - started, 0.9)  # one after another: 2 seconds
+            self.assertEqual(found, [{"m0", "m1", "m2", "m3"}] * 10)
+            self.assertLessEqual(len(began), 3)
+            running = len(began)
+            early = pool.submit(search, 0)
+            while len(began) == running:
+                time.sleep(0.001)
+            held.append({"id": "t", "content": json.dumps({"lifeos_memory": 1, "kind": "tombstone", "of": "m0"})})
+            self.assertEqual(search(1), {"m1", "m2", "m3"})  # the listing that runs began before the revoke: not joined
+            early.result()
+        client.listing = mock.Mock(side_effect=self.mh.MemoryError_("memory_unavailable"))
+        for _ in range(2):  # nothing is kept, a failure neither
+            with self.assertRaises(self.mh.MemoryError_):
+                self.mh.live_texts(client, "kite")
+        self.assertEqual(client.listing.call_count, 2)
 
     def run_store(self, text, source):
         client = FakeHoncho()

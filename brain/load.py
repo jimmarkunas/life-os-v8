@@ -74,9 +74,11 @@ def _v7():
     from lifeos.platform.graph import graph_index as gi
     from lifeos.platform.graph import graph_workspace as gw
     from lifeos.platform.graph.graph_life_key import id_key, key, term
+    from lifeos.sources.pipeline import graph_workspace_jira
 
     return types.SimpleNamespace(
-        gw=gw, totals=(gi.READ_TOTAL_NODES, gi.READ_TOTAL_RELS), id_key=id_key, key=key, term=term
+        gw=gw, jfm_reason=graph_workspace_jira._reason,
+        totals=(gi.READ_TOTAL_NODES, gi.READ_TOTAL_RELS), id_key=id_key, key=key, term=term
     )
 
 
@@ -237,29 +239,72 @@ def _jira(rows, build, rules=()):
 
 
 def _jfm(rows, build):
-    """JFM Epics are V7-compatible Goals; their direct child issues are Tasks in Personal."""
+    """JFM Epics are V7-compatible Projects and Goals; their child issues are Tasks in Personal."""
     v7 = build.v7
-    goals = {}
+    projects, goals, allowed_epics, direct_tasks, tasks = {}, {}, set(), {}, {}
+
+    def leave(reason):
+        if reason:
+            build.notes[f"jfm_left_out:{reason}"] += 1
+
     for row in rows:
         if row.get("type") != "Epic":
             continue
         key = row.get("key")
         if not isinstance(key, str) or not key.startswith("JFM-"):
             raise ValueError("JFM_SOURCE_SHAPE")
+        reason = v7.jfm_reason(row.get("raw_issue") or {})
+        if reason:
+            leave(reason)
+            continue
         quarters = sorted(label for label in row.get("labels", ()) if isinstance(label, str) and _JFM_QUARTER.fullmatch(label))
+        project = build.node("Project", "Personal", v7.id_key("project", key), name=_text(row.get("summary")),
+                             status=_text(row.get("status"), 40), due=_day(row.get("due")), ticket=key)
         goal = build.node("Goal", "Personal", v7.id_key("goal", key), name=_text(row.get("summary")),
-                          quarter=quarters[-1] if quarters else None)
-        goals[key] = goal
+                          status=_text(row.get("status"), 40), quarter=quarters[-1] if quarters else None)
+        projects[key], goals[key] = project, goal
+        allowed_epics.add(key)
+
+    # Jira's second reader asks direct children of kept epics, then one level of children below those tasks.
     for row in rows:
-        parent = row.get("parent")
+        parent, epic = row.get("parent"), row.get("epic")
         key = row.get("key")
-        if row.get("type") == "Epic" or parent not in goals:
+        if row.get("type") == "Epic" or parent not in allowed_epics or epic not in allowed_epics:
             continue
         if not isinstance(key, str) or not key.startswith("JFM-"):
             raise ValueError("JFM_SOURCE_SHAPE")
+        reason = v7.jfm_reason(row.get("raw_issue") or {})
+        if reason:
+            leave(reason)
+            continue
         task = build.node("Task", "Personal", v7.id_key("task", key), name=_text(row.get("summary")),
                           status=_text(row.get("status"), 40), due=_day(row.get("due")), ticket=key)
-        build.link("PART_OF", task, goals[parent])
+        tasks[key] = task
+        direct_tasks[key] = row
+
+    subtasks = {}
+    for row in rows:
+        key, parent = row.get("key"), row.get("parent")
+        if row.get("type") == "Epic" or key in tasks or parent not in direct_tasks:
+            continue
+        if not isinstance(key, str) or not key.startswith("JFM-"):
+            raise ValueError("JFM_SOURCE_SHAPE")
+        reason = v7.jfm_reason(row.get("raw_issue") or {})
+        if reason:
+            leave(reason)
+            continue
+        subtasks[key] = build.node("Task", "Personal", v7.id_key("task", key), name=_text(row.get("summary")),
+                                   status=_text(row.get("status"), 40), due=_day(row.get("due")), ticket=key)
+
+    for key, row in direct_tasks.items():
+        epic = row["epic"]
+        task = tasks[key]
+        build.link("PART_OF", task, projects[epic])
+        build.link("PART_OF", task, goals[epic])
+    for row in rows:
+        key, parent = row.get("key"), row.get("parent")
+        if key in subtasks and parent in tasks:
+            build.link("PART_OF", subtasks[key], tasks[parent])
 
 
 def _decisions(rows, build, _rules=()):
@@ -398,7 +443,7 @@ def _issues(readers, project):
     out, token = [], None
     for _ in range(100):
         jql = f"project = {project}" if project == "JFM" else f"project = {project} AND (issuetype = Epic OR statusCategory != Done)"
-        fields = "summary,status,duedate,parent,issuetype,issuelinks" + (",labels" if project == "JFM" else "")
+        fields = "summary,status,duedate,parent,issuetype,issuelinks" + (",labels,description" if project == "JFM" else "")
         params = {"jql": jql, "maxResults": 100, "fields": fields,
                   **({"nextPageToken": token} if token else {})}  # fmt: skip
         data = readers.jira("/rest/api/3/search/jql", params)
@@ -427,6 +472,7 @@ def _issues(readers, project):
                "blocks": [x["outwardIssue"]["key"] for x in links if x.get("outwardIssue")]}  # fmt: skip
         if project == "JFM":
             row["labels"] = f.get("labels") or []
+            row["raw_issue"] = i
         rows.append(row)
     return rows
 

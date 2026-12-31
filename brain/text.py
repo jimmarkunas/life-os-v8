@@ -37,6 +37,7 @@ V7_WS = "Personal"  # V7's section file has no workspace column; what V8 does no
 SHOWN, READ, LIMIT, MOST = 2500, 12000, 8, 20  # characters shown of a passage and of a read part; passages given, at most
 PIECE, DEPTH, NEST, SHORT, DAYS, PAGES = 2000, 3, 8, 192, 92, 100
 SPLIT, NAV, SECTIONS, LEVELS = "reconstruction/v1", "Source navigation:", 64, 3  # a split page: its block, its pointer line
+FILE_WHY = {"file_type", "too_large", "empty", "not_found", "google_unavailable", "scan_no_text", "unreadable"}
 FAILED = 20  # rows that brain_map names, of those the last pass could not read
 RECENT, PROVED = 7, 40  # days that brain_read "recent" covers; entries it reads live, newest first
 # seconds after its start at which a search has its question's vector, and those of its memories, or goes on without; seconds of
@@ -563,6 +564,12 @@ def _chains(db):
     return out, unreadable
 
 
+def _no_file(error):
+    """Why a Drive file gave no text, when the gateway said it in one of the known words; else only "drive"."""
+    why = (getattr(error, "detail", None) or {}).get("file")
+    return why if why in FILE_WHY else "drive"
+
+
 def failure(error):
     """A fixed word for why a refresh failed; never anything of the error's own text."""
     refused = error.detail.get("step", "source_list") if isinstance(error, Refused) else None
@@ -776,7 +783,7 @@ def index(host):
                 held |= _source(host, db, row, listed, parents, rules)
             except Exception as error:  # noqa: BLE001 - a source that fails keeps what it held and is named, with no value of it
                 kind = failure(error)  # "notion" says nothing true of a file or a ticket that failed
-                other = {"drive": "drive", "jira": "jira"}.get(row["ref"].partition(":")[0]) if kind == "notion" else None
+                other = {"drive": _no_file(error), "jira": "jira"}.get(row["ref"].partition(":")[0]) if kind == "notion" else None
                 failed.setdefault(n, (n, other or kind, space))
                 broke.add(n)
                 why |= set() if other else {kind}

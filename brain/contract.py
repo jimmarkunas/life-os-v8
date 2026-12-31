@@ -333,7 +333,7 @@ class Host(Protocol):
     def sections(self) -> str: ...  # path of V7's Notion section file (SQLite; open it read-only); see text.py
     # Notion paths start after /v1, as "/pages/<id>"; events carry Chicago times as "YYYY-MM-DD 09:00 AM", whole days a date only.
     def notion(self, path: str, body: dict | None = None) -> dict: ...  # GET, or POST for search and database query
-    def drive(self, file_id: str) -> dict: ...  # {"title", "edited", "text"}; a sheet comes one row a line, see DRIVE_ROWS
+    def drive(self, file_id: str) -> dict: ...  # {"title", "edited", "text"}; a sheet comes one row a line, see DRIVE_ROWS; an error's detail may say in `file` why there is no text
     def jira(self, path: str, params: dict) -> dict: ...  # GET /rest/api/3/...
     def calendar(self, start: str, end: str) -> list: ...  # [{"title", "start", "end", "where", "people", "ws"}]
     def memory(self, caller: str, what: str) -> list: ...  # [{"text", "source", "day", "id"}], live ones only

@@ -5,6 +5,7 @@ import io
 import json
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -41,6 +42,17 @@ class Release(unittest.TestCase):
         for bad in (line("../etc/x", b""), "zz  lifeos/x.py"):
             with self.assertRaises(SystemExit):
                 r.base(f"{OLD}\n{bad}")
+
+    def test_a_package_is_the_pinned_wheel_or_the_release_stops(self):
+        held, url = io.BytesIO(), "https://files.pythonhosted.org/kite.whl"
+        with zipfile.ZipFile(held, "w") as wheel:
+            wheel.writestr("kite/__init__.py", b"up")
+        web = lambda *_, **__: io.BytesIO(held.getvalue())  # noqa: E731
+        good = line(url, held.getvalue()).replace("  ", " ")
+        self.assertEqual(r.packages(f"# made up\n{good}", web), {"vendor/kite/__init__.py": b"up"})
+        for bad in (line(url, b"other"), good.replace("files.pythonhosted.org", "example.org")):
+            with self.assertRaises(SystemExit):
+                r.packages(bad, web)
 
     def test_verify_names_each_difference(self):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))

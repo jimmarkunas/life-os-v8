@@ -174,6 +174,10 @@ class Text(unittest.TestCase):
         self.assertEqual(text.failed_rows(self.host, "pat", got), {"failed_rows": [guide], "failed_total": 1})
         self.assertEqual(text.failed_rows(self.host, "bea", got), {"failed_rows": [guide, drive], "failed_total": 2})
         self.assertEqual(text.failed_rows(self.host, "all", got), {"failed_rows": [guide, drive, unknown], "failed_total": 3})
+        for said, shown in (("scan_no_text", "scan_no_text"), ("kite file", "drive")):  # only a known word goes out
+            self.host.drive.side_effect.detail = {"file": said}
+            with mock.patch("brain.sources.SOURCES_MARK", MARK), mock.patch.object(load, "workspaces", rule, create=True):
+                self.assertIn((3, shown, "Bytalos"), text.index(self.host)["could_not_read"])
         many = text.failed_rows(self.host, "pat", {"could_not_read": [(n, "notion", "Personal") for n in range(30)]})
         self.assertEqual((len(many["failed_rows"]), many["failed_total"]), (20, 30))
 

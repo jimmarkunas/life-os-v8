@@ -153,7 +153,11 @@ def _of_rows(rows):
         held, fields = row.get("conflicts") or (), [f.removesuffix("[]") for f in FIELDS.get(row.get("kind"), ())]
         guess = [f for f in row if f.endswith("_basis") and row[f] == "guess"]
         missing = [f for f in fields if f not in row] + [f"a source for {f.removesuffix('_basis')}: it is a guess" for f in guess]
-        records.append(_claim(_name(row), row.get("source"), row.get("source_version"), "inferred" if guess else "confirmed", row.get("ws"),
+        unsure = [f"a source that states its {n} links: they are only inferred" for n in row.get("inferred") or ()]  # hubs
+        if any(g.get("basis") != "confirmed" for g in row.get("groups") or ()):  # bridges
+            unsure.append("a source that states the links to its groups: at least one is only inferred")
+        missing += unsure
+        records.append(_claim(_name(row), row.get("source"), row.get("source_version"), "inferred" if guess or unsure else "confirmed", row.get("ws"),
                               "a record that was asked for" if before is None else "at the end of a link", held, missing))  # fmt: skip
         for c in held:
             now = {"value": _short(row.get(c["field"], _UNKNOWN)), "source": _known(row.get("source")), "date": _on(row.get("source_version"))}
@@ -183,6 +187,7 @@ def account(op, given, shown, ref="", failed=(), room=60_000):
     slots = {"current_goals": [unknown_evidence("current goals: brain_read goals")], "saturn": [unknown_evidence("Saturn: brain_read saturn")]}
     if op == "brain_read":
         claims = [_of_passage(shown)]
+        failed = [*failed, *(c["ref"] for c in shown.get("children", ()) if c.get("status") == "")]  # a sub-task Jira did not give
         beyond = [{"part": n} for n in range(1, shown["parts"] + 1) if n != shown["part"]]
         slot = {"goals": "current_goals", "saturn": "saturn"}.get(str(ref).strip())
         if slot:

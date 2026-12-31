@@ -290,11 +290,15 @@ class Lookups(unittest.TestCase):
         finally:
             server._WAITING.join()  # the line is written by its own thread
 
-    def test_brain_map_hides_global_partial_without_a_visible_failed_row(self):
-        state = {"host": self.host, "index": {"status": "partial", "failure": "drive", "as_of": "now"}}
-        with mock.patch.object(server.text, "failed_rows", return_value={}):
-            got = server.run("brain_map", {"_client": "claude"}, state)
-        self.assertEqual(got["text_index"], {"as_of": "now"})
+    def test_brain_map_never_hints_at_a_failure_in_a_workspace_the_caller_cannot_see(self):
+        def seen(**index):
+            with mock.patch.object(server.text, "failed_rows", return_value={}):
+                return server.run("brain_map", {"_client": "claude"}, {"host": self.host, "index": {"as_of": "now", **index}})["text_index"]
+        nothing_failed, elsewhere_failed = seen(status="ok"), seen(status="partial", failure="drive")
+        self.assertEqual(nothing_failed, {"status": "ok", "as_of": "now"})
+        self.assertEqual(elsewhere_failed, nothing_failed)
+        whole = {"status": "SOURCE_UNAVAILABLE", "failure": "drive"}  # the whole refresh failed: everyone reads why
+        self.assertEqual(seen(**whole), {"as_of": "now", **whole})
 
     def lines(self):
         return [json.loads(x) for x in self.path.read_text().splitlines()]

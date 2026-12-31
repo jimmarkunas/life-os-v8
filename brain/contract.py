@@ -22,6 +22,7 @@ RULES FOR ALL
 
 from __future__ import annotations
 
+import re
 from typing import Protocol
 
 WORKSPACES = ("Personal", "Bytalos", "TGP")
@@ -51,6 +52,79 @@ FIELDS = {
     "Experience": ("dates", "scale"),
     "Evidence": ("ref",),  # what brain_read opens
 }
+# For a given record kind, the owning source is first. These are prefixes because source ids carry a table or project
+# after the colon. A kind with no matching source keeps the existing V8-over-V7 (or later-reader) fallback.
+OWNERS = {
+    "Goal": ("jira:", "notion:"),
+    "Project": ("jira:", "notion:"),
+    "Task": ("jira:", "todoist:"),
+    "Commitment": ("jira:", "todoist:", "calendar:", "gmail:", "granola:", "followup:"),
+    "Meeting": ("calendar:", "granola:"),
+    "Decision": ("notion:", "memory:"),
+    "Requirement": ("notion:",),
+    "Rule": ("notion:", "github:"),
+    "Software": ("github:",),
+}
+
+
+def merge_versions(current, incoming):
+    """Merge two rows of the same id; an owner wins, then the newer version, then the caller's current fallback.
+
+    Keep the losing value and its source/date in `conflicts`. Existing conflicts are carried forward and deduplicated.
+    The caller supplies rows in its existing fallback order (later reader or V8 over V7).
+    """
+    if not current:
+        return dict(incoming)
+    if not incoming:
+        return dict(current)
+
+    kind = incoming.get("kind") or current.get("kind")
+    owners = OWNERS.get(kind, ())
+
+    def rank(row):
+        source = row.get("source", "")
+        return next((i for i, prefix in enumerate(owners) if isinstance(source, str) and source.startswith(prefix)), None)
+
+    left_rank, right_rank = rank(current), rank(incoming)
+    left_day, right_day = current.get("source_version"), incoming.get("source_version")
+    left_valid = isinstance(left_day, str) and re.fullmatch(r"20\d\d-\d\d-\d\d", left_day)
+    right_valid = isinstance(right_day, str) and re.fullmatch(r"20\d\d-\d\d-\d\d", right_day)
+    if left_rank is not None and right_rank is not None and left_rank != right_rank:
+        winner, loser = (current, incoming) if left_rank < right_rank else (incoming, current)
+    elif left_rank is not None and right_rank is None:
+        winner, loser = current, incoming
+    elif right_rank is not None and left_rank is None:
+        winner, loser = incoming, current
+    elif left_valid and right_valid and left_day != right_day:
+        winner, loser = (current, incoming) if left_day > right_day else (incoming, current)
+    else:
+        winner, loser = incoming, current
+
+    merged = {**loser, **winner}
+    merged["source"] = winner.get("source", "unknown")
+    merged["source_version"] = winner.get("source_version", "unknown")
+    prior = [*current.get("conflicts", []), *incoming.get("conflicts", [])]
+    conflicts = list(prior)
+    if current.get("source") != incoming.get("source"):
+        for field in current:
+            if field not in incoming:
+                continue
+            if field in {"id", "kind", "ws", "key", "source", "source_version", "conflicts"}:
+                continue
+            if current[field] != incoming[field]:
+                conflict = {
+                    "field": field,
+                    "value": loser[field],
+                    "source": loser.get("source", "unknown"),
+                    "date": loser.get("source_version") if isinstance(loser.get("source_version"), str) else "unknown",
+                }
+                if conflict not in conflicts:
+                    conflicts.append(conflict)
+    if conflicts:
+        merged["conflicts"] = conflicts
+    else:
+        merged.pop("conflicts", None)
+    return merged
 # link: (from, to). `basis` is "confirmed" or "inferred"; an inferred link is always shown as inferred.
 LINKS = {
     "WORKS_AT": "Person > Company", "WORKED_FOR": "Person > Company", "CO_FOUNDER_OF": "Person > Company",

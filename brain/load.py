@@ -14,7 +14,7 @@ import types
 from collections import Counter
 
 from brain import sources
-from brain.contract import AREA_V7, AREA_V8, FIELDS, KINDS, LINKS, WORKSPACES
+from brain.contract import AREA_V7, AREA_V8, FIELDS, KINDS, LINKS, WORKSPACES, merge_versions
 
 MAX_RECORDS, MAX_LINKS = 45000, 90000
 # a database is known by the columns it has, never by its name in the source list
@@ -90,7 +90,7 @@ def _pairs(spec):
 
 
 _PAIRS = {name: _pairs(spec) for name, spec in LINKS.items()}
-_COMMON = ("kind", "ws", "key", "source", "source_version", "suppressed")
+_COMMON = ("kind", "ws", "key", "source", "source_version", "suppressed", "conflicts")
 
 
 def check_record(rec):
@@ -100,6 +100,16 @@ def check_record(rec):
     if not _SOURCE.match(rec.get("source", "")) or not _DAY.match(rec.get("source_version", "")):
         raise ValueError("SOURCE_NOT_ALLOWED")
     fields = {f.rstrip("[]"): f.endswith("[]") for f in FIELDS.get(rec["kind"], ())}
+    if "conflicts" in rec and (
+        not isinstance(rec["conflicts"], list)
+        or any(
+            not isinstance(item, dict)
+            or set(item) != {"field", "value", "source", "date"}
+            or not all(isinstance(item.get(k), str) for k in ("field", "source", "date"))
+            for item in rec["conflicts"]
+        )
+    ):
+        raise ValueError("FIELD_NOT_ALLOWED")
     for name, value in rec.items():
         if name in _COMMON:
             continue
@@ -486,8 +496,8 @@ def _collect(readers, v7, day, listing, extra=None):
 
 
 def _merge(done, held=None, notes=None):
-    """Earlier rows of a failed source go first and a fresh row with the same id replaces them. A link that is not
-    allowed, or has an end that is not here, is left out and counted; it never stops the load."""
+    """Keep held rows when a source failed; merge matching ids by owner/date with the later reader as fallback.
+    A link that is not allowed, or has an end that is not here, is left out and counted; it never stops the load."""
     notes = Counter() if notes is None else notes
     records, links, fresh = dict((held or ({}, {}))[0]), dict((held or ({}, {}))[1]), set()
     for recs, lks in done.values():
@@ -496,7 +506,7 @@ def _merge(done, held=None, notes=None):
                 continue  # the bare end of a link (commitments.py): it never takes the place or the source of a full row
             if rid not in fresh and "claimed" in records.get(rid, {}) and "claimed" not in rec:
                 continue  # his skills table could not be read: another source of the same skill does not undo his claim
-            records[rid] = {**records[rid], **rec} if rid in fresh else rec
+            records[rid] = merge_versions(records[rid], rec) if rid in records else rec
             fresh.add(rid)
         links.update(lks)
     good = {}

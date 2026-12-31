@@ -19,6 +19,7 @@ from brain.contract import WORKSPACES
 RESULT = "/var/lib/lifeos-graph-refresh/brain-sources.json"
 OLD = timedelta(hours=9)  # two passes of four hours, and one hour: a state older than that says nothing of today
 STATES = ("readable", "empty", "partial", "unavailable")  # what a read can end with
+GOOD = ("readable", "empty")  # the read itself worked
 _WORD = re.compile(r"[a-z_]{1,40}")
 
 
@@ -30,7 +31,9 @@ def mark(ref):
 
 def kept(state, reason, now, before=None):
     """-> {"state", "reason", "at", "good"}; `good`, the last read that worked, stays when this one did not."""
-    good = now if state in ("readable", "empty") else (before or {}).get("good")
+    last = (before or {}).get("good")
+    held = _time(last)
+    good = now if state in GOOD else last if held and held <= _time(now) else None  # a damaged date is not passed on
     return {"state": state, "reason": reason, "at": now, "good": good}
 
 
@@ -91,13 +94,16 @@ def _time(value):
 def _shown(entry, now):
     """The fields of one row, from what was kept of its last read; what is missing, damaged or old is unknown."""
     entry = entry or {}
-    at, good = _time(entry.get("at")), _time(entry.get("good"))
-    if at is None or entry.get("state") not in (*STATES, "unknown"):
-        state, reason = "unknown", "no_result_yet"
+    at, good, said = _time(entry.get("at")), _time(entry.get("good")), entry.get("state")
+    if not entry.get("at"):
+        state, reason, at, good = "unknown", "no_result_yet", None, None
+    elif said not in (*STATES, "unknown") or not at or at > now or (good != at if said in GOOD else entry.get("good") and not (good and good <= at)):
+        state, reason, at, good = "unknown", "result_is_damaged", None, None  # no date of it can be trusted either
     elif now - at > OLD:
         state, reason = "unknown", "last_result_is_old"
     else:
-        state, reason = entry["state"], entry.get("reason")
+        state, reason = said, entry.get("reason")
+        at = None if said == "unknown" else at  # it was not read then
     reason = reason if reason is None or _WORD.fullmatch(str(reason)) else "unknown"
     return {"state": state, **({"reason": reason} if reason else {}),
             "last_read": at.isoformat() if at else "unknown", "last_good_read": good.isoformat() if good else "unknown"}  # fmt: skip

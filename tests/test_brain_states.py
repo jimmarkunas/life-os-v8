@@ -128,6 +128,16 @@ class Index(unittest.TestCase):
         old = shown({"state": "readable", "reason": None, "at": at(10), "good": at(10)})
         self.assertEqual((old["state"], old["reason"], old["last_good_read"]), ("unknown", "last_result_is_old", at(10)))
         self.assertEqual(shown("{ not json")["reason"], "no_result_yet")
+        never = shown({"state": "unavailable", "reason": "drive", "at": at(1), "good": None})
+        self.assertEqual((never["state"], never["last_good_read"]), ("unavailable", "unknown"))
+        self.assertEqual(shown({"state": "unknown", "reason": "not_tried", "at": at(1), "good": None})["last_read"], "unknown")
+        for state, read, good in (("readable", at(1), None), ("empty", at(1), "x"), ("readable", at(1), at(2)), ("readable", at(-1), at(-1)),
+                                  ("readable", "x", at(1)), ("unavailable", at(1), "x"), ("partial", at(2), at(1)), ("fine", at(1), at(1))):  # fmt: skip
+            bad = shown({"state": state, "reason": None, "at": read, "good": good})
+            self.assertEqual((bad["state"], bad["reason"], bad["last_read"], bad["last_good_read"]), ("unknown", "result_is_damaged", "unknown", "unknown"))
+        self.assertNotIn("readable", str(shown({"state": "readable", "at": at(1)})))  # `good` left out
+        for good in ("x", at(-1)):
+            self.assertIsNone(states.kept("unavailable", "drive", at(0), {"good": good})["good"])
         self.assertNotIn("Secret", str(shown({"state": "unavailable", "reason": "Secret title", "at": at(1), "good": "Secret"})))
 
     def test_who_lacks_a_workspace_sees_neither_its_rows_nor_a_gap(self):

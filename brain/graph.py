@@ -76,6 +76,8 @@ def _clean(props):
     """Only what is known: V7 writes "unknown" for a gap, and a list as text with commas."""
     row = {}
     for name, value in props.items():
+        if name == "conflicts":
+            value = c.decode_conflicts(value)
         if name in LISTS:
             items = value if isinstance(value, (list, tuple)) else re.split(r"[,;]", str(value or ""))
             value = [str(i).strip() for i in items if str(i).strip().lower() not in ("", "unknown")]

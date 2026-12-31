@@ -187,6 +187,24 @@ class Text(unittest.TestCase):
         with self.assertRaises(Refused):
             text.brain_search(self.host, "pat", "kite", workspace="TGP")
 
+    def served(self, **args):
+        return server.run("brain_search", {"_client": "pat", "question": "kite", **args}, {"host": self.host})
+
+    def test_what_was_found_and_left_out_is_named(self):
+        self.host.memory = lambda caller, question: []
+        every = self.served(limit=20)
+        self.assertNotIn("found_but_left_out", every["check"])
+        with mock.patch.object(text, "_turns", side_effect=lambda own, rest: sorted(own + rest, key=lambda p: p["score"])):
+            got = self.served(limit=1)  # the weakest is shown, so each other one is as near
+        left, shown = got["check"]["found_but_left_out"], got["passages"][0]["ref"]
+        self.assertTrue(left["count"] == len(left["first"]) >= 1)
+        self.assertLessEqual({x["ref"] for x in left["first"]}, {p["ref"] for p in every["passages"]})
+        self.assertTrue(all(x["name"] and x["date"] != "unknown" for x in left["first"]), shown)
+
+    def test_a_source_that_failed_is_named_in_the_check(self):
+        got = self.served()
+        self.assertEqual((got["status"], got["check"]["could_not_read"]), ("partial", {"count": 1, "first": ["memory"]}))
+
     def test_ten_searches_at_once_each_have_their_live_memories_and_the_model_answers_one_at_a_time(self):
         text._VECTORS.clear()
         embed, lock, asked = self.host.embed, threading.Lock(), []

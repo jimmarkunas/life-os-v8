@@ -264,6 +264,11 @@ MAX_DEPTH, MAX_ROWS = 5, 100
 #            employer that a reviewed Career Evidence row holds
 # brain_read answer: {"status": "ok", "ref", "source", "ws", "title", "edited", "text" (at most 12,000), "part", "parts",
 #            "children"?: [{"ref", "title", "status"?, "due"?}]}
+# brain_find, brain_search and brain_read also give (context.py):
+# "context": {"version", "claims": [CLAIM], "current_goals", "saturn"}; CLAIM = {"claim", "source", "revision", "date", "basis"
+#            ("confirmed" | "inferred" | "unknown"), "owner" (its workspace), "conflicts", "missing", "why_it_matters"}
+# "check":   what the answer must not pass over; a part with nothing in it is left out: {"found_but_left_out", "sources_disagree",
+#            "inferred_not_confirmed", "could_not_read": {"count", "first": [...]}, "claims_not_listed": int}
 # brain_read opens a notion:, drive: or jira: ref only when it is known: held in a text index, named in the source list (or
 # below a page of it), or the source of a graph record the caller may see. Any other id is UNKNOWN_REF: the same logins can
 # reach pages about health, money and keys, and those must stay closed.

@@ -324,6 +324,42 @@ class Graph(unittest.TestCase):
             {"field": "status", "value": "Done", "source": "todoist:personal", "date": "2026-12-29"}
         ])
 
+    def served(self, **query):
+        return server.run("brain_find", {"_client": "caller", "query": json.dumps(query)}, {"host": Host(P, B)})
+
+    def test_an_inferred_link_is_never_a_confirmed_claim(self):
+        works = {"link": "WORKS_AT", "dir": "out", "to": {"kind": "Company"}}
+        got = self.served(kind="Person", links=[works])
+        basis = {i["claim"]: (i["basis"], i["source"], i["date"]) for i in got["context"]["claims"]}
+        guess, sure = "Person Ann Example WORKS_AT Company Acme Boats", "Person Bo Sample WORKS_AT Company Zed Kites"
+        self.assertEqual((basis[guess], basis[sure]), tuple((b, "fixture:made-up", "2026-12-21") for b in ("inferred", "confirmed")))
+        self.assertEqual(got["check"], {"inferred_not_confirmed": {"count": 1, "first": [guess]}})
+
+    def test_a_record_of_hubs_or_bridges_with_an_inferred_link_is_named_as_inferred(self):
+        def unsure(got):
+            return {i["claim"] for i in got["context"]["claims"] if i["basis"] == "inferred"}, got["check"]["inferred_not_confirmed"]["first"]
+
+        hubs = self.served(kind="Company", analyze="hubs")
+        self.assertEqual(unsure(hubs), ({"Company Acme Boats"}, ["Company Acme Boats"]))
+        rows = [rec(P, "Company", "kl", "Kitely Analytics Limited", V8, markets=["North"]), rec(P, "Company", "k", "Kitely"),
+                *(rec(P, "Person", x, f"P {x}") for x in "pqrs")]  # fmt: skip
+        links = [*(link("WORKS_AT", f"{P}/Person:{x}", f"{P}/Company:k") for x in "pr"), link("KNOWS", f"{P}/Person:p", f"{P}/Person:q"), link("KNOWS", f"{P}/Person:r", f"{P}/Person:s")]
+        graph._CACHE.clear()
+        with mock.patch(f"{__name__}.RECORDS", rows), mock.patch(f"{__name__}.LINKS", links):
+            bridges = self.served(kind="Company", analyze="bridges")
+        name = "Company Kitely Analytics Limited"
+        self.assertEqual(unsure(bridges), ({name}, [name]))
+
+    def test_both_values_of_two_sources_that_disagree_are_named(self):
+        old = {"field": "due", "value": "2027-01-09", "source": "fixture:other", "date": "2026-12-01"}
+        task = rec(P, "Task", "sails", "Mend sails", due="2027-01-20", conflicts=c.encode_conflicts([old]))
+        with mock.patch(f"{__name__}.RECORDS", [*RECORDS, task]):
+            got = self.served(kind="Task", where=[["name", "is", "Mend sails"]])
+        now = {"value": "2027-01-20", "source": "fixture:made-up", "date": "2026-12-20"}
+        then = {k: old[k] for k in ("value", "source", "date")}
+        self.assertEqual(got["check"]["sources_disagree"]["first"], [{"about": "Task Mend sails", "field": "due", "values": [now, then]}])
+        self.assertEqual(got["context"]["claims"][0]["conflicts"], [old])
+
     def test_brain_find_decodes_conflicts_from_neo4j_string_properties(self):
         conflict = {"field": "status", "value": "Done", "source": "todoist:personal", "date": "2026-12-29"}
         row = rec(P, "Task", "conflict", "A fixture task", V8, source="jira:project LOS8", status="To Do",

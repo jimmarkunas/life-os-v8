@@ -1031,7 +1031,9 @@ def brain_search(host, caller, question, workspace=None, limit=None):
         finally:
             _stage(host, None)
     held = _allowed(host, caller, workspace)  # again before the answer leaves
-    found = _turns([p for p in own if p["ws"] in held], [p for p in rest if p["ws"] in held])[:n]
+    every = _turns([p for p in own if p["ws"] in held], [p for p in rest if p["ws"] in held])
+    found, least = every[:n], min((p["score"] for p in every[:n]), default=0)
+    beyond = [{k: p[k] for k in ("ref", "title", "edited")} for p in every[n:] if p["score"] >= least]  # as near as one shown
     _stage(host, "checked records")
     try:
         _mark(host, found, held)
@@ -1040,7 +1042,22 @@ def brain_search(host, caller, question, workspace=None, limit=None):
     finally:
         _stage(host, None)
     status = "partial" if failed else ("ok" if found else "empty")
-    return {"status": status, "passages": found, "could_not_read": failed, "as_of": _now()}
+    return {"status": status, "passages": found, "could_not_read": failed, "as_of": _now(), "beyond": beyond, "differ": _differ(found, every)}
+
+
+def _differ(found, every):
+    """Two sources with a section of the same title and heading and another text, at least one of them shown. Whether they
+    contradict each other is for the reader: both are named, with their dates."""
+    held, out = {}, []
+    for p in every:
+        if p["source"] != "memory" and p["title"]:
+            held.setdefault((p["title"].casefold(), p["heading"].casefold()), {}).setdefault(p["ref"], p)
+    for same in held.values():
+        if len({p["text"] for p in same.values()}) > 1 and any(p in found for p in same.values()):
+            first = next(iter(same.values()))
+            out.append({"about": " — ".join(x for x in (first["title"], first["heading"]) if x)[:120], "field": "text",
+                        "values": [{"source": p["ref"], "date": p["edited"][:10] or "unknown"} for p in list(same.values())[:4]]})  # fmt: skip
+    return out
 
 
 # ---------------------------------------------------------------------------------------------- brain_read

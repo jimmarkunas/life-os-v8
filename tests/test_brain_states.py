@@ -135,7 +135,11 @@ class Index(unittest.TestCase):
                                   ("readable", "x", at(1)), ("unavailable", at(1), "x"), ("partial", at(2), at(1)), ("fine", at(1), at(1))):  # fmt: skip
             bad = shown({"state": state, "reason": None, "at": read, "good": good})
             self.assertEqual((bad["state"], bad["reason"], bad["last_read"], bad["last_good_read"]), ("unknown", "result_is_damaged", "unknown", "unknown"))
-        self.assertNotIn("readable", str(shown({"state": "readable", "at": at(1)})))  # `good` left out
+        for no_time in ("", 0, False, [], {}):
+            for entry in ({"at": at(1), "good": no_time}, {"at": no_time, "good": None}):
+                self.assertEqual(shown({"state": "unavailable", "reason": "drive", **entry})["reason"], "result_is_damaged")
+        for state in ("readable", "unavailable"):  # `good` left out
+            self.assertEqual(shown({"state": state, "reason": None, "at": at(1)})["reason"], "result_is_damaged")
         for good in ("x", at(-1)):
             self.assertIsNone(states.kept("unavailable", "drive", at(0), {"good": good})["good"])
         self.assertNotIn("Secret", str(shown({"state": "unavailable", "reason": "Secret title", "at": at(1), "good": "Secret"})))

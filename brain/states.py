@@ -95,9 +95,10 @@ def _shown(entry, now):
     """The fields of one row, from what was kept of its last read; what is missing, damaged or old is unknown."""
     entry = entry or {}
     at, good, said = _time(entry.get("at")), _time(entry.get("good")), entry.get("state")
-    if not entry.get("at"):
+    never = entry.get("good", "") is None  # only null says so; left out, or any other value that is no time, is damage
+    if entry.get("at") is None:
         state, reason, at, good = "unknown", "no_result_yet", None, None
-    elif said not in (*STATES, "unknown") or not at or at > now or (good != at if said in GOOD else entry.get("good") and not (good and good <= at)):
+    elif said not in (*STATES, "unknown") or not at or at > now or (good != at if said in GOOD else not never and not (good and good <= at)):
         state, reason, at, good = "unknown", "result_is_damaged", None, None  # no date of it can be trusted either
     elif now - at > OLD:
         state, reason = "unknown", "last_result_is_old"

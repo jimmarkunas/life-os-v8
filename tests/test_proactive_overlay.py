@@ -46,6 +46,7 @@ workspace.UNKNOWN = "unknown"
 workspace.NS_REAL = "real"
 workspace_read = types.ModuleType("lifeos.platform.graph.graph_workspace_read")
 workspace_read.TARGETS = {"notion:target-companies", "drive:target-companies"}
+workspace_read.Reader = object
 for child in (graph_index, graph_life_key, workspace, workspace_read):
     setattr(graph_package, child.__name__.rsplit(".", 1)[1], child)
     sys.modules[child.__name__] = child
@@ -197,6 +198,11 @@ class ProactiveOverlay(unittest.TestCase):
         row = {"direction": "owed_by_jim", "kind": "task", "date_source": ["Followup threads"], "date_basis": "guess",
                "key": None, "task_id": "t1", "thread_id": "th", **earlier_thread}  # fmt: skip
         self.assertEqual(proactive.code(proactive.late_signals([row], {}, TODAY)[0]), proactive.code(item))
+
+    def test_the_briefing_login_reads_personal_and_no_memory_text(self):
+        reader = proactive._Briefing()
+        self.assertEqual(reader._scope()[1], ("Personal",))
+        self.assertEqual([reader.may(tool) for tool in ("memory_recall", "graph_search", "jim_context")], [True, False, False])
 
     def test_at_most_three_with_one_own_ticket_and_every_down_source_named(self):
         late = [self.late(f"t{n}", f"2026-12-2{n}") for n in range(4)]

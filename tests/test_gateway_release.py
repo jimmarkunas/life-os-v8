@@ -83,6 +83,18 @@ class Release(unittest.TestCase):
                                 *(("claude-chat", tool) for tool in ("app_chats", "app_chat_show", "app_chat_new"))})
         self.assertEqual(len(got["lifeos/platform/capability_catalog.json"]["capabilities"]), 5)
 
+    def test_a_login_brings_its_client_credential_and_policy(self):
+        login = {"client": {"id": "x", "policy_key": "k"}, "credential": {"id": "x"}, "policy": {"buzz": "read"}}
+        plain = {"tool_purpose": {}, "grants": [], "capabilities": []}
+        rows = {**plain, "login": login}
+        self.tree.update({name: json.dumps(rows if name == r.GRANTS[0] else plain).encode() for name in r.GRANTS})
+        access = {"tool_purpose": {}, "grants": [], "clients": [], "credentials": [], "policy": {"agents": {}}}
+        whole = {p: json.dumps(access if "mcp_access" in p else {"principals": [], "capabilities": []}).encode() for p in r.ACCESS}
+        whole = r.granted("c", whole)
+        got = json.loads(whole["lifeos/platform/mcp_access.json"])
+        self.assertEqual([p["id"] for p in json.loads(whole["lifeos/platform/capability_catalog.json"])["principals"]], ["x"])
+        self.assertEqual((got["clients"], got["credentials"], got["policy"]["agents"]), ([login["client"]], [login["credential"]], {"k": login["policy"]}))
+
     def test_the_real_list_is_well_formed(self):
         _, files = r.base((r.ROOT / "gateway/base.txt").read_text())
         self.assertIn("lifeos/buzz/mcp.py", files)

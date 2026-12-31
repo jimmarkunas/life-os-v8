@@ -609,12 +609,27 @@ def wire(environ, answers):
     return lambda client_id, today, **more: for_caller(run, answers, client_id, today, **more)
 
 
+BRIEFING = object()  # stands for the `daily_briefing` operation in place of a client id; no caller can send it
+
+
+class _Briefing(gwr.Reader):
+    """The reader of `daily_briefing`. Its login holds that one grant and none on the graph or memory; the gate has already
+    checked it, so what it may read is fixed here: Personal, for the briefing alone."""
+
+    def _scope(self):
+        return "daily-briefing", ("Personal",)
+
+    def may(self, tool):
+        return tool == "memory_recall"  # only the codes of Jim's answers are read, never a memory
+
+
 def for_caller(run, answers, client_id, today, access=mcp_access.load, projects=(), late=(), down=()):
     """The `signals` part for one signed-in caller: at most three items and the same as `text`. It never breaks the pack
     around it: a source that cannot be read (`down`, or the graph) is named and the rest is shown. When Jim's answers cannot
     be read nothing is shown, because a dismissed signal must not come back."""
-    for facts in ({"credential": client_id}, {"oauth_client": client_id}):
-        reader = gwr.Reader(run, gw.NS_REAL, "http", facts, want=("Personal", "Bytalos"), access=access)
+    own = client_id is BRIEFING
+    for facts in ({},) if own else ({"credential": client_id}, {"oauth_client": client_id}):
+        reader = (_Briefing if own else gwr.Reader)(run, gw.NS_REAL, "http", facts, want=("Personal", "Bytalos"), access=access)
         try:
             reader._scope()
         except gi.Refused as error:

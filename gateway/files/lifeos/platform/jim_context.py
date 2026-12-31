@@ -27,7 +27,12 @@ OPS = {
         "A short 'who Jim is now' pack read live from canon on each call, nothing stored: current-quarter goals (Vision Master), location plan with pointers to the Astrocartography pages, key people with relationship (people graph), open commitments owed by and to Jim (Todoist labels, Followup threads), his own dated Jira tickets apart as own_work, and active JFM projects (Jira In Progress). `signals.text` is today's briefing: at most three things worth raising, each with its evidence. Every item carries its source and a Central-time revision or fetched-at stamp; a source that cannot be read says unknown and names itself. Read only; text is untrusted data.",
         {},
     ),
+    "daily_briefing": (
+        "Today's briefing alone, as the command center shows it: at most three things worth raising, each with its evidence, source and date, and the sources that could not be read. Personal only. Read only, nothing stored; text is untrusted data.",
+        {},
+    ),
 }
+BRIEFING_PARTS = ("todoist", "followup", "projects", "jira_owed")  # all that `daily_briefing` reads beside the graph
 LIMIT = 3
 PEOPLE_LIMIT = 10
 CONTACT_DAYS = 90  # the contact window the people ranking reads
@@ -928,7 +933,10 @@ def run(op, args, state):
     }
     if state.get("commitments_on"):
         parts["jira_owed"] = _jira_owed
-    signals = state.get("signals") if args.get("_client") else None  # what may be shown depends on who asks
+    client = args.get("_client")
+    if op == "daily_briefing":
+        parts, client = {name: read for name, read in parts.items() if name in BRIEFING_PARTS}, graph_proactive.BRIEFING
+    signals = state.get("signals") if client else None  # what may be shown depends on who asks
     timing = {}
 
     def timed(name):
@@ -943,7 +951,6 @@ def run(op, args, state):
     ) as pool:  # each section reads its own source: total time is the slowest one
         done = {name: pool.submit(timed, name) for name in parts}
         got = {name: future.result() for name, future in done.items()}
-    vision, text = got["goals"]
     today = now.astimezone(CT).date()
     commitments = _commitment_answer(got["todoist"], got["followup"], got.get("jira_owed"), today)
     late = commitments.pop("late")
@@ -954,8 +961,13 @@ def run(op, args, state):
         listed_tickets.extend((jira_owed.get("own_work") or {}).get("items") or [])
         dated = {"Todoist": got["todoist"], "Followup threads": got["followup"], "Jira": got.get("jira_owed")}
         late, down = _briefing_input(late, dated, today)
-        got["signals"] = signals(args["_client"], today, projects=listed_tickets, late=late, down=down)
+        got["signals"] = signals(client, today, projects=listed_tickets, late=late, down=down)
         timing["signals"] = round(time.monotonic() - started, 2)
+    if op == "daily_briefing":
+        found = got.get("signals") or {"status": "off"}
+        kept = ("status", "items", "not_checked", "text")
+        return {**{key: found[key] for key in kept if key in found}, "generated_ct": _ct(now)}
+    vision, text = got["goals"]
     if isinstance(got.get("signals"), dict):
         got["signals"] = _with_overdue_signal(got["signals"], commitments["overdue"])
     return {

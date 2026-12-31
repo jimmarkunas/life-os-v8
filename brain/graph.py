@@ -710,12 +710,12 @@ def brain_map(host, caller):
         "status": "ok",
         "read_first": c.ADVISE + ' Before you rank, choose or advise, open brain_read "saturn" (his judgment rules) and '
         '"goals" (his vision and this quarter). "memory:<what>" holds his corrections, "recent" what changed in the last 7 days. '
-        "Answer every part of his question with all that you found, each with source and date: the whole list when he asks "
-        "which, who or what; his own role, the rule with its exceptions, the state and the date when the source has them. "
-        "His open promises are not only commitments and tasks: count the tickets that are overdue, or in progress, where "
-        "someone waits for him. Open tasks do not prove that a goal or project moves: when none of them serves its stated "
-        "focus, name it as the one that does not move, not none. For proof, say what he himself did and name the document "
-        "that shows it.",
+        "Before answering, check each part of his question against what was read, answer each with the available evidence, "
+        "and name each part the sources do not answer; give the whole list for which, who or what, and include his role, "
+        "the rule and its exceptions, the state and date when the source has them. When a link's basis is inferred, say "
+        "so and never state it as a fact. A promise can also be an open ticket that someone is waiting on. An open task "
+        "is progress on a goal only when it serves the goal's stated focus. For proof, say what he himself did and name "
+        "the source that shows it.",
         "workspaces": sorted(scope),
         "kinds": {kind: _kind(records, kind) for kind, records in graph.kinds.items()},
         "links": {

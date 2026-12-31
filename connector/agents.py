@@ -88,9 +88,19 @@ CUTOFF = "2026-12-25T19:00:00+00:00"  # 1 PM CT, as the Edge Gateway's ticket ch
 RELEASED = ("Agent Go", "In Progress")  # as the Edge Gateway's own dispatch check
 FRESH = 300  # seconds an answer about Jira counts as read now
 ON_MAC = {"connector/agents.py": "v8_agents.py", "connector/start-agent": "start-agent", "connector/install-connector": "install-connector"}  # -> ~/.lifeos/bin
-NOT_RUN = re.compile(r"(?:tests|docs|skills|\.github)/.*|[^/]+\.md|LICENSE|\.gitignore")  # files that no target runs
-GATEWAY = re.compile(r"(?:gateway|brain)/.*")  # files that a gateway release packs: they run in the live Edge Gateway, never on the test target
-LIVE_GATEWAY = "the live Edge Gateway"
+NOT_RUN = re.compile(r"(?:tests|docs|skills|scripts|\.github)/.*|[^/]+\.md|LICENSE|\.gitignore")  # files that no target runs
+LIVE_GATEWAY, REFRESH, CLEANUP, SMOKE = "the live Edge Gateway", "the four-hour refresh", "the nightly Notion cleanup", "the test target"
+FOLDERS = {LIVE_GATEWAY: "/opt/lifeos-buzz-mcp/releases/{}", REFRESH: "/opt/lifeos-graph-refresh/current",
+           CLEANUP: "/opt/lifeos-notion-fixer/current", SMOKE: "v8-acceptance/app/releases/{}"}  # on the server; {} is the commit that the program itself names
+RUNS = (  # a file -> every place that runs it, with its path there; "" when it only goes into the build, so that only the commit can be read
+    (r"brain/.+", {LIVE_GATEWAY: r"vendor/\g<0>", REFRESH: r"vendor/\g<0>"}),
+    (r"gateway/files/(.+)", {LIVE_GATEWAY: r"\1"}),
+    (r"gateway/(?:__init__\.py|release\.py|base\.txt|packages\.txt|\w+\.grants\.json)", {LIVE_GATEWAY: ""}),
+    (r"notion/(fixer\.py)|deploy/(notion-fixer\.conf|lifeos-notion-fixer\.service)", {CLEANUP: r"\1\2"}),
+    (r"deploy/v8-fixer-install\.sh", {CLEANUP: ""}),
+    (r"smoke/.+|deploy/(?:lifeos-v8-test\.service|v8-(?:ship|test-deploy|test-rollback)\.sh)", {SMOKE: r"\g<0>"}))
+REFRESH_RAN = "/var/lib/lifeos-graph-refresh/brain-sources.json"  # written when the brain's load is done, and only then
+REFRESH_MAX = 540  # seconds the refresh's unit gives that load: one that ended later than this after the switch began after it
 RELEASE_BY = 6 * 86400  # seconds a merged change may wait for its release: less than KEEP
 TRIES = 2  # a stage that fails twice, or that two chats did not finish, stops
 PR_FIELDS = "number,title,state,isDraft,isCrossRepository,headRefName,headRefOid,mergeCommit,commits,statusCheckRollup,files,changedFiles"
@@ -1373,18 +1383,57 @@ def running(pr, revision):
         if name == "connector/agents.py" and ran([sys.executable, "-I", str(Path.home() / ".lifeos" / "bin" / ON_MAC[name]), "list"], 20) is None:
             return None, f"the installed {ON_MAC[name]} does not answer"
         proofs.append(f"{ON_MAC[name]} on the Mac, sha256 {hashlib.sha256(body).hexdigest()}")
-    names = [name for name in names if not name.startswith("connector/")]
-    for where, read_live, here in (("the test target", test_target, any(not GATEWAY.fullmatch(name) for name in names)),
-                                   (LIVE_GATEWAY, live_gateway, any(map(GATEWAY.fullmatch, names)))):
-        if not here:
-            continue
-        live, why = read_live()
+    wanted = {}
+    for name in (name for name in names if not name.startswith("connector/")):
+        if not places(name):
+            return False, f"{name} has no known place where it runs"
+        for place, path in places(name).items():
+            wanted.setdefault(place, {})[name] = path
+    after, before = (tree(revision), tree(f"{revision}%5E1")) if wanted else ({}, {})  # ^1: main just before the merge
+    if None in (after, before):
+        return None, "GitHub could not be read for the changed files"
+    for place, files in wanted.items():
+        files = {name: path for name, path in files.items() if path}
+        live, sums, why = on_server(place, list(files.values()))
         if why:
             return None, why
         if live != revision and not all(github_field(f"compare/{pair}", "status") in ("ahead", "identical") for pair in (f"{revision}...{live}", f"{live}...main")):
-            return False, f"{where} runs {live}, which is not known to hold {revision[:12]}"
-        proofs.append(f"{where}, {'release' if where == LIVE_GATEWAY else 'HTTP 200 at'} {live}")
+            return False, f"{place} runs {live}, which is not known to hold {revision[:12]}"
+        other = {name: now for name, now in zip(files, sums) if now != after.get(name, "gone")}
+        if back := [name for name, now in other.items() if now == before.get(name, "gone")]:
+            return False, f"{place} runs {live}, where {', '.join(back)} is as it was before {revision[:12]}"
+        proofs.append(f"{place}, release {live}" + (f" (changed again since, so test that this change still works there: {', '.join(other)})" if other else ""))
     return True, "; ".join(proofs)
+
+
+def places(name):
+    """{each place that runs this file: its path there}, or {} when none is known. The Mac's own files are in ON_MAC."""
+    return next(({place: found.expand(path) for place, path in where.items()} for form, where in RUNS if (found := re.fullmatch(form, name))), {})
+
+
+def tree(commit):
+    """{path: git's checksum} of the whole repository at a commit, or None."""
+    rows = github_field(f"git/trees/{commit}?recursive=1", "tree")
+    return {row["path"]: row["sha"] for row in rows} if rows else None
+
+
+def on_server(place, paths):
+    """What one place runs: its commit, git's checksum of each file there ("gone" when there is none) and "", or why it could not be read."""
+    live, why = {LIVE_GATEWAY: live_gateway, SMOKE: test_target}.get(place, lambda: ("", ""))()
+    if why:
+        return "", [], why
+    command = f"cd {FOLDERS[place].format(live)} && pwd -P"
+    if paths:
+        command += f" && for f in {shlex.join(paths)}; do if test -e \"$f\"; then git hash-object --no-filters \"$f\"; else echo gone; fi; done"
+    if place == REFRESH:
+        command += f" && stat -c %Y {FOLDERS[place]} {REFRESH_RAN}"  # when it was switched, when it last ended a load
+    said = (server(command) or "").split()
+    release = re.search(r"[0-9a-f]{7,40}$", said[0]) if len(said) == 1 + len(paths) + 2 * (place == REFRESH) else None
+    if not release:
+        return "", [], f"{place} could not be read on the server"
+    if place == REFRESH and int(said[-1]) < int(said[-2]) + REFRESH_MAX:
+        return "", [], f"{place} has not run since it was switched to {release[0]}"
+    return live or release[0], said[1:1 + len(paths)], ""
 
 
 def live_gateway():
@@ -1394,16 +1443,21 @@ def live_gateway():
     return (live, "") if re.fullmatch(r"[0-9a-f]{40}", live) else ("", f"{LIVE_GATEWAY}'s release could not be read ({why or 'it names no full commit'})")
 
 
-def test_target():
-    """The revision that the test target says it runs: the health question of deploy/v8-ship.sh and nothing else of it."""
+def server(command):
+    """What one reading command prints on the server, over the login of deploy/v8-ship.sh; None when it failed, "" when no address is set."""
     try:
         host = re.search(r"^V8_TEST_HOST=([A-Za-z0-9][A-Za-z0-9._-]{0,63})$", (ORCA_REPO / ".v8" / "ship.env").read_text(encoding="utf-8"), re.MULTILINE)
     except OSError:
         host = None
-    if not host:
+    return ran(["/usr/bin/ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "--", host.group(1), command], 20) if host else ""
+
+
+def test_target():
+    """The revision that the test target says it runs: the health question of deploy/v8-ship.sh and nothing else of it."""
+    said = server("curl -s --max-time 5 -w '\\n%{http_code}' http://127.0.0.1:18910/health")
+    if said == "":
         return "", "the test target's address is not set on this Mac"
-    body, _, code = (ran(["/usr/bin/ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "--", host.group(1),
-                          "curl -s --max-time 5 -w '\\n%{http_code}' http://127.0.0.1:18910/health"], 20) or "").rpartition("\n")
+    body, _, code = (said or "").rpartition("\n")
     if code.strip() != "200":
         return "", f"the test target's health answer is {'HTTP ' + code.strip() if code.strip().isdigit() else 'missing'}"
     said = parsed(body)
@@ -1499,7 +1553,7 @@ def step(task):
         return settle(task, "none: another chat had taken over this check")
     said = marked(VERDICT, task["answer"])
     if stage == "proof" and not flow.get("again"):
-        early = LIVE_GATEWAY not in flow["live"] and any(GATEWAY.fullmatch(one["path"]) for one in pr.get("files") or [])  # asked by an older connector
+        early = any(place not in flow["live"] for one in pr.get("files") or [] for place in places(one["path"]))  # asked by an older connector
         if early or said == [(str(flow["pr"]), flow["merge"][:12], "not live")]:  # once more, on something newer than what that chat tested
             there, live = running(pr, flow["merge"])
             if not there or live == flow["live"]:
@@ -1527,6 +1581,10 @@ def step(task):
         return hold(task, live)
     if not there:
         return settle(task, f"stopped: the verdict is clean, but {live}", tell="stage")
+    if live != flow["live"]:  # released again while the chat tested: its verdict is about the older one
+        if flow.get("again"):
+            return settle(task, f"stopped: the verdict is clean, but it is about {flow['live']}, and now {live}", tell="stage")
+        return hand(task, dict(flow, live=live, again=True), "proof", pr)
     return hand(task, dict(flow, live=live), "close", pr)
 
 
@@ -1552,6 +1610,8 @@ def finish(task, flow):
         return settle(task, f"stopped: {ticket} is {seen['status']} in Jira, not {said[0][1]}", tell="stage")
     if seen["status"] != "Done":
         return settle(task, f"finished: {ticket} stays open as {seen['status']}; nothing else was started")
+    if seen.get("open_steps") != 0:
+        return hold(task, f"{ticket} is Done in Jira, but {seen.get('open_steps', 'an unknown number')} of its own steps are open")
     following = marked(NEXT, task["answer"])
     if len(following) != 1 or following[0][0] == ticket:
         return settle(task, f"finished: {ticket} is Done; no single next ticket was named")

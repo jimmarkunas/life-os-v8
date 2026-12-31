@@ -958,7 +958,7 @@ class Connector(unittest.TestCase):
         if ticket not in self.jira:
             return {}, "source_unavailable"
         now = agents.datetime.datetime.now(agents.zoneinfo.ZoneInfo("America/Chicago")).strftime("%b %d %Y, %I:%M %p CT")
-        return {"key": ticket, "blocked_by": [], "parent": "LOS8-30", "type": "Task", "created": "2026-12-26T09:00:00.000-0600", "provenance": {"source": "jira", "key": ticket, "fetched_at": now}, **self.jira[ticket]}, ""
+        return {"key": ticket, "blocked_by": [], "parent": "LOS8-30", "type": "Task", "created": "2026-12-26T09:00:00.000-0600", "open_steps": 0, "provenance": {"source": "jira", "key": ticket, "fetched_at": now}, **self.jira[ticket]}, ""
 
     def merged(self):
         """Up to the proof, which ORCA-CC1 has."""
@@ -1134,16 +1134,25 @@ class Connector(unittest.TestCase):
             self.ends("land-7-aaaaaaaaaaaa-1", "A", "Merged.")
             self.assertEqual([call.args[2] for call in hand.call_args_list], ["review", "land"])  # no proof of what does not run
 
+    def test_a_clean_verdict_about_an_older_release_is_asked_once_more(self):
+        self.merged()
+        for task, runs, word in (("proof-7-bbbbbbbbbbbb-1", "release 2", "proof-7-bbbbbbbbbbbb-again-1 with"), ("proof-7-bbbbbbbbbbbb-again-1", "release 3", "it is about release 2, and now release 3")):
+            self.runs = (True, runs)
+            self.verdict("clean", task, revision="b" * 12)
+            self.says_why(word)
+        self.assertEqual((len(self.tasks()), agents.due()), (4, []))
+
     def test_only_a_close_that_jira_confirms_starts_the_next_ticket_and_only_a_ready_one(self):
         for status, said, change, word, waits in (
                 ("In Progress", "[ticket LOS8-1 Done]\n[next LOS8-9]", {}, "is In Progress in Jira, not Done", 0), ("Done", "Closed.\n[next LOS8-9]", {}, "did not name the status", 0),
                 ("Done", "[ticket LOS8-2 Done]\n[next LOS8-9]", {}, "did not name the status", 0), ("In Progress", "[ticket LOS8-1 In Progress]\n[next LOS8-9]", {}, "stays open", 0),
                 (None, "[ticket LOS8-1 Done]\n[next LOS8-9]", {}, "could not be read in Jira", 1), ("Done", "[ticket LOS8-1 Done]\n[next LOS8-9]", {"status": "Backlog"}, "LOS8-9 is Backlog", 1),
-                ("Done", "[ticket LOS8-1 Done]\n[next LOS8-9]", {"blocked_by": ["LOS8-2"]}, "LOS8-9 waits for LOS8-2", 1)):
+                ("Done", "[ticket LOS8-1 Done]\n[next LOS8-9]", {"blocked_by": ["LOS8-2"]}, "LOS8-9 waits for LOS8-2", 1),
+                ("Done", "[ticket LOS8-1 Done]\n[next LOS8-9]", {"open_steps": 2}, "but 2 of its own steps are open", 1)):
             with self.subTest(status=status, said=said, change=change):
                 self.setUp()
                 self.proved()
-                self.jira["LOS8-9"].update(change)
+                self.jira["LOS8-1" if "open_steps" in change else "LOS8-9"].update(change)
                 self.jira["LOS8-1"]["status"] = status
                 if not status:
                     del self.jira["LOS8-1"]
@@ -1164,23 +1173,50 @@ class Connector(unittest.TestCase):
                 ("connector/agents.py", good, "", True), ("connector/agents.py", {"sha": other}, "", False), ("connector/agents.py", {}, "", None), ("connector/agents.py", good, None, None),
                 ("connector/new.py", good, "", False), ("docs/x.md", good, health(), False), ("smoke/app.py", {}, health(), True), ("smoke/app.py", {}, health(503), None),
                 ("smoke/app.py", {}, None, None), ("smoke/app.py", {}, health(sha="b" * 12), None), ("smoke/app.py", {"status": "diverged"}, health(sha=other), False),
-                ("smoke/app.py", {}, health(sha=other), False), ("smoke/app.py", {"status": "ahead"}, health(sha=other), True)):
+                ("smoke/app.py", {}, health(sha=other), False), ("smoke/app.py", {"status": "ahead"}, health(sha=other), True),
+                ("deploy/new.sh", {}, health(), False), (".codex/config.toml", {}, health(), False)):
             with self.subTest(path=path, fields=fields, answer=answer), mock.patch.object(agents.Path, "home", return_value=home), mock.patch.object(agents, "ORCA_REPO", home), \
-                 mock.patch.object(agents, "github_field", lambda _, field: fields.get(field)), mock.patch.object(agents, "ran", return_value=answer):
+                 mock.patch.object(agents, "github_field", lambda _, field: [{"path": path, "sha": "1"}] if field == "tree" else fields.get(field)), \
+                 mock.patch.object(agents, "ran", lambda command, *_: f"/x/releases/{revision}\n1" if "hash-object" in command[-1] else answer):
                 self.assertIs(agents.running({"files": [{"path": path}], "changedFiles": 1}, revision)[0], want)
         self.assertIsNone(agents.running({"files": [{"path": "smoke/app.py"}], "changedFiles": 2}, revision)[0])
 
-    def test_a_gateway_file_is_live_only_when_the_edge_gateway_runs_a_release_that_holds_it(self):
-        revision, other = "b" * 40, "c" * 40
-        for path in ("gateway/files/lifeos/x.py", "brain/text.py", "gateway/base.txt"):
-            for said, status, want in ((revision, None, True), (other, "ahead", True), (other, "diverged", False), ("c" * 12, "ahead", None), (None, "ahead", None)):
-                with self.subTest(path=path, said=said, status=status), mock.patch.object(agents, "test_target") as target, \
-                     mock.patch.object(agents, "edge", return_value=({"server": {"release": said}}, "") if said else ({}, "no answer")), \
-                     mock.patch.object(agents, "github_field", return_value=status):
-                    there, live = agents.running({"files": [{"path": path}, {"path": "tests/x.py"}], "changedFiles": 2}, revision)
-                    self.assertIs(there, want)
-                    self.assertIn("the live Edge Gateway", live)
-                    target.assert_not_called()
+    def test_a_change_is_live_only_where_every_place_that_runs_its_files_holds_their_content(self):
+        revision, later = "b" * 40, "c" * 40
+        load, todo, fixer = "brain/load.py", "gateway/files/lifeos/platform/todoist_governed.py", "notion/fixer.py"  # as pull requests 154 and 145
+        after, before = {load: "new", todo: "new", fixer: "new"}, {load: "old", fixer: "old"}
+        now = {"lifeos-buzz-mcp": "new", "lifeos-graph-refresh": "new", "lifeos-notion-fixer": "new"}
+        def running(path, live=revision, status="ahead", ran_after=900, **there):
+            there = {**now, **{f"lifeos-{name.replace('_', '-')}": value for name, value in there.items()}}
+            def server(command):
+                place = next(name for name in now if f"/opt/{name}/" in command)
+                times = f"\n1000\n{1000 + ran_after}" if "stat -c" in command else ""
+                return None if there[place] is None else f"/opt/{place}/releases/x-{live[:7]}" + (f"\n{there[place]}" if "hash-object" in command else "") + times
+            def github(where, field):
+                return status if field == "status" else [{"path": name, "sha": sum_} for name, sum_ in (before if "%5E1" in where else after).items()]
+            with mock.patch.object(agents, "server", server), mock.patch.object(agents, "live_gateway", return_value=(live, "")), \
+                 mock.patch.object(agents, "github_field", github), mock.patch.object(agents, "test_target") as target:
+                said = agents.running({"files": [{"path": path}, {"path": "tests/x.py"}], "changedFiles": 2}, revision)
+                target.assert_not_called()
+                return said
+        for path, change, want, word in (
+                (load, {}, True, "the four-hour refresh, release bbbbbbb"), (load, {"graph_refresh": "old"}, False, "the four-hour refresh runs bbbbbbb, where brain/load.py is as it was before"),
+                (load, {"ran_after": 300}, None, "has not run since it was switched"), (load, {"graph_refresh": None}, None, "the four-hour refresh could not be read"),
+                (todo, {}, True, "the live Edge Gateway"), (todo, {"live": later}, True, later), (todo, {"live": later, "status": "diverged"}, False, "not known to hold"),
+                (todo, {"live": later, "buzz_mcp": "gone"}, False, "is as it was before"),  # taken back by a later commit
+                (todo, {"live": later, "buzz_mcp": "newer"}, True, "changed again since, so test that this change still works there: " + todo),
+                (fixer, {}, True, "the nightly Notion cleanup"), (fixer, {"notion_fixer": "old"}, False, "as it was before"), ("gateway/base.txt", {"buzz_mcp": "gone"}, True, "the live Edge Gateway")):
+            with self.subTest(path=path, change=change):
+                there, live = running(path, **change)
+                self.assertIs(there, want, live)
+                self.assertIn(word, live)
+        files = [str(path.relative_to(Path(agents.__file__).parents[1])) for top in ("brain", "gateway", "notion", "deploy", "smoke") for path in (Path(agents.__file__).parents[1] / top).rglob("*") if path.is_file() and "__pycache__" not in path.parts]
+        self.assertEqual([name for name in files if not agents.places(name)], [])  # a new file needs its place in RUNS
+
+    def test_the_live_gateway_names_its_release_over_the_bridge(self):
+        revision = "b" * 40
+        with mock.patch.object(agents, "edge", return_value=({"server": {"release": "c" * 12}}, "")):
+            self.assertIn("names no full commit", agents.live_gateway()[1])
         home, answer = agents.STATE / "home", {"result": {"content": [{"text": json.dumps({"ok": True, "data": {"server": {"release": revision}}})}]}}
         agents.write(home / ".claude.json", {"mcpServers": {"lifeos-buzz": {"command": "python3", "args": ["/x/lifeos_mcp_stdio.py"]}}})
         with mock.patch.object(agents.Path, "home", return_value=home), mock.patch.object(agents, "ran", return_value=json.dumps(answer)) as ran:
@@ -1189,7 +1225,7 @@ class Connector(unittest.TestCase):
 
     def test_a_merged_gateway_change_waits_for_its_release_and_an_early_proof_is_asked_once_more(self):
         first, second, gateway = "proof-7-bbbbbbbbbbbb-1", "proof-7-bbbbbbbbbbbb-again-1", {"files": [{"path": "brain/text.py"}]}
-        old, new = (True, "the live Edge Gateway, release 1"), (True, "the live Edge Gateway, release 2")
+        old, new = ((True, f"the live Edge Gateway, release {n}; the four-hour refresh, release 1") for n in (1, 2))
         self.built(**gateway)
         self.verdict("clean")
         self.pr.update(state="MERGED", mergeCommit={"oid": self.MERGE})
@@ -1219,7 +1255,7 @@ class Connector(unittest.TestCase):
                 self.pr.update(state="MERGED", mergeCommit={"oid": self.MERGE})
                 self.runs = (True, told)
                 self.ends("land-7-aaaaaaaaaaaa-1", "A", "Merged.")
-                with mock.patch.object(agents, "LIVE_GATEWAY", "the"):  # the older connector did not look at the place
+                with mock.patch.object(agents, "places", return_value={}):  # the older connector did not look at the place
                     self.verdict("held", first, revision="b" * 12)
                 self.says_why("stopped: it needs a decision of Jim's")
                 self.assertEqual(agents.again("proof-0"), ("refused not_stopped proof-0", 10))

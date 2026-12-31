@@ -577,6 +577,7 @@ def _followup_item(thread):
         "party": _thread_party(thread),
         "due": due,
         "date_basis": (thread.get("date_basis") or "unknown") if due else "unknown",
+        "due_source": "Followup threads" if due else None,
         "kind": "promise",
         "id": thread["id"],
         "checkpoint_due": due,
@@ -645,6 +646,7 @@ def _commitments(todoist, followup, jira, today):
         item["source"] = list(item.get("source") or [])
         item["source_refs"] = list(item.get("source_refs") or [])
         item["kind"] = "ticket" if id_field == "key" else "task"
+        item["due_source"] = ("Jira" if item["kind"] == "ticket" else "Todoist") if item.get("due") else None
         ident = item.get(id_field)
         for thread_index, thread in enumerate(((followup or {}).get(direction) or {}).get("items") or []):
             if _source_has_id(thread.get("source_refs"), ident):
@@ -653,10 +655,12 @@ def _commitments(todoist, followup, jira, today):
                 item["source_refs"] = list(dict.fromkeys(item["source_refs"] + list(thread.get("source_refs") or [])))
                 item["thread_id"] = thread.get("thread_id")
                 item["checkpoint_due"] = thread.get("due")
+                item["checkpoint_due_source"] = "Followup threads" if thread.get("due") else None
                 item["thread_date_basis"] = thread.get("date_basis") or "unknown"
                 if not item.get("due") and thread.get("due"):
                     item["due"] = thread["due"]
                     item["date_basis"] = item["thread_date_basis"]
+                    item["due_source"] = "Followup threads"
                 item["next_move"] = thread.get("next_move")
                 matched_threads.add((direction, thread_index))
                 break
@@ -680,14 +684,14 @@ def _commitments(todoist, followup, jira, today):
             dates = []
             if kind == "promise":
                 if item.get("due"):
-                    dates.append((item["due"], "Followup threads", item.get("date_basis") or "unknown"))
+                    dates.append((item["due"], item.get("due_source") or "Followup threads", item.get("date_basis") or "unknown"))
             else:
-                task_source = "Jira" if kind == "ticket" else "Todoist"
+                task_source = item.get("due_source") or ("Jira" if kind == "ticket" else "Todoist")
                 if item.get("due"):
                     dates.append((item["due"], task_source, item.get("date_basis") or "unknown"))
                 if item.get("checkpoint_due"):
                     dates.append(
-                        (item["checkpoint_due"], "Followup threads", item.get("thread_date_basis") or "unknown")
+                        (item["checkpoint_due"], item.get("checkpoint_due_source") or "Followup threads", item.get("thread_date_basis") or "unknown")
                     )
             dated = []
             for value, source, basis in dates:

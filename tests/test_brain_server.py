@@ -370,6 +370,21 @@ class Lookups(unittest.TestCase):
             server._WAITING.join()
         self.assertLessEqual(written.call_count, server.LOG_QUEUE + 1)
 
+    def test_search_log_keeps_numeric_stage_times_without_the_question(self):
+        def search(timed, caller, question, workspace=None, limit=None):
+            timed.stage("question embedding")
+            timed.stage(None)
+            timed.stage("memory vectors")
+            timed.stage(None)
+            return {"status": "ok", "passages": []}
+
+        with mock.patch.object(server.text, "brain_search", side_effect=search):
+            self.call("brain_search", question="Synthetic private query")
+        line = self.lines()[-1]
+        self.assertIn("memory vectors", line["stages"])
+        self.assertTrue(all(type(value) is int for value in line["stages"].values()))
+        self.assertNotIn("Synthetic private query", json.dumps(line))
+
     def test_only_jims_chat_reads_the_log_newest_first(self):
         self.call("brain_map", "codex")
         self.call("brain_find", query="q")

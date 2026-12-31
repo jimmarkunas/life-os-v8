@@ -12,6 +12,8 @@ read; the block itself is never given or indexed.
 Still cut: images, files, embeds and equations; the rows of a table inside a page (a table is its own source); blocks
 nested deeper than NEST; a Jira table or media is flattened to its text."""
 
+from collections import OrderedDict
+
 import datetime
 import hashlib
 import itertools
@@ -21,6 +23,7 @@ import operator
 import os
 import re
 import sqlite3
+import threading
 import time
 import types
 from concurrent.futures import ThreadPoolExecutor
@@ -35,6 +38,9 @@ PIECE, DEPTH, NEST, SHORT, DAYS, PAGES = 2000, 3, 8, 192, 92, 100
 SPLIT, NAV, SECTIONS, LEVELS = "reconstruction/v1", "Source navigation:", 64, 3  # a split page: its block, its pointer line
 FAILED = 20  # rows that brain_map names, of those the last pass could not read
 RECENT, PROVED = 7, 40  # days that brain_read "recent" covers; entries it reads live, newest first
+EMBED_BUDGET, EMBED_CALL_LIMIT, MEMORY_VECTOR_LIMIT = 8.0, 3.0, 128
+_EMBED_LOCK, _MEMORY_VECTOR_LOCK = threading.Lock(), threading.Lock()
+_MEMORY_VECTORS = OrderedDict()
 CHECKED = "A reviewed Career Evidence record exists for this employer. Open it, and take its facts over this passage."
 # a list row's What that names a career document, unless it also names what never gets the mark ("CV review")
 _CAREER = re.compile(r"\b(?:resume|cv|candidate experience|career (?:highlights|history|evidence))\b|^portfolio(?:,|$)", re.IGNORECASE)
@@ -213,8 +219,8 @@ def _allowed(host, caller, workspace=None):
 
 
 class Timed:
-    """The host for one brain_read, that also keeps where its time went: `spent`, seconds by stage, one stage at a time, and
-    `requests`, the calls to Notion that V8 made. V7's client repeats and waits inside a call and does not say so here."""
+    """The host for one search or read, keeping seconds by stage and V8's Notion request count. V7's client repeats and waits
+    inside a call and does not say so here."""
 
     def __init__(self, host):
         self._host, self.requests, self.spent, self._at, self._since = host, 0, {}, None, 0.0
@@ -238,6 +244,36 @@ class Timed:
 def _stage(host, name):
     """From here the time counts for this stage (None: for none). -> the stage before."""
     return host.stage(name) if isinstance(host, Timed) else None
+
+
+def _embedding(host, value, query, deadline, memory=False):
+    if memory:
+        with _MEMORY_VECTOR_LOCK:
+            if value in _MEMORY_VECTORS:
+                _MEMORY_VECTORS.move_to_end(value)
+                return _MEMORY_VECTORS[value]
+    remaining = deadline - time.monotonic()
+    wait = remaining - EMBED_CALL_LIMIT
+    if wait <= 0 or not _EMBED_LOCK.acquire(timeout=wait):
+        raise TimeoutError("embedding deadline")
+    try:
+        if memory:
+            with _MEMORY_VECTOR_LOCK:
+                if value in _MEMORY_VECTORS:
+                    _MEMORY_VECTORS.move_to_end(value)
+                    return _MEMORY_VECTORS[value]
+        if deadline - time.monotonic() < EMBED_CALL_LIMIT:
+            raise TimeoutError("embedding deadline")
+        vector = tuple(host.embed(value, query))
+        if memory:
+            with _MEMORY_VECTOR_LOCK:
+                _MEMORY_VECTORS[value] = vector
+                _MEMORY_VECTORS.move_to_end(value)
+                while len(_MEMORY_VECTORS) > MEMORY_VECTOR_LIMIT:
+                    _MEMORY_VECTORS.popitem(last=False)
+        return vector
+    finally:
+        _EMBED_LOCK.release()
 
 
 # ---------------------------------------------------------------------------------------------- Notion reading
@@ -671,14 +707,22 @@ def _v8(host, query, allowed, n, records):
     return found
 
 
-def _memory(host, caller, question, query, allowed, n):
+def _memory(host, caller, question, query, allowed, n, deadline):
     score = _ranker(query)
+    _stage(host, "memory list")
     held = [m for m in host.memory(caller, question) if sources.workspace(None, m["text"], default=V7_WS) in allowed]
-    return [
-        _passage(f"memory:{question}", "memory", sources.workspace(None, m["text"], default=V7_WS), m.get("source", ""), "", _window(_pieces(m["text"]) or [""], 0),
-                 m.get("day", ""), score(_small(host.embed(m["text"], False))))
-        for m in held[: min(n, 5)]
-    ]  # fmt: skip
+    _stage(host, "memory vectors")
+    found, partial = [], False
+    for m in held[: min(n, 5)]:
+        try:
+            vector = _embedding(host, m["text"], False, deadline, True)
+        except Exception:  # noqa: BLE001  return already scored live memories and mark the lane partial
+            partial = True
+            break
+        found.append(_passage(f"memory:{question}", "memory", sources.workspace(None, m["text"], default=V7_WS), m.get("source", ""), "",
+                              _window(_pieces(m["text"]) or [""], 0), m.get("day", ""), score(_small(vector))))
+    _stage(host, None)
+    return found, partial
 
 
 def _turns(own, rest):
@@ -730,28 +774,46 @@ def _mark(host, found, allowed):
 
 def brain_search(host, caller, question, workspace=None, limit=None):
     allowed, n = _allowed(host, caller, workspace), max(1, min(int(limit or LIMIT), MOST))
+    deadline = time.monotonic() + EMBED_BUDGET
     own, rest, failed = [], [], []
+    _stage(host, "question embedding")
     try:
-        query = host.embed(question, True)
+        query = _embedding(host, question, True, deadline)
     except Exception:  # noqa: BLE001
         return {"status": "partial", "passages": [], "could_not_read": ["embedding"], "as_of": _now()}
+    finally:
+        _stage(host, None)
+    def memory():
+        if not {V7_WS, "TGP"} & allowed:
+            return []
+        found, partial = _memory(host, caller, question, query, allowed, n, deadline)
+        if partial:
+            failed.append("memory")
+        return found
+
     reads = (
         ("v8 index", own, lambda: _v8(host, query, allowed, n, False)),
         ("notion sections", rest, lambda: _v7(host, query, allowed, n) if {V7_WS, "TGP"} & allowed else []),
         ("v8 records", rest, lambda: _v8(host, query, allowed, n, True)),
-        ("memory", rest, lambda: _memory(host, caller, question, query, allowed, n) if {V7_WS, "TGP"} & allowed else []),
+        ("memory", rest, memory),
     )
     for name, lane, read in reads:
+        _stage(host, name)
         try:
             lane += read()
         except Exception:  # noqa: BLE001
             failed.append(name)
+        finally:
+            _stage(host, None)
     held = _allowed(host, caller, workspace)  # again before the answer leaves
     found = _turns([p for p in own if p["ws"] in held], [p for p in rest if p["ws"] in held])[:n]
+    _stage(host, "checked records")
     try:
         _mark(host, found, held)
     except Exception:  # noqa: BLE001
         failed.append("checked records")
+    finally:
+        _stage(host, None)
     status = "partial" if failed else ("ok" if found else "empty")
     return {"status": status, "passages": found, "could_not_read": failed, "as_of": _now()}
 

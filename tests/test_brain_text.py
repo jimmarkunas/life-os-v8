@@ -185,6 +185,44 @@ class Text(unittest.TestCase):
         with self.assertRaises(Refused):
             text.brain_search(self.host, "pat", "kite", workspace="TGP")
 
+    def test_memory_vectors_are_cached_but_only_the_live_memory_list_is_served(self):
+        with text._MEMORY_VECTOR_LOCK:
+            text._MEMORY_VECTORS.clear()
+        calls, embed = [], self.host.embed
+        self.host.embed = lambda value, query: (calls.append((value, query)) or embed(value, query))
+        current = [{"text": "Synthetic current memory", "source": "fixture", "day": "2027-03-01"}]
+        self.host.memory = lambda caller, question: list(current)
+        query = self.host.embed("Synthetic query", True)
+        first, first_partial = text._memory(self.host, "pat", "Synthetic query", query, {"Personal"}, 8, time.monotonic() + 8)
+        second, second_partial = text._memory(self.host, "pat", "Synthetic query", query, {"Personal"}, 8, time.monotonic() + 8)
+        self.assertEqual(first, second)
+        self.assertFalse(first_partial or second_partial)
+        self.assertEqual(calls.count(("Synthetic current memory", False)), 1)
+        current[:] = [{"text": "Synthetic corrected memory", "source": "fixture", "day": "2027-03-02"}]
+        changed, _ = text._memory(self.host, "pat", "Synthetic query", query, {"Personal"}, 8, time.monotonic() + 8)
+        self.assertIn("Synthetic corrected memory", str(changed))
+        self.assertNotIn("Synthetic current memory", str(changed))
+        current.clear()
+        revoked, _ = text._memory(self.host, "pat", "Synthetic query", query, {"Personal"}, 8, time.monotonic() + 8)
+        self.assertEqual(revoked, [])
+
+    def test_memory_embed_failure_keeps_earlier_live_rows_and_marks_partial(self):
+        query = self.host.embed("Synthetic query", True)
+        self.host.memory = lambda caller, question: [
+            {"text": "Synthetic first memory", "source": "fixture", "day": "2027-03-01"},
+            {"text": "Synthetic second memory", "source": "fixture", "day": "2027-03-02"},
+        ]
+        with mock.patch.object(text, "_embedding", side_effect=[self.host.embed("Synthetic first memory", False), TimeoutError]):
+            found, partial = text._memory(self.host, "pat", "Synthetic query", query, {"Personal"}, 8, time.monotonic() + 8)
+        self.assertTrue(partial)
+        self.assertEqual(len(found), 1)
+        self.assertIn("Synthetic first memory", found[0]["text"])
+
+    def test_model_queue_timeout_is_partial_not_empty(self):
+        with text._EMBED_LOCK, mock.patch.object(text, "EMBED_BUDGET", 0.1), mock.patch.object(text, "EMBED_CALL_LIMIT", 0.05):
+            got = text.brain_search(self.host, "pat", "Synthetic queued query")
+        self.assertEqual((got["status"], got["passages"], got["could_not_read"]), ("partial", [], ["embedding"]))
+
     def test_read_checks_the_workspace_first_and_gives_parent_sub_tasks_and_relative_days(self):
         for ref in ("jira:KITE-1", f"notion:{BELOW}"):
             with self.assertRaises(Refused) as no:

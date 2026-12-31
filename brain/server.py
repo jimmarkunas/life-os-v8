@@ -2,8 +2,9 @@
 
 Each call leaves one line in `lookups.jsonl` in host.state_dir(), so that a test can see what an assistant looked up:
 time, caller, operation, ids returned or opened, their workspaces and number, status and milliseconds; never a word of the
-question or the answer. A brain_read also leaves `stages`, the milliseconds spent on the page (or file, ticket, calendar,
-memory), its blocks, the sections of a split page and the list of recent changes, never two at once, so what they leave of
+question or the answer. A brain_search or brain_read also leaves `stages`, the milliseconds spent embedding the question or
+memory, on the index and source reads, or on a page (or file, ticket, calendar, memory), its blocks, the sections of a split
+page and the list of recent changes, never two at once, so what they leave of
 the total is the brain's own work; and `notion`, the calls it made to Notion. How often V7's client repeated a call and how
 long it waited is inside those times and not known here. A refused or failed call leaves only time, operation and status.
 A thread of its own writes the file, so an answer never waits for it. Only LOOKUP_READERS get it back, as brain_read
@@ -92,7 +93,7 @@ def _run(op, args, state, timed):
         if op == "brain_find":
             return fit({**graph.brain_find(host, caller, given["query"]), "advise": ADVISE_LINE}, "rows")
         if op == "brain_search":
-            found = text.brain_search(host, caller, given["question"], given.get("workspace"), given.get("limit"))
+            found = text.brain_search(timed, caller, given["question"], given.get("workspace"), given.get("limit"))
             return fit({**found, "advise": ADVISE_LINE}, "passages")
         if str(given["ref"]).strip() == "lookups":
             return _lookups(host, caller, given.get("part"))

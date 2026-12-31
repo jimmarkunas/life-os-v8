@@ -267,12 +267,21 @@ class Host(Readers):
         with graph_connected._TURN:
             graph_connected._QUESTIONS[0] += 1
         try:
-            asked = [f"search_query: {t}" for t in texts]
-            rows = self._embed._call("/v1/embeddings", {"model": graph_connected.MODEL, "input": asked})["data"]
+            return self._vectors("search_query", texts)
         finally:
             with graph_connected._TURN:
                 graph_connected._QUESTIONS[0] -= 1
                 graph_connected._TURN.notify_all()
+
+    def embed_memories(self, texts):
+        """As V7's Embedder does for one document, in one call for all: after V7's questions, or after 3 seconds."""
+        with graph_connected._TURN:
+            graph_connected._TURN.wait_for(lambda: not graph_connected._QUESTIONS[0], 3)
+        return self._vectors("search_document", texts)
+
+    def _vectors(self, task, texts):
+        asked = [f"{task}: {t}" for t in texts]
+        rows = self._embed._call("/v1/embeddings", {"model": graph_connected.MODEL, "input": asked})["data"]
         vectors = [[float(x) for x in r["embedding"]] for r in sorted(rows, key=lambda r: r["index"])]
         if [len(v) for v in vectors] != [graph_connected.DIMENSIONS] * len(texts):
             raise ValueError("vectors")

@@ -259,6 +259,22 @@ class Host(Readers):
     def embed(self, text, query):
         return self._embed(text, query)
 
+    def embed_questions(self, texts):
+        """As V7's Embedder does for one question, in one call for all: documents wait while questions are asked."""
+        with graph_connected._TURN:
+            graph_connected._QUESTIONS[0] += 1
+        try:
+            asked = [f"search_query: {t}" for t in texts]
+            rows = self._embed._call("/v1/embeddings", {"model": graph_connected.MODEL, "input": asked})["data"]
+        finally:
+            with graph_connected._TURN:
+                graph_connected._QUESTIONS[0] -= 1
+                graph_connected._TURN.notify_all()
+        vectors = [[float(x) for x in r["embedding"]] for r in sorted(rows, key=lambda r: r["index"])]
+        if [len(v) for v in vectors] != [graph_connected.DIMENSIONS] * len(texts):
+            raise ValueError("vectors")
+        return vectors
+
     def sections(self):
         return os.path.join(self._folder, "notion-search.db")
 

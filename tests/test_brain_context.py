@@ -55,6 +55,11 @@ class ContextContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             context([bad], [unknown_evidence("goal")], [unknown_evidence("Saturn")])
 
+    def test_confirmed_basis_requires_known_claim_source_revision_and_date(self):
+        bad = unknown_evidence("claim") | {"basis": "confirmed"}
+        with self.assertRaises(ValueError):
+            context([bad], [unknown_evidence("goal")], [unknown_evidence("Saturn")])
+
     def test_conflicts_keep_the_d01_07_shape(self):
         bad = unknown_evidence("claim") | {"conflicts": [{"field": "x", "value": "y", "source": "s"}]}
         with self.assertRaises(ValueError):

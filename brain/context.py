@@ -65,6 +65,8 @@ def _evidence(item):
     _date(item["date"], "date")
     if item["basis"] not in ("confirmed", "inferred", _UNKNOWN):
         raise ValueError("basis must be confirmed, inferred, or 'unknown'")
+    if item["basis"] == "confirmed" and any(item[field] == _UNKNOWN for field in ("claim", "source", "revision", "date")):
+        raise ValueError("confirmed evidence needs a known claim, source, revision, and date")
     if not isinstance(item["missing"], list) or any(not isinstance(x, str) or not x for x in item["missing"]):
         raise ValueError("missing must be a list of non-empty strings")
     result = deepcopy(item)

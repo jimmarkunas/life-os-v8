@@ -22,6 +22,7 @@ RULES FOR ALL
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Protocol
 
@@ -77,6 +78,20 @@ def merge_versions(current, incoming):
         return dict(incoming)
     if not incoming:
         return dict(current)
+    if current.get("suppressed"):
+        merged = dict(incoming)
+        if current.get("source") and "conflicts" in merged:
+            merged["conflicts"] = [c for c in merged["conflicts"] if c.get("source") != current["source"]]
+            if not merged["conflicts"]:
+                merged.pop("conflicts")
+        return merged
+    if incoming.get("suppressed"):
+        merged = dict(current)
+        if incoming.get("source") and "conflicts" in merged:
+            merged["conflicts"] = [c for c in merged["conflicts"] if c.get("source") != incoming["source"]]
+            if not merged["conflicts"]:
+                merged.pop("conflicts")
+        return merged
 
     kind = incoming.get("kind") or current.get("kind")
     owners = OWNERS.get(kind, ())
@@ -125,6 +140,38 @@ def merge_versions(current, incoming):
     else:
         merged.pop("conflicts", None)
     return merged
+
+
+def encode_conflicts(conflicts):
+    """Store conflict maps as Neo4j-safe strings with a stable JSON key order."""
+    if conflicts is None:
+        return None
+    keys = ("field", "value", "source", "date")
+    return [
+        json.dumps({key: item[key] for key in keys}, ensure_ascii=False, separators=(",", ":")) for item in conflicts
+    ]
+
+
+def decode_conflicts(conflicts):
+    """Decode the Neo4j property representation; the in-memory contract remains a list of maps."""
+    if conflicts is None:
+        return None
+    keys = {"field", "value", "source", "date"}
+    decoded = []
+    for item in conflicts:
+        if isinstance(item, str):
+            try:
+                item = json.loads(item)
+            except (TypeError, ValueError):
+                raise ValueError("CONFLICTS_NOT_ALLOWED") from None
+        if not isinstance(item, dict) or set(item) != keys or not all(
+            isinstance(item.get(key), str) for key in ("field", "source", "date")
+        ):
+            raise ValueError("CONFLICTS_NOT_ALLOWED")
+        decoded.append({key: item[key] for key in ("field", "value", "source", "date")})
+    return decoded
+
+
 # link: (from, to). `basis` is "confirmed" or "inferred"; an inferred link is always shown as inferred.
 LINKS = {
     "WORKS_AT": "Person > Company", "WORKED_FOR": "Person > Company", "CO_FOUNDER_OF": "Person > Company",

@@ -14,7 +14,17 @@ import types
 from collections import Counter
 
 from brain import sources
-from brain.contract import AREA_V7, AREA_V8, FIELDS, KINDS, LINKS, WORKSPACES, merge_versions
+from brain.contract import (
+    AREA_V7,
+    AREA_V8,
+    FIELDS,
+    KINDS,
+    LINKS,
+    WORKSPACES,
+    decode_conflicts,
+    encode_conflicts,
+    merge_versions,
+)
 
 MAX_RECORDS, MAX_LINKS = 45000, 90000
 # a database is known by the columns it has, never by its name in the source list
@@ -506,7 +516,11 @@ def _merge(done, held=None, notes=None):
                 continue  # the bare end of a link (commitments.py): it never takes the place or the source of a full row
             if rid not in fresh and "claimed" in records.get(rid, {}) and "claimed" not in rec:
                 continue  # his skills table could not be read: another source of the same skill does not undo his claim
-            records[rid] = merge_versions(records[rid], rec) if rid in records else rec
+            previous = records.get(rid)
+            if rid not in fresh and previous and previous.get("source") == rec.get("source"):
+                records[rid] = dict(rec)  # a fresh row replaces its held version, including fields it removed
+            else:
+                records[rid] = merge_versions(previous, rec) if previous else rec
             fresh.add(rid)
         links.update(lks)
     good = {}
@@ -532,7 +546,12 @@ def _area(drv, v7):
     """What the area holds, hidden rows too: ({id: record}, {id: link})."""
     gw, nodes, links = v7.gw, {}, {}
     for row in drv._run(gw.READ_AREA_NODES, {"ns": AREA_V8}):
-        nodes[row["p"]["id"]] = {k: v for k, v in row["p"].items() if k not in ("ns", "id")}
+        props = {k: v for k, v in row["p"].items() if k not in ("ns", "id")}
+        if "conflicts" in props:
+            props["conflicts"] = decode_conflicts(props["conflicts"])
+            if not props["conflicts"]:
+                props.pop("conflicts")
+        nodes[row["p"]["id"]] = props
     for row in drv._run(gw.READ_AREA_LINKS, {"ns": AREA_V8}):
         rest = {k: v for k, v in row["p"].items() if k not in ("ns", "id")}
         links[row["p"]["id"]] = {"type": row["t"], "src": row["src"], "dst": row["dst"], **rest}
@@ -546,7 +565,17 @@ def _write(drv, v7, ns, nodes, links):
     gw = v7.gw
     drv._run(gw.LOAD_BUMP, {"ns": ns})
     for kind, text in gw.NODE_WRITE.items():
-        batch = [{"id": i, "p": n} for i, n in nodes.items() if n["kind"] == kind]
+        batch = []
+        for ident, node in nodes.items():
+            if node["kind"] != kind:
+                continue
+            props = {**node}
+            if "conflicts" in props:
+                if props["conflicts"]:
+                    props["conflicts"] = encode_conflicts(props["conflicts"])
+                else:
+                    props.pop("conflicts")
+            batch.append({"id": ident, "p": props})
         for at in range(0, len(batch), 500):
             drv._run(text, {"ns": ns, "rows": batch[at : at + 500]})
     for kind, text in gw.LINK_WRITE.items():

@@ -28,7 +28,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 FROZEN = "https://raw.githubusercontent.com/jimmarkunas/life-os-v7"  # public
 OWN = "gateway/files/"
 PACKAGES = "gateway/packages.txt"
-GRANTS = ("gateway/goals_save.grants.json", "gateway/app_chats.grants.json")
+GRANTS = ("gateway/goals_save.grants.json", "gateway/app_chats.grants.json", "gateway/dcc_briefing.grants.json")
 ACCESS = {"lifeos/platform/mcp_access.json": ("tool_purpose", "grants"), "lifeos/platform/capability_catalog.json": ("capabilities",)}
 _PATH = re.compile(r"(?!.*\.\.)[A-Za-z0-9_][A-Za-z0-9_./-]*")
 

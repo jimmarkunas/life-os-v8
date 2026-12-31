@@ -88,12 +88,15 @@ class Release(unittest.TestCase):
 
     def test_a_release_keeps_the_switched_on_grants(self):
         self.tree.update({name: (r.ROOT / name).read_bytes() for name in r.GRANTS})
-        whole = {p: json.dumps({part: {} if part == "tool_purpose" else [] for part in parts}).encode() for p, parts in r.ACCESS.items()}
+        empty = {"clients": [], "credentials": [], "policy": {"agents": {}}}
+        whole = {p: json.dumps({**({"principals": []} if "catalog" in p else empty), **{part: {} if part == "tool_purpose" else [] for part in parts}}).encode()
+                 for p, parts in r.ACCESS.items()}
         got = {p: json.loads(data) for p, data in r.granted("c", whole).items()}
         held = {(row["principal"], row["tool"]) for row in got["lifeos/platform/mcp_access.json"]["grants"]}
-        self.assertEqual(held, {("claude-chat", "goals_save"), ("chatgpt-chat", "goals_save"),
+        self.assertEqual(held, {("claude-chat", "goals_save"), ("chatgpt-chat", "goals_save"), ("dcc-briefing", "daily_briefing"),
                                 *(("claude-chat", tool) for tool in ("app_chats", "app_chat_show", "app_chat_new"))})
-        self.assertEqual(len(got["lifeos/platform/capability_catalog.json"]["capabilities"]), 5)
+        self.assertEqual(len(got["lifeos/platform/capability_catalog.json"]["capabilities"]), 6)
+        self.assertEqual(list(got["lifeos/platform/mcp_access.json"]["policy"]["agents"].values()), [{"buzz": "read"}])  # the one login: it reads
 
     def test_a_login_brings_its_client_credential_and_policy(self):
         login = {"client": {"id": "x", "policy_key": "k"}, "credential": {"id": "x"}, "policy": {"buzz": "read"}}

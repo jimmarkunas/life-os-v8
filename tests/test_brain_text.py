@@ -31,7 +31,7 @@ def para(s, kind="paragraph"):
 class Host:
     def __init__(self, folder):
         self.folder, self.calls, self.grants = folder, [], {"pat": {"Personal"}, "bea": {"Personal", "Bytalos"}}
-        self.history, self.parents = [], {}  # id -> Notion's parent; else the top of the workspace
+        self.history, self.parents, self.jqls = [], {}, []  # id -> Notion's parent; else the top of the workspace
         cells = [["Ref", "What", "Workspace", "Use"], [f"notion:{GUIDE}", "kite guide", "Personal", "text"],
                  [f"notion:{OLD}", "old notes", "Personal", "out"], ["drive:file1", "kite file", "Bytalos", "text"],
                  ["jira:project KITE", "kite tickets", "Bytalos", "text"], [f"notiondb:{DB}", "kite log", "Personal", "text"],
@@ -83,6 +83,11 @@ class Host:
 
     def jira(self, path, params):
         self.calls.append(params.get("nextPageToken", "first"))
+        if params.get("jql"):
+            self.jqls.append(params["jql"])
+        if params.get("jql", "").startswith("project = JFM"):
+            return {"issues": [{"key": "JFM-1", "fields": {"summary": "JFM check", "updated": "2027-03-09",
+                                                               "description": "Quarter plan tasks"}}], "isLast": True}
         if path.endswith("/issue/KITE-1"):
             subs = [{"key": "KITE-2"}, {"key": "KITE-3"}]
             return {"fields": {"summary": "Fly the kite", "parent": {"key": "KITE-0"}, "subtasks": subs, "status": {"name": "To Do"}}}
@@ -184,6 +189,20 @@ class Text(unittest.TestCase):
         for never in ("storm", "rain", "Old copy", "blue", "Fly the kite"):
             self.assertNotIn(never, said)
         self.assertEqual((got["status"], got["could_not_read"]), ("partial", ["memory"]))
+
+    def test_jfm_text_and_load_rows_keep_text_search_with_one_index_read(self):
+        self.host.list([*self.host.cells,
+                        ["jira:project JFM", "Jim's goals and tasks in Jira, as text", "Personal", "text"],
+                        ["jira:project JFM", "Jim's goals and tasks in Jira, as a graph source", "Personal", "load"]])
+        with mock.patch("brain.sources.SOURCES_MARK", MARK), mock.patch.object(load, "workspaces", rule, create=True):
+            got = text.index(self.host)
+        self.assertEqual(got["status"], "ok")
+        self.assertIn("jira:JFM-1", self.held())
+        self.assertEqual([jql for jql in self.host.jqls if jql.startswith("project = JFM")],
+                         ["project = JFM ORDER BY updated DESC"])
+        with sqlite3.connect(f"{self.host.folder}/text.sqlite") as db:
+            self.assertEqual(db.execute("SELECT ws, use FROM listed WHERE ref = ?", ("jira:project JFM",)).fetchone(),
+                             ("Personal", "load"))
         with self.assertRaises(Refused):
             text.brain_search(self.host, "pat", "kite", workspace="TGP")
 

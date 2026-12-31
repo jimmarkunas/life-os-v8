@@ -67,6 +67,7 @@ _NUMBER = re.compile(
 _LINK = re.compile(r"(https?://\S+)")  # the digits of a web address are no account number
 _DAY = re.compile(r"^(?:\d{4}-\d{2}-\d{2}|today(?:[+-]\d{1,3})?)$")
 _TICKET, _PROJECT = re.compile(r"^[A-Z][A-Z0-9]+-\d+$"), re.compile(r"^[A-Z][A-Z0-9]+$")
+_JFM_SOURCE = "jira:project JFM"
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS listed (ref TEXT PRIMARY KEY, ws TEXT, use TEXT, what TEXT);
 CREATE TABLE IF NOT EXISTS doc (ref TEXT PRIMARY KEY, src TEXT, ws TEXT, title TEXT, edited TEXT, kids TEXT, given TEXT);
@@ -749,6 +750,13 @@ def index(host):
     spaces = {w.casefold(): w for w in WORKSPACES}
     rows = [{"ref": _norm(r["ref"]), "what": r["what"], "use": r["use"], "ws": spaces.get(r["workspace"].strip().casefold(), "")}
             for r in table]  # fmt: skip
+    # JFM keeps its existing text row and adds a load row. `load` also feeds this index, so coalesce one Personal
+    # project read instead of indexing the same Jira project twice.
+    jfm_rows = [r for r in rows if r["ref"] == _JFM_SOURCE]
+    if len(jfm_rows) > 1 and len({r["ws"] for r in jfm_rows}) == 1 and jfm_rows[0]["ws"] == "Personal":
+        use = "load" if any(r["use"] == "load" for r in jfm_rows) else "text"
+        chosen = next((r for r in jfm_rows if r["use"] == use), jfm_rows[-1])
+        rows = [r for r in rows if r["ref"] != _JFM_SOURCE] + [{**chosen, "use": use}]
     listed, failed, held, broke = {r["ref"]: (r["ws"], r["use"]) for r in rows}, {}, set(), set()
     try:
         with _v7db(host) as v7:

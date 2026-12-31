@@ -194,6 +194,23 @@ class Text(unittest.TestCase):
             self.assertNotIn(never, said)
         self.assertEqual((got["status"], got["could_not_read"]), ("partial", ["memory"]))
 
+    def test_a_finished_ticket_never_reads_as_open(self):
+        read = self.host.jira
+
+        def closed(path, params):  # KITE-1 is Done now, and Jira's `updated` is the same
+            got = read(path, params)
+            for issue in got.get("issues", ()):
+                if issue["key"] == "KITE-1":
+                    issue["fields"]["status"] = {"name": "Done", "statusCategory": {"key": "done"}}
+            return got
+
+        titles = "SELECT DISTINCT title FROM passage WHERE ref = 'jira:KITE-1'"
+        with mock.patch.object(self.host, "jira", closed), mock.patch("brain.sources.SOURCES_MARK", MARK), \
+             mock.patch.object(load, "workspaces", rule, create=True):
+            text.index(self.host)
+        with sqlite3.connect(f"{self.host.folder}/text.sqlite") as db:
+            self.assertEqual(db.execute(titles).fetchall(), [("KITE-1 Fly the kite [status: Done, done]",)])
+
     def test_jfm_text_and_load_rows_keep_text_search_with_one_index_read(self):
         self.host.list([*self.host.cells,
                         ["jira:project JFM", "Jim's goals and tasks in Jira, as text", "Personal", "text"],

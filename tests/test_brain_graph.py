@@ -1,9 +1,10 @@
 import json
+import tempfile
 import unittest
 from unittest import mock
 
 from brain import contract as c
-from brain import graph, server
+from brain import graph, server, states
 
 TODAY = "2026-12-29"
 
@@ -395,6 +396,22 @@ class Graph(unittest.TestCase):
         self.assertEqual(self.jfm(), old)
         self.assertEqual(self.jfm(("a", 1), links=False), {**old, "a": ("Done", ["e1"])})  # the first load broke off before its links
         self.assertEqual(self.jfm(("a", 1), ("b", 1)), {**old, "a": ("Done", ["e1"]), "b": ("Done", ["e1"])})  # a failed read keeps V8's earlier rows
+
+    def test_an_answer_says_which_of_its_rows_are_stale_or_the_old_copy(self):
+        folder, unlinked = tempfile.mkdtemp(), dict(links=False)
+        said = lambda: [n for n in self.ask(kind="Task")["not_recorded"] if "jira:jfm" in n]
+        with mock.patch.object(states, "RESULT", f"{folder}/{states.RESULT.rsplit('/', 1)[1]}"):
+            self.jfm(("a", 1), **unlinked)  # V8 has never loaded JFM well: V7's copy stays, and is named
+            with mock.patch(f"{__name__}.RECORDS", [rec(P, "Task", "b", "Task b", source="jira:jfm")]):
+                graph._CACHE.clear()
+                self.assertEqual(said(), ["jira:jfm rows are V7's old copy of 2026-12-20: V8 has not loaded JFM yet"])
+            states.write(states.by_source({"jira:jfm": 1}, {}, []), folder, "2026-12-30T10:00:00+00:00")
+            self.assertEqual(self.jfm(("a", 1), **unlinked), {"own": (None, ["e1"])})  # loaded once: V7's copy gives way
+            states.write(states.by_source({}, {"jira:jfm": "SOURCE_UNAVAILABLE"}, ["jira:jfm"]), folder)
+            with mock.patch(f"{__name__}.RECORDS", [rec(P, "Task", "b", "Task b", V8, source="jira:jfm")]):
+                graph._CACHE.clear()
+                self.assertEqual(said(), ["jira:jfm rows are stale: the last good load was 2026-12-30"])
+                self.assertFalse([n for n in self.ask(kind="Person")["not_recorded"] if "stale" in n])
 
     def test_only_a_meeting_note_shows_that_a_person_attended(self):
         met = f"{P}/Meeting:sync"

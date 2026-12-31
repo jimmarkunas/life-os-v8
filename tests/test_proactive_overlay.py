@@ -180,11 +180,11 @@ class ProactiveOverlay(unittest.TestCase):
                "key": None, "task_id": ident, "thread_id": None, "item": {"text": ident, "due": due, **item}}  # fmt: skip
         return proactive.late_signals([row], {"Todoist": "Dec 29, 2026"}, TODAY)[0]
 
-    def briefing(self, found, late=(), answers=(), down=(), graph=True):
+    def briefing(self, found, late=(), answers=(), down=(), graph=True, stale=()):
         def rows(_host, _caller, _own):
             if not graph:
                 raise OSError
-            return [], [], {"Personal"}
+            return [], [], {"Personal"}, dict(stale)
 
         def answered():
             if answers is None:
@@ -196,13 +196,19 @@ class ProactiveOverlay(unittest.TestCase):
             return proactive.for_caller(None, answered, "client", TODAY, access=None, late=list(late), down=down,
                                         brain_host=host)
 
+    def test_a_row_kept_from_an_earlier_load_raises_nothing_and_is_named_stale(self):
+        kept = signal("goal:sail", source="jira:jfm", ref="JFM-1", score=9)
+        answer = self.briefing([kept], stale={"jira:jfm": "2026-12-28"})
+        self.assertEqual((answer["status"], answer["items"], answer["not_checked"]),
+                         ("partial", [], ["jira:jfm (stale, last good load 2026-12-28)"]))
+
     def test_daily_briefing_uses_the_merged_brain_graph_and_names_a_failed_read(self):
         from brain import graph as brain_graph
 
         current = record("Task", "current", "Current JFM task", source="jira:jfm", status="To Do")
         stale = record("Task", "stale", "Old V7 JFM task", source="jira:jfm", status="To Do")
         rows_seen = []
-        snapshot = types.SimpleNamespace(records={current["id"]: current}, links={})
+        snapshot = types.SimpleNamespace(records={current["id"]: current}, links={}, stale={})
         host = types.SimpleNamespace(scope=lambda _caller: {"Personal"}, aura=lambda *_a, **_k: [],
                                      today=lambda: TODAY.isoformat())
         reader = FakeReader()

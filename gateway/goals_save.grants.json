@@ -1,5 +1,5 @@
 {
- "note": "NOT APPLIED and not part of a release. With Jim's yes, these rows go into mcp_access.json (tool_purpose, grants) and capability_catalog.json (capabilities). Until then goals_save is refused.",
+ "note": "Switched on with Jim's yes. release.py adds these rows to mcp_access.json (tool_purpose, grants) and capability_catalog.json (capabilities) of every release. To switch goals_save off, set revoked to true.",
  "tool_purpose": {
   "goals_save": "goals-record"
  },

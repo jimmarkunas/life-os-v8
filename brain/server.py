@@ -88,7 +88,12 @@ def _run(op, args, state, timed):
         if op == "brain_map":
             index = state.get("index") or {"status": "NOT_LOADED"}  # its own counts span every workspace
             shown = {k: index[k] for k in ("status", "as_of", "failure") if k in index}
-            return {**graph.brain_map(host, caller), "text_index": {**shown, **text.failed_rows(host, caller, index)}}
+            failed = text.failed_rows(host, caller, index)
+            if index.get("status") == "partial" and not set(WORKSPACES) <= set(host.scope(caller)):
+                shown.pop("failure", None)  # it may be about a workspace this caller cannot see
+                if not failed:
+                    shown["status"] = "ok"
+            return {**graph.brain_map(host, caller), "text_index": {**shown, **failed}}
         if op == "brain_find":
             return fit({**graph.brain_find(host, caller, given["query"]), "advise": ADVISE_LINE}, "rows")
         if op == "brain_search":

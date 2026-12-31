@@ -192,6 +192,22 @@ def _graph(host, caller, scope):
         _READING.release()
 
 
+def _without_old_jfm(parts):
+    """The areas of one workspace, V7's first. V7's copy of JFM stays as it was last loaded, and V8's load can hide only its own
+    rows. So once V8 holds JFM, a goal, project or task that V8 does not hold is gone from Jira, and a task is part of what V8
+    says. V8 writes its links after all records: a load that broke off before them, or a failed read, takes nothing away."""
+    if len(parts) < len(c.AREAS):
+        return parts
+    (load, records, links), (_, ours, our_links) = parts
+    jfm = lambda row: row.get("source") == "jira:jfm"
+    moved = {src for (name, src, *_), link in our_links.items() if name == "PART_OF" and jfm(link)}
+    if not moved:
+        return parts
+    records = {i: r for i, r in records.items() if i in ours or r["kind"] not in ("Goal", "Project", "Task") or not jfm(r)}
+    links = {k: v for k, v in links.items() if k[0] != "PART_OF" or k[1] not in moved or not jfm(v)}
+    return [(load, records, links), parts[1]]
+
+
 def _parts(host, caller, scope, may_read):
     """The graph from the held parts; where one must be read and `may_read` is false: None."""
     check = lambda: _scope(host, caller, scope)
@@ -202,6 +218,7 @@ def _parts(host, caller, scope, may_read):
             raise c.Refused("NOT_LOADED")
         parts, new = [], {}
         for ws in sorted(scope):
+            areas = []
             for area in (a for a in c.AREAS if a in loads):
                 check()  # a held copy too is used only while the right lasts
                 held = _CACHE.get((area, ws))
@@ -209,7 +226,8 @@ def _parts(host, caller, scope, may_read):
                     if not may_read:
                         return None
                     held = new[area, ws] = (loads[area], *_read(host, area, ws, check))
-                parts.append(held)
+                areas.append(held)
+            parts += _without_old_jfm(areas)
         check()
         if not new or _loads(host) == loads:
             _CACHE.update(new)

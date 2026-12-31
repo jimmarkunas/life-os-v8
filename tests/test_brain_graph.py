@@ -368,6 +368,34 @@ class Graph(unittest.TestCase):
             answer = self.ask(kind="Task", where=[["key", "is", "conflict"]])
         self.assertEqual(answer["rows"][0]["conflicts"], [conflict])
 
+    def jfm(self, *ours, links=True):
+        """V7's old copy: task `a` in epic 1, task `b` in epic 1, a quarter page about epic 1; V8 holds `ours` as {task: epic}."""
+        epic, task, page = (lambda n: f"{P}/Goal:e{n}"), (lambda k: f"{P}/Task:{k}"), f"{P}/Page:q1"
+        old, new = {"source": "jira:jfm", "source_version": "2026-12-20"}, {"source": "jira:jfm", "source_version": "2026-12-29"}
+        records = [*(rec(P, "Goal", f"e{n}", f"Epic {n}", **old) for n in (1, 2)), *(rec(P, "Task", k, f"Task {k}", status="To Do", **old) for k in "ab"),
+                   rec(P, "Task", "own", "Own task", source="todoist:personal"), rec(P, "Page", "q1", "Q1 page", source="notion:vision-master")]
+        edges = [*(link("PART_OF", task(k), epic(1), source="jira:jfm") for k in "ab"), link("PART_OF", task("own"), epic(1), source="todoist:personal"),
+                 link("ABOUT", page, epic(1), source="notion:vision-master")]
+        if ours:
+            records += [rec(P, "Goal", f"e{n}", f"Epic {n}", V8, **new) for n in (1, 2)]
+            records += [rec(P, "Task", k, f"Task {k}", V8, status="Done", **new) for k, _ in ours]
+            edges += [link("PART_OF", task(k), epic(n), V8, source="jira:jfm") for k, n in ours if links]
+        graph._CACHE.clear()
+        with mock.patch(f"{__name__}.RECORDS", records), mock.patch(f"{__name__}.LINKS", edges):
+            tasks = self.ask(kind="Task", links=[{"link": "PART_OF", "dir": "out", "to": {"kind": "Goal"}}])["rows"]
+            pages = self.ask(kind="Page", links=[{"link": "ABOUT", "dir": "out", "to": {"kind": "Goal"}}])["rows"]
+        self.assertEqual([[v["record"]["key"] for v in r["via"]] for r in pages], [["e1"]])  # the quarter page keeps its link
+        return {r["key"]: (r.get("status"), sorted(v["record"]["key"] for v in r["via"])) for r in tasks}
+
+    def test_once_v8_holds_jfm_a_gone_ticket_leaves_and_a_moved_task_has_one_goal(self):
+        self.assertEqual(self.jfm(("a", 2)), {"a": ("Done", ["e2"]), "own": (None, ["e1"])})
+
+    def test_without_a_whole_jfm_load_nothing_of_the_old_copy_is_taken_away(self):
+        old = {"a": ("To Do", ["e1"]), "b": ("To Do", ["e1"]), "own": (None, ["e1"])}
+        self.assertEqual(self.jfm(), old)
+        self.assertEqual(self.jfm(("a", 1), links=False), {**old, "a": ("Done", ["e1"])})  # the first load broke off before its links
+        self.assertEqual(self.jfm(("a", 1), ("b", 1)), {**old, "a": ("Done", ["e1"]), "b": ("Done", ["e1"])})  # a failed read keeps V8's earlier rows
+
     def test_only_a_meeting_note_shows_that_a_person_attended(self):
         met = f"{P}/Meeting:sync"
         links = [link("ATTENDED", f"{P}/Person:{who}", met, source=source)

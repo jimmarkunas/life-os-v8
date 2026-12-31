@@ -865,5 +865,93 @@ class Text(unittest.TestCase):
         self.assertLess(time.perf_counter() - start, 3.0)
 
 
+    def test_ot01_exact_same_workspace_key_resolves_owner_before_search_cut(self):
+        from types import SimpleNamespace
+
+        record = {"id": "Personal/Task:SYN-135", "ws": "Personal", "kind": "Task", "key": "SYN-135", "name": "Move date",
+                  "source": "jira:jfm", "source_version": "2026-12-30", "status": "Open", "due": "2027-11-08"}
+        old = text._passage(f"notion:{GUIDE}", "notion", "Personal", "Decision", "Dates",
+                            ("SYN-135 | Due: 2026-10-10", False), "2026-12-21", 0.99)
+        with mock.patch.object(text.graph, "_graph", return_value=SimpleNamespace(records={record["id"]: record})):
+            current, failed, _ = text._truth(self.host, "pat", [old], {"Personal"}, time.monotonic() + 1)
+        self.assertFalse(failed)
+        self.assertEqual(current[0]["ref"], "jira:SYN-135")
+        self.assertEqual((old["basis"], old["superseded_by"]), ("superseded", {"ref": "jira:SYN-135", "date": "2026-12-30"}))
+
+    def test_ot02_owner_wins_a_seeded_conflict_and_keeps_both_sources(self):
+        from types import SimpleNamespace
+
+        record = {"id": "Personal/Task:SYN-135", "ws": "Personal", "kind": "Task", "key": "SYN-135", "name": "Move date",
+                  "source": "jira:jfm", "source_version": "2026-12-30", "status": "Done", "due": "2027-11-08",
+                  "conflicts": [{"field": "due", "value": "2026-10-10", "source": f"notion:{GUIDE}", "date": "2026-12-21"}]}
+        own = text._passage("jira:SYN-135", "jira", "Personal", "Move date", "", ("Status: Done\nDue: 2027-11-08", False),
+                            "2026-12-30", 0.8)
+        with mock.patch.object(text.graph, "_graph", return_value=SimpleNamespace(records={record["id"]: record})):
+            current, failed, differ = text._truth(self.host, "pat", [own], {"Personal"}, time.monotonic() + 1)
+        self.assertFalse(failed)
+        self.assertIn("due: 2027-11-08", current[0]["text"])
+        self.assertEqual(own["basis"], "confirmed")
+        self.assertEqual(differ[0]["values"], [{"value": "2027-11-08", "source": "jira:SYN-135", "date": "2026-12-30"},
+                                                {"value": "2026-10-10", "source": f"notion:{GUIDE}", "date": "2026-12-21"}])
+
+        unowned = {"id": "Personal/Task:SYN-135", "ws": "Personal", "kind": "Task", "key": "SYN-135", "name": "Move date",
+                   "source": "manual:task", "source_version": "2026-12-30"}
+        first = text._passage(f"notion:{GUIDE}", "notion", "Personal", "Old", "", ("SYN-135 | Status: Open", False),
+                              "2026-12-21", 0.7)
+        second = text._passage(f"notion:{MAP}", "notion", "Personal", "New", "", ("SYN-135 | Status: Done", False),
+                               "2026-12-22", 0.6)
+        with mock.patch.object(text.graph, "_graph", return_value=SimpleNamespace(records={unowned["id"]: unowned})):
+            _, failed, unowned_differ = text._truth(self.host, "pat", [first, second], {"Personal"}, time.monotonic() + 1)
+        self.assertTrue(failed)
+        self.assertEqual([p["basis"] for p in (first, second)], ["unknown", "unknown"])
+        self.assertEqual([v["value"] for v in unowned_differ[0]["values"]], ["Open", "Done"])
+
+    def test_ot03_indexed_replacement_text_keeps_old_value_as_superseded(self):
+        from types import SimpleNamespace
+
+        record = {"id": "Personal/Goal:SYN-135", "ws": "Personal", "kind": "Goal", "key": "SYN-135", "name": "Launch plan",
+                  "source": "jira:jfm", "source_version": "2026-12-30", "status": "Active"}
+        old = text._passage(f"notion:{GUIDE}", "notion", "Personal", "Decision", "History",
+                            ("SYN-135 Launch plan used 2026-10-10", False), "2026-12-21", 0.7)
+        with text._own(self.host) as db:
+            text._put(self.host, db, "jira:jfm", "Personal", "jira:SYN-135", "Launch plan", "2026-12-30",
+                      [("", "SYN-135 Replaces: 2026-10-10 with the current plan")])
+        with mock.patch.object(text.graph, "_graph", return_value=SimpleNamespace(records={record["id"]: record})):
+            current, failed, _ = text._truth(self.host, "pat", [old], {"Personal"}, time.monotonic() + 1)
+        self.assertFalse(failed)
+        self.assertEqual(current[0]["ref"], "jira:SYN-135")
+        self.assertEqual(old["basis"], "superseded")
+        self.assertEqual(old["superseded_by"], {"ref": "jira:SYN-135", "date": "2026-12-30"})
+
+    def test_ot05_unavailable_owner_is_unknown_without_poisoning_other_sources(self):
+        related = text._passage(f"notion:{GUIDE}", "notion", "Personal", "Record", "", ("SYN-135 date", False),
+                               "2026-12-21", 0.8)
+        unrelated = text._passage(f"notion:{MAP}", "notion", "Personal", "Unlinked note", "", ("A separate note", False),
+                                  "2026-12-21", 0.4)
+        with mock.patch.object(text.graph, "_graph", side_effect=TimeoutError):
+            current, failed, _ = text._truth(self.host, "pat", [related, unrelated], {"Personal"}, time.monotonic() + 1)
+        self.assertEqual((current, failed), ([], ["jira:SYN-135"]))
+        self.assertEqual((related["basis"], related["owner"]), ("unknown", "unknown"))
+        self.assertEqual(unrelated["basis"], "unverified")
+
+    def test_a_lookalike_key_or_other_workspace_date_is_not_marked_superseded(self):
+        from types import SimpleNamespace
+
+        records = {
+            "Personal/Task:SYN-135": {"id": "Personal/Task:SYN-135", "ws": "Personal", "kind": "Task", "key": "SYN-135",
+                                       "name": "Move date", "source": "jira:jfm", "source_version": "2026-12-30", "due": "2027-11-08"},
+            "Personal/Task:SYN-136": {"id": "Personal/Task:SYN-136", "ws": "Personal", "kind": "Task", "key": "SYN-136",
+                                       "name": "Other date", "source": "jira:jfm", "source_version": "2026-12-30", "due": "2026-10-10"},
+        }
+        other_ticket = text._passage(f"notion:{GUIDE}", "notion", "Personal", "Other", "", ("SYN-136 | Due: 2026-10-10", False),
+                                     "2026-12-21", 0.8)
+        other_workspace = text._passage(f"notion:{MAP}", "notion", "Bytalos", "Move date", "", ("SYN-135 | Due: 2026-10-10", False),
+                                        "2026-12-21", 0.8)
+        with mock.patch.object(text.graph, "_graph", return_value=SimpleNamespace(records=records)):
+            text._truth(self.host, "pat", [other_ticket, other_workspace], {"Personal", "Bytalos"}, time.monotonic() + 1)
+        self.assertNotEqual(other_ticket.get("basis"), "superseded")
+        self.assertEqual(other_workspace["basis"], "unverified")
+
+
 if __name__ == "__main__":
     unittest.main()

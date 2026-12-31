@@ -31,7 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 
 from brain import graph, load, sources, states
-from brain.contract import WORKSPACES, Refused
+from brain.contract import FIELDS, OWNERS, WORKSPACES, Refused
 
 V7_WS = "Personal"  # V7's section file has no workspace column; what V8 does not own there is what V7 gives Personal
 SHOWN, READ, LIMIT, MOST = 2500, 12000, 8, 20  # characters shown of a passage and of a read part; passages given, at most
@@ -992,7 +992,7 @@ def warm(host):
 def _turns(own, rest):
     """His listed documents and everything else in turn, the closer of each two first. By score alone, the far larger body
     of other pages (job postings, plans) reads like a question and pushes his documents out of the answer."""
-    near = lambda p: -p["score"]
+    near = lambda p: (p.get("basis") == "superseded", not p.get("owner_current", False), -p["score"])
     own, rest = sorted(own, key=near), sorted(rest, key=near)
     return [p for pair in itertools.zip_longest(own, rest) for p in sorted((x for x in pair if x), key=near)]
 
@@ -1071,9 +1071,14 @@ def brain_search(host, caller, question, workspace=None, limit=None):
         finally:
             _stage(host, None)
     held = _allowed(host, caller, workspace)  # again before the answer leaves
-    every = _turns([p for p in own if p["ws"] in held], [p for p in rest if p["ws"] in held])
-    found, least = every[:n], min((p["score"] for p in every[:n]), default=0)
-    beyond = [{k: p[k] for k in ("ref", "title", "edited")} for p in every[n:] if p["score"] >= least]  # as near as one shown
+    current, owner_failed, truth_differ = _truth(host, caller, own + rest, held, began + END)
+    every = _turns([p for p in own if p["ws"] in held], [p for p in [*rest, *current] if p["ws"] in held])
+    current_rows = [p for p in every if p.get("basis") != "superseded"]
+    history = [p for p in every if p.get("basis") == "superseded"]
+    found = [*current_rows[:n], *history]
+    selected = {id(p) for p in found}
+    least = min((p["score"] for p in current_rows[:n]), default=0)
+    beyond = [{k: p[k] for k in ("ref", "title", "edited")} for p in every if id(p) not in selected and p["score"] >= least]
     _stage(host, "checked records")
     try:
         _mark(host, found, held)
@@ -1081,23 +1086,229 @@ def brain_search(host, caller, question, workspace=None, limit=None):
         failed.append("checked records")
     finally:
         _stage(host, None)
+    failed.extend(owner_failed)
     status = "partial" if failed else ("ok" if found else "empty")
-    return {"status": status, "passages": found, "could_not_read": failed, "as_of": _now(), "beyond": beyond, "differ": _differ(found, every)}
+    return {"status": status, "passages": found, "could_not_read": list(dict.fromkeys(failed)), "as_of": _now(), "beyond": beyond,
+            "differ": truth_differ}
 
 
-def _differ(found, every):
-    """Two sources with a section of the same title and heading and another text, at least one of them shown. Whether they
-    contradict each other is for the reader: both are named, with their dates."""
-    held, out = {}, []
-    for p in every:
-        if p["source"] != "memory" and p["title"]:
-            held.setdefault((p["title"].casefold(), p["heading"].casefold()), {}).setdefault(p["ref"], p)
-    for same in held.values():
-        if len({p["text"] for p in same.values()}) > 1 and any(p in found for p in same.values()):
-            first = next(iter(same.values()))
-            out.append({"about": " — ".join(x for x in (first["title"], first["heading"]) if x)[:120], "field": "text",
-                        "values": [{"source": p["ref"], "date": p["edited"][:10] or "unknown"} for p in list(same.values())[:4]]})  # fmt: skip
-    return out
+_PAGE_ID = re.compile(r"(?i)(?<![0-9a-f])[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}(?![0-9a-f])")
+_TICKET_MENTION = re.compile(r"(?<![A-Z0-9-])[A-Z][A-Z0-9]{0,9}-\d{1,7}(?![A-Z0-9-])")
+_REPLACES = re.compile(r"\b(?:replaces?|replacing|previously|changed\s+from)\b", re.IGNORECASE)
+_ISO_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+_DATE_FIELDS = frozenset(("due", "day", "decided", "connected_on"))
+
+
+def _identity_tokens(passage):
+    """Only explicit record keys, page ids, or a direct source ref count as identity."""
+    body = " ".join(str(passage.get(k) or "") for k in ("title", "heading", "text"))
+    keys = set(_TICKET_MENTION.findall(body))
+    ref = str(passage.get("ref") or "")
+    if ref.startswith("jira:") and _TICKET.fullmatch(ref.partition(":")[2]):
+        keys.add(ref.partition(":")[2])
+    return keys, {value.replace("-", "").casefold() for value in _PAGE_ID.findall(body)}
+
+
+def _record_ref(record):
+    source, key = str(record.get("source") or ""), str(record.get("key") or "")
+    if source.startswith("jira:") and key:
+        return f"jira:{key}"
+    if source.startswith("notion:") and key:
+        return f"notion:{key.replace('-', '')}"
+    return source if source.startswith(("jira:", "notion:")) else ""
+
+
+def _matches_record(passage, record):
+    if passage.get("ws") != record.get("ws"):
+        return False
+    keys, pages = _identity_tokens(passage)
+    ref = str(passage.get("ref") or "")
+    key, ident = str(record.get("key") or ""), str(record.get("id") or "").rsplit(":", 1)[-1]
+    source = str(record.get("source") or "")
+    return bool((key and key in keys) or (ident and ident in keys) or
+                (ident.replace("-", "").casefold() in pages) or
+                (source.startswith("notion:") and ref.replace("-", "").casefold() == source.replace("-", "").casefold()) or
+                (source.startswith("jira:") and ref == _record_ref(record)))
+
+
+def _fact_lines(passage, record):
+    key = str(record.get("key") or "")
+    ident = str(record.get("id") or "").rsplit(":", 1)[-1]
+    ref = _record_ref(record)
+    direct = passage.get("ref") in (ref, record.get("source"), record.get("id"))
+    lines = str(passage.get("text") or "").splitlines()
+    if direct:
+        return lines
+    tokens = [x for x in (key, ident) if x]
+    return [line for line in lines if any(re.search(rf"(?<![\w-]){re.escape(token)}(?![\w-])", line) for token in tokens)]
+
+
+def _field_values(passage, record):
+    """Read only explicitly labeled values, or an ISO date on the record's own matched line."""
+    fields = [f.removesuffix("[]") for f in FIELDS.get(record.get("kind"), ())]
+    values = {}
+    lines = _fact_lines(passage, record)
+    for field in fields:
+        label = re.compile(rf"(?i)(?:^|[\s;|]){re.escape(field)}\s*:\s*([^;|]+)")
+        found = [match.group(1).strip() for line in lines if (match := label.search(line))]
+        if found:
+            values[field] = found[-1]
+    date_fields = [field for field in fields if field in _DATE_FIELDS and record.get(field)]
+    for line in lines:
+        dates = _ISO_DATE.findall(line)
+        if len(dates) == 1 and len(date_fields) == 1 and date_fields[0] not in values:
+            values[date_fields[0]] = dates[0]
+        elif len(dates) == 1:
+            values.setdefault("date", dates[0])
+    return values
+
+
+def _record_owner(record):
+    prefixes = OWNERS.get(record.get("kind"), ())
+    source = str(record.get("source") or "")
+    if not prefixes:
+        return ""
+    return source if source.startswith(prefixes[0]) else ""
+
+
+def _owner_passage(record, related):
+    owner = _record_owner(record)
+    ref, version = _record_ref(record), record.get("source_version")
+    if not owner or not ref:
+        return None
+    fields = [f.removesuffix("[]") for f in FIELDS.get(record.get("kind"), ())]
+    details = [f"{field}: {record[field]}" for field in fields if record.get(field) not in (None, "", "unknown", [])]
+    text = "\n".join([str(record.get("name") or record.get("key") or record.get("kind") or "record"), *details])
+    return {"ref": ref, "source": ref.partition(":")[0], "ws": record.get("ws"), "title": record.get("name") or record.get("key") or "record",
+            "heading": "Current owner record", "text": text, "more": False, "edited": version or "", "score": max((p.get("score", 0) for p in related), default=0),
+            "basis": "confirmed" if version else "unknown", "owner": ref, "owner_current": True,
+            "conflicts": record.get("conflicts", ()), "missing": [] if version else ["owner revision"],
+            "why_it_matters": "the owning source decides the current record value"}
+
+
+def _replacement_rows(host, ws):
+    """Find already held replacement statements; never fetch another source or index a new one."""
+    try:
+        with _own(host) as db:
+            return db.execute("SELECT ref, title, heading, text, edited FROM passage WHERE ws = ? AND "
+                              "(lower(text) LIKE '%replaces%' OR lower(text) LIKE '%replacing%' OR "
+                              "lower(text) LIKE '%previously%' OR lower(text) LIKE '%changed from%') "
+                              "ORDER BY edited DESC LIMIT 100", (ws,)).fetchall()
+    except sqlite3.Error:
+        return []
+
+
+def _truth(host, caller, passages, allowed, until):
+    """Resolve exact same-workspace record references against one held, merged graph read before final ranking."""
+    candidates = [p for p in passages if p.get("source") != "memory"]
+    tokens = [_identity_tokens(p) for p in candidates]
+    if not any(keys or pages for keys, pages in tokens):
+        for p in passages:
+            basis = "unknown" if p.get("source") == "memory" else "unverified"
+            p.update(basis=basis, owner="unknown", why_it_matters="no held record identity was established")
+        return [], [], []
+    _stage(host, "owner records")
+    try:
+        if time.monotonic() >= until:
+            raise TimeoutError("owner")
+        held = _by(until, lambda: graph._graph(host, caller, frozenset(allowed)))
+    except Exception:  # noqa: BLE001
+        failed = sorted({f"jira:{key}" for p in passages for key in _identity_tokens(p)[0]}) or ["owner"]
+        for p in passages:
+            keys, pages = _identity_tokens(p)
+            if keys or pages:
+                p.update(basis="unknown", owner="unknown", missing=["owner could not be read"],
+                         why_it_matters="the owner was unavailable within the search time limit")
+            else:
+                p.update(basis="unverified", owner="unknown", why_it_matters="no held record identity was established")
+        return [], failed, []
+    finally:
+        _stage(host, None)
+
+    records = list(held.records.values())
+    matched = {id(p): [r for r in records if _matches_record(p, r)] for p in candidates}
+    by_record = {}
+    for p in candidates:
+        for record in matched[id(p)]:
+            by_record.setdefault(record["id"], (record, []))[1].append(p)
+
+    current, differ, failed, replacements = [], [], [], {}
+    for record, related in by_record.values():
+        record_owner = _record_owner(record)
+        owner_ref, owner_day = _record_ref(record), str(record.get("source_version") or "")[:10]
+        owner_day = owner_day if re.fullmatch(r"\d{4}-\d{2}-\d{2}", owner_day) else ""
+        owner_item = _owner_passage(record, related) if record_owner else None
+        if owner_item:
+            current.append(owner_item)
+        unknown_owner = not owner_item or not owner_day
+        if unknown_owner:
+            failed.append(owner_ref or "owner")
+
+        if record.get("ws") not in replacements:
+            _stage(host, "replacement statements")
+            try:
+                replacements[record.get("ws")] = _replacement_rows(host, record.get("ws"))
+            finally:
+                _stage(host, None)
+        replacement_rows = replacements[record.get("ws")]
+        title = " ".join(str(record.get("name") or "").casefold().split())
+        key, ident = str(record.get("key") or ""), str(record.get("id") or "").rsplit(":", 1)[-1]
+        field_sources = {}
+        for p in related:
+            vals = _field_values(p, record)
+            replaced = None
+            passage_day = str(p.get("edited") or "")[:10]
+            passage_day = passage_day if re.fullmatch(r"\d{4}-\d{2}-\d{2}", passage_day) else ""
+            if owner_item and owner_day and passage_day and passage_day < owner_day:
+                changed = [field for field, value in vals.items() if field in record and str(record[field]).casefold() != value.casefold()]
+                if changed:
+                    replaced = {"ref": owner_ref, "date": owner_day}
+            if not replaced:
+                old_values = [*vals.values()]
+                for ref, repl_title, heading, body, edited in replacement_rows:
+                    body = str(body or "")
+                    target = bool((key and re.search(rf"(?<![\w-]){re.escape(key)}(?![\w-])", body)) or
+                                  (ident and re.search(rf"(?<![\w-]){re.escape(ident)}(?![\w-])", body)) or
+                                  (title and title in " ".join(body.casefold().split())))
+                    if target and passage_day and edited[:10] > passage_day and _REPLACES.search(body) and any(
+                        re.search(rf"(?<!\w){re.escape(str(value))}(?!\w)", body, re.IGNORECASE) for value in old_values if value
+                    ):
+                        replaced = {"ref": ref, "date": edited[:10] or "unknown"}
+                        break
+            if replaced:
+                p.update(basis="superseded", owner=owner_ref or "unknown", superseded_by=replaced,
+                         why_it_matters="this older value remains as record history")
+            elif unknown_owner:
+                p.update(basis="unknown", owner=owner_ref or "unknown", missing=["current owner"],
+                         why_it_matters="the current owner could not be established")
+            elif p.get("ref") == owner_ref and p.get("edited", "")[:10] >= owner_day:
+                p.update(basis="confirmed", owner=owner_ref, why_it_matters="the owning source states this record value")
+            else:
+                p.update(basis="unverified", owner=owner_ref, why_it_matters="the passage is tied to the record but is not its current owner")
+
+        if unknown_owner:
+            for p in related:
+                if p.get("basis") == "superseded":
+                    continue
+                for field, value in _field_values(p, record).items():
+                    field_sources.setdefault(field, {}).setdefault(p.get("ref"), value)
+            for field, values in field_sources.items():
+                if len(set(values.values())) > 1:
+                    differ.append({"about": str(record.get("name") or record.get("key") or record.get("id")), "field": field,
+                                   "values": [{"value": value, "source": src,
+                                               "date": next((p.get("edited", "")[:10] or "unknown" for p in related if p.get("ref") == src), "unknown")}
+                                              for src, value in values.items()]})
+        elif record.get("conflicts"):
+            for conflict in record["conflicts"]:
+                differ.append({"about": str(record.get("name") or record.get("key") or record.get("id")), "field": conflict["field"],
+                               "values": [{"value": record.get(conflict["field"], "unknown"), "source": owner_ref, "date": owner_day or "unknown"},
+                                          {"value": conflict["value"], "source": conflict["source"], "date": conflict["date"]}]})
+    for p in passages:
+        if p.get("source") == "memory":
+            p.update(basis="unknown", owner="unknown", why_it_matters="stored memory is not the owning source")
+        elif not matched.get(id(p)):
+            p.update(basis="unverified", owner="unknown", why_it_matters="no same-workspace record identity was established")
+    return current, list(dict.fromkeys(failed)), differ
 
 
 # ---------------------------------------------------------------------------------------------- brain_read

@@ -1,6 +1,6 @@
 import unittest
 
-from brain.context import CONTEXT_VERSION, context, unknown_evidence
+from brain.context import CONTEXT_VERSION, account, context, unknown_evidence
 
 
 class ContextContractTests(unittest.TestCase):
@@ -15,6 +15,7 @@ class ContextContractTests(unittest.TestCase):
             "conflicts": [{"field": "status", "value": "old", "source": "fixture:other", "date": "2026-12-29"}],
             "missing": ["scope detail"],
             "why_it_matters": "The question depends on scope.",
+            "superseded_by": None,
         }
 
         got = context([evidence], [evidence], [evidence])
@@ -38,6 +39,7 @@ class ContextContractTests(unittest.TestCase):
             "conflicts": [],
             "missing": ["evidence for goal"],
             "why_it_matters": "unknown",
+            "superseded_by": None,
         })
         self.assertEqual(context([], [got], [unknown_evidence("Saturn")])["current_goals"], [got])
 
@@ -70,6 +72,35 @@ class ContextContractTests(unittest.TestCase):
             context([], [], [unknown_evidence("Saturn")])
         with self.assertRaises(ValueError):
             context([], [unknown_evidence("goal")], [])
+
+    def test_superseded_evidence_names_its_replacement(self):
+        evidence = {
+            "claim": "An older value",
+            "source": "fixture:old",
+            "revision": "2026-12-21",
+            "date": "2026-12-21",
+            "basis": "superseded",
+            "owner": "fixture:current",
+            "conflicts": [],
+            "missing": [],
+            "why_it_matters": "History remains visible.",
+            "superseded_by": {"ref": "fixture:current", "date": "2026-12-30"},
+        }
+        got = context([evidence], [unknown_evidence("goals")], [unknown_evidence("Saturn")])
+        self.assertEqual(got["claims"], [evidence])
+
+    def test_unverified_evidence_is_not_current_confirmation(self):
+        evidence = unknown_evidence("uncertain fact") | {"claim": "A passage without an exact record id", "basis": "unverified"}
+        got = context([evidence], [unknown_evidence("goals")], [unknown_evidence("Saturn")])
+        self.assertEqual(got["claims"], [evidence])
+
+    def test_cut_history_is_still_named_with_its_replacement(self):
+        passage = {"ref": "fixture:old", "title": "Old value", "edited": "2026-12-21", "basis": "superseded",
+                   "superseded_by": {"ref": "fixture:current", "date": "2026-12-30"}}
+        got = account("brain_search", {"passages": [passage]}, {"passages": []})
+        self.assertEqual(got["check"]["superseded"], {"count": 1, "first": [
+            {"ref": "fixture:old", "date": "2026-12-21", "superseded_by": {"ref": "fixture:current", "date": "2026-12-30"}}
+        ]})
 
 
 if __name__ == "__main__":

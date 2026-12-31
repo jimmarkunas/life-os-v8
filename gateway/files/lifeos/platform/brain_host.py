@@ -47,7 +47,7 @@ OPS = {
     row["name"]: (row["summary"], {k: (v["type"], v["required"]) for k, v in row["parameters"].items()})
     for listed in ("gateway_ops.json", "gateway_ops_v8.json")  # V7's frozen list, then V8's own
     for row in json.loads((Path(__file__).parents[1] / "buzz" / listed).read_text())["operations"]
-    if row["name"].startswith(("brain_", "app_chat")) or row["name"] == "goals_save"
+    if row["name"].startswith(("brain_", "app_chat")) or row["name"] in ("goals_save", "test_brain")
 }
 
 
@@ -567,6 +567,11 @@ def run(op, args, state):
         if state.get("host") is None:
             raise BrainError("source_unavailable")
         return state["host"].goals_save(args)
+    if op == "test_brain":  # made-up data in a process of its own: neither the live brain nor its host is asked
+        v8()
+        from brain import made_up
+
+        return made_up.ask(args)
     server = state.get("server")
     if server is None:
         raise BrainError("source_unavailable")

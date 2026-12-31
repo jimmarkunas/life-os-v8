@@ -10,7 +10,7 @@ again: base.txt names its commit and the sha256 of each file, and nothing else i
 to V8, write it below gateway/files/ and take its line out of base.txt. Last, the packages of packages.txt: each is one wheel
 from PyPI, held to its sha256 and unpacked below vendor/.
 
-The rows of the files in GRANTS (switched on with Jim's yes) are added to the two access files of every release, so that no release drops them."""
+The rows of the files in GRANTS (switched on with Jim's yes, or revoked until he gives it) are added to the two access files of every release, so that no release drops them."""
 
 import ast
 import hashlib
@@ -28,7 +28,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 FROZEN = "https://raw.githubusercontent.com/jimmarkunas/life-os-v7"  # public
 OWN = "gateway/files/"
 PACKAGES = "gateway/packages.txt"
-GRANTS = ("gateway/goals_save.grants.json", "gateway/app_chats.grants.json", "gateway/dcc_briefing.grants.json")
+GRANTS = ("gateway/goals_save.grants.json", "gateway/app_chats.grants.json", "gateway/dcc_briefing.grants.json", "gateway/test_brain.grants.json")
 ACCESS = {"lifeos/platform/mcp_access.json": ("tool_purpose", "grants"), "lifeos/platform/capability_catalog.json": ("capabilities",)}
 _PATH = re.compile(r"(?!.*\.\.)[A-Za-z0-9_][A-Za-z0-9_./-]*")
 

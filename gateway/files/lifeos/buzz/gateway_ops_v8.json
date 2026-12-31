@@ -1,6 +1,19 @@
 {
  "operations": [
   {
+   "name": "test_brain",
+   "kind": "read",
+   "summary": "For proofs: the four brain tools of the live release over made-up data only (workspace Test), never Jim's. tool: brain_map, brain_find, brain_search or brain_read, with that tool's own arguments. brain_map and brain_search show what there is. characters is the size of answer as JSON.",
+   "parameters": {
+    "tool": {"type": "str", "required": true},
+    "query": {"type": "str", "required": false},
+    "question": {"type": "str", "required": false},
+    "limit": {"type": "int", "required": false},
+    "ref": {"type": "str", "required": false},
+    "part": {"type": "int", "required": false}
+   }
+  },
+  {
    "name": "goals_save",
    "kind": "read",
    "summary": "Save a quarter's approved goals. person: JFM or MEJ. quarter: like Q1 2027. words: the exact words of approval. A saved quarter changes only if the words say this replaces the old list.",

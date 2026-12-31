@@ -16,13 +16,21 @@ def load():
         "_followup",
         "_followup_item",
         "_thread_party",
+        "_task_party",
+        "_todoist",
         "_source_has_id",
         "_commitments",
         "_visible_source",
         "_commitment_answer",
         "_with_overdue_signal",
     }
-    body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    values = {"LABELS", "NOTE", "_NAME", "_OWES", "_STEP_OWNER", "_NOBODY", "PARTY_NOTE"}
+    body = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in names
+        or isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") in values
+    ]
     scope = {
         "date": date,
         "re": re,
@@ -35,6 +43,8 @@ def load():
         "OWED_LIMIT": 15,
         "JIRA_OWED_SHOWN": 30,
         "MERGED_OWED_SHOWN": 100,
+        "TITLE_CHARS": 120,
+        "_held_back": lambda text: "secret" in str(text),
         "_ct": str,
         "_unknown": lambda source: {"status": "unknown", "source": source},
     }
@@ -185,6 +195,47 @@ class CommitmentView(unittest.TestCase):
         self.assertFalse(JIM._source_has_id(["https://todoist.example/task/title-420"], "42"))
         self.assertFalse(JIM._source_has_id(["https://todoist.example/task/42/other"], "42"))
         self.assertFalse(JIM._source_has_id(["https://todoist.example/task?project_id=42"], "42"))
+
+    def test_a_party_is_source_only_where_the_source_states_it(self):
+        task = lambda n, label, title, words: {"id": f"t{n}", "labels": [label], "content": title, "description": words}
+        rows = [
+            task(1, "owed-by-jim", "Email Pat Sample: plan", "Jim owes Pat an email. Update it first."),
+            task(2, "owed-to-jim", "Review of the plan", "Due soon. Alex owes Jim a review."),
+            task(3, "owed-by-jim", "Email Pat Sample: plan", "Met Pat Sample."),  # a name, but no statement
+            task(4, "owed-by-jim", "Plan", "Pat owes Jim a plan."),  # the other direction than its label
+            task(5, "owed-by-jim", "Plan", "Jim owes Pat a plan. Jim owes Alex a plan."),
+            task(6, "owed-to-jim", "Plan", "Nobody owes Jim a plan."),
+            task(7, "owed-by-jim", "Plan", "Jim owes Pat a secret plan."),  # words that the exclusion rules hold back
+        ]
+        note, link = "https://notes.granola.ai/d/made-up", "https://todoist.example/task/"
+        thread = lambda n, owner, words, ref, person: {
+            "id": f"th{n}", "direction": "owed_by_jim" if owner == "jim" else "owed_to_jim", "owner": owner, "words": words,
+            "person": person, "person_basis": "guess", "source_refs": [ref], "next_move": "wait", "checkpoint_due": None,
+        }  # fmt: skip
+        threads = [
+            thread(1, "external", "Pat: draft the plan", note, "Pat"),
+            thread(2, "jim", "Send the plan to Pat", note, "Pat"),
+            thread(3, "external", "Pat: draft the plan", "https://elsewhere.example/1", "Pat"),
+            thread(4, "jim", "Email Pat Sample", link + "t1", "Email Pat"),  # joined: what the task states stays
+        ]
+        now = datetime(2026, 12, 31, tzinfo=timezone.utc)
+        tasks = JIM._todoist({"todoist": lambda: {"tasks": rows}}, now)
+        followup = JIM._followup({"followup": lambda: {"threads": threads}}, now)
+        ticket = {"key": "JFM-1", "text": "Send the plan to Pat", "party": {"name": "unknown", "basis": "unknown"}}
+        merged = JIM._commitment_answer(tasks, followup, source("Jira", owed_by_jim=[ticket]), TODAY)["merged"]
+        party = {
+            item.get("task_id") or item.get("key") or item.get("thread_id"): (item["party"]["name"], item["party"]["basis"])
+            for direction in ("owed_by_jim", "owed_to_jim")
+            for item in merged[direction]["items"]
+        }
+        unknown = ("unknown", "unknown")
+        self.assertEqual(party, {
+            "t1": ("Pat Sample", "source"), "t2": ("Alex", "source"), "th1": ("Pat", "source"),
+            "th2": ("Pat", "guess"), "th3": ("Pat", "guess"),
+            **dict.fromkeys(("t3", "t4", "t5", "t6", "t7", "JFM-1"), unknown),
+        })  # fmt: skip
+        self.assertEqual(merged["owed_by_jim"]["party_basis"], {"source": 1, "guess": 1, "unknown": 5})
+        self.assertIn("ticket", merged["party_note"])
 
     def test_overdue_also_reaches_signals(self):
         overdue = {"count": 1, "items": [{"kind": "task", "due": "2026-12-30"}]}

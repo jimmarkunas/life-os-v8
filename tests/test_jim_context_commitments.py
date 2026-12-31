@@ -129,6 +129,34 @@ class CommitmentView(unittest.TestCase):
         self.assertEqual((by_id["task-1"]["due"], by_id["task-1"]["checkpoint_due"]), ("2026-12-30", "2026-12-29"))
         self.assertEqual((by_id["task-2"]["due"], by_id["task-2"]["date_basis"]), ("2026-12-28", "guess"))
 
+    def test_earlier_thread_date_drives_overdue_for_joined_future_task(self):
+        tasks = source(
+            "Todoist",
+            owed_by_jim=[{"task_id": "task-3", "due": "2027-01-10", "date_basis": "source", "source": ["Todoist"]}],
+            owed_to_jim=[],
+        )
+        threads = source(
+            "Followup",
+            owed_by_jim=[
+                {
+                    "thread_id": "thread-3",
+                    "due": "2026-12-30",
+                    "date_basis": "guess",
+                    "source": ["Followup threads"],
+                    "source_refs": ["https://todoist.example/task/title-task-3"],
+                    "party": {"name": "unknown", "basis": "unknown"},
+                }
+            ],
+            owed_to_jim=[],
+        )
+        answer = JIM._commitment_answer(tasks, threads, None, TODAY)
+        item = answer["merged"]["owed_by_jim"]["items"][0]
+        overdue = answer["overdue"]["items"][0]
+        self.assertEqual((item["due"], item["checkpoint_due"]), ("2027-01-10", "2026-12-30"))
+        self.assertEqual(item["thread_date_basis"], "guess")
+        self.assertEqual((answer["overdue"]["count"], overdue["due"]), (1, "2026-12-30"))
+        self.assertEqual((overdue["date_source"], overdue["date_basis"]), (["Followup threads"], "guess"))
+
     def test_slug_join_uses_only_an_exact_last_path_id(self):
         self.assertTrue(JIM._source_has_id(["https://todoist.example/task/title-42"], "42"))
         self.assertFalse(JIM._source_has_id(["https://todoist.example/task/title-420"], "42"))

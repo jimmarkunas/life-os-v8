@@ -653,9 +653,10 @@ def _commitments(todoist, followup, jira, today):
                 item["source_refs"] = list(dict.fromkeys(item["source_refs"] + list(thread.get("source_refs") or [])))
                 item["thread_id"] = thread.get("thread_id")
                 item["checkpoint_due"] = thread.get("due")
+                item["thread_date_basis"] = thread.get("date_basis") or "unknown"
                 if not item.get("due") and thread.get("due"):
                     item["due"] = thread["due"]
-                    item["date_basis"] = thread.get("date_basis") or "unknown"
+                    item["date_basis"] = item["thread_date_basis"]
                 item["next_move"] = thread.get("next_move")
                 matched_threads.add((direction, thread_index))
                 break
@@ -675,25 +676,45 @@ def _commitments(todoist, followup, jira, today):
     overdue_items = []
     for direction, items in by_direction.items():
         for item in items:
-            due = item.get("due")
-            if not due:
+            kind = item.get("kind") or "promise"
+            dates = []
+            if kind == "promise":
+                if item.get("due"):
+                    dates.append((item["due"], "Followup threads", item.get("date_basis") or "unknown"))
+            else:
+                task_source = "Jira" if kind == "ticket" else "Todoist"
+                if item.get("due"):
+                    dates.append((item["due"], task_source, item.get("date_basis") or "unknown"))
+                if item.get("checkpoint_due"):
+                    dates.append(
+                        (item["checkpoint_due"], "Followup threads", item.get("thread_date_basis") or "unknown")
+                    )
+            dated = []
+            for value, source, basis in dates:
+                try:
+                    due_day = date.fromisoformat(str(value)[:10])
+                except ValueError:
+                    continue
+                dated.append((due_day, value, source, basis))
+            if not dated:
                 continue
-            try:
-                due_day = date.fromisoformat(str(due)[:10])
-            except ValueError:
+            earliest = min(row[0] for row in dated)
+            if earliest >= today:
                 continue
-            if due_day < today:
-                overdue_items.append(
-                    {
-                        "direction": direction,
-                        "kind": item.get("kind") or "promise",
-                        "due": due,
-                        "source": item.get("source") or [],
-                        "task_id": item.get("task_id"),
-                        "key": item.get("key"),
-                        "thread_id": item.get("thread_id"),
-                    }
-                )
+            selected = [row for row in dated if row[0] == earliest]
+            overdue_items.append(
+                {
+                    "direction": direction,
+                    "kind": kind,
+                    "due": selected[0][1],
+                    "date_source": list(dict.fromkeys(row[2] for row in selected)),
+                    "date_basis": selected[0][3],
+                    "source": item.get("source") or [],
+                    "task_id": item.get("task_id"),
+                    "key": item.get("key"),
+                    "thread_id": item.get("thread_id"),
+                }
+            )
     overdue_items.sort(
         key=lambda item: (
             str(item["due"]),

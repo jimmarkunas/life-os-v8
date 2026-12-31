@@ -219,6 +219,7 @@ class Timed:
     def __init__(self, host):
         self._host, self.requests, self.spent, self._at, self._since = host, 0, {}, None, 0.0
         self.parallel_stages = set()
+        self.pace = getattr(host, "notion_pace", lambda: None)()
 
     def __getattr__(self, name):
         return getattr(self._host, name)

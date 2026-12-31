@@ -95,8 +95,11 @@ def _read(host, area, ws, check):
     links = {}
     for row in _pages(host, c.READ_LINKS, area, ws, check):
         link = _clean(row["p"])
-        if link.get("ws") == ws and row["type"] in JOINS:
-            links[row["type"], row["src"], row["dst"], link.get("true_from"), link.get("source")] = link
+        kind = row["type"]
+        if kind == "ATTENDED" and not str(link.get("source")).startswith("granola:"):
+            kind = "INVITED_TO"  # V7 makes this link for every invitee and keeps no answer: only a meeting note shows more
+        if link.get("ws") == ws and kind in JOINS:
+            links[kind, row["src"], row["dst"], link.get("true_from"), link.get("source")] = link
     return records, links
 
 
@@ -721,7 +724,8 @@ def brain_map(host, caller):
         "Before answering, check each part of his question against what was read, answer each with the available evidence, "
         "and name each part the sources do not answer; give the whole list for which, who or what, and include his role, "
         "the rule and its exceptions, the state and date when the source has them. When a link's basis is inferred, say "
-        "so and never state it as a fact. A promise can also be an open ticket that someone is waiting on. An open task "
+        "so and never state it as a fact. INVITED_TO is a calendar invite whose answer is not known: never say the person was "
+        "there. A promise can also be an open ticket that someone is waiting on. An open task "
         "is progress on a goal only when it serves the goal's stated focus. For proof, say what he himself did and name "
         "the source that shows it. If the same record has conflicting source values, show both values with source and date. "
         'Each answer has a "check": name in your answer what it lists.',

@@ -113,16 +113,25 @@ def signal(key, *, source="fixture:made-up", ref="goal", repeats=False, score=8)
 
 
 class ProactiveOverlay(unittest.TestCase):
+    def test_a_calendar_invite_alone_is_no_meeting(self):
+        person, meeting = record("Person", "p1", "Example Person"), record("Meeting", "m1", "Synthetic meeting")
+        company = record("Company", "c1", "Example Company", source="notion:target-companies")
+        employment = link("WORKS_AT", person["id"], company["id"])
+        for source, kinds in (("calendar:made-up", []), ("granola:made-up", ["connection"])):
+            invite = link("ATTENDED", person["id"], meeting["id"], source=source)
+            found = proactive.detect([person, company, meeting], [invite, employment], [WS], TODAY)
+            self.assertEqual([row["kind"] for row in found], kinds)
+
     def test_connection_needs_confirmed_non_name_only_links(self):
         person = record("Person", "p1", "Example Person")
         company = record("Company", "c1", "Example Company", source="notion:target-companies")
         meeting = record("Meeting", "m1", "Synthetic meeting")
-        attendance = link("ATTENDED", person["id"], meeting["id"])
+        attendance = link("ATTENDED", person["id"], meeting["id"], source="granola:made-up")
         employment = link("WORKS_AT", person["id"], company["id"])
         found = proactive.detect([person, company, meeting], [attendance, employment], [WS], TODAY)
         self.assertEqual([row["kind"] for row in found], ["connection"])
 
-        name_only = {**attendance, "source": "fixture-name-match"}
+        name_only = {**attendance, "source": "granola:made-up-name-match"}
         found = proactive.detect([person, company, meeting], [name_only, employment], [WS], TODAY)
         self.assertEqual(found, [])
 

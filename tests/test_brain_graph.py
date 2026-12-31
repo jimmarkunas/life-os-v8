@@ -368,6 +368,17 @@ class Graph(unittest.TestCase):
             answer = self.ask(kind="Task", where=[["key", "is", "conflict"]])
         self.assertEqual(answer["rows"][0]["conflicts"], [conflict])
 
+    def test_only_a_meeting_note_shows_that_a_person_attended(self):
+        met = f"{P}/Meeting:sync"
+        links = [link("ATTENDED", f"{P}/Person:{who}", met, source=source)
+                 for who, source in (("ann", "granola:notes"), ("bo", "calendar:people"), ("cy", "unknown"))]
+        with mock.patch(f"{__name__}.RECORDS", [*RECORDS, rec(P, "Meeting", "sync", "Boat sync")]), mock.patch(f"{__name__}.LINKS", links):
+            for kind, people in (("ATTENDED", ["ann"]), ("INVITED_TO", ["bo", "cy"])):
+                got = self.ask(kind="Person", links=[{"link": kind, "dir": "out", "to": {"kind": "Meeting"}}])
+                self.assertEqual(sorted(r["key"] for r in got["rows"]), people)
+            shown = graph.brain_map(Host(P), "caller")["links"]
+        self.assertEqual((shown["ATTENDED"]["count"], shown["INVITED_TO"]["count"]), (1, 2))
+
     def test_equal_owner_uses_newer_date_and_missing_dates_keep_v8_fallback(self):
         base = {"kind": "Decision", "ws": P, "key": "fixture", "status": "old"}
         newer = c.merge_versions(

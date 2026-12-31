@@ -196,7 +196,7 @@ def detect(nodes, links, allowed, today):
         elif k["type"] == "OWES":
             owes.setdefault(k["src"], []).append(k)
             owes.setdefault(k["dst"], []).append(k)
-        elif k["type"] == "ATTENDED":
+        elif k["type"] == "ATTENDED" and str(k.get("source")).startswith("granola:"):  # an invite alone is no meeting
             attended.setdefault(k["src"], []).append(k)
         elif k["type"] == "WORKS_AT":
             works.setdefault(k["src"], []).append(k)

@@ -914,6 +914,110 @@ class Connector(unittest.TestCase):
         agents.gateway("v1 reply vsc-cx1 task-1", "")
         self.assertEqual(agents.read(agents.task_path("task-1"))["state"], "stopped")
 
+    HEAD, MERGE = "a" * 40, "b" * 40
+
+    def built(self, *more, **pr):
+        """VSC-CX1 ends build-1 with a pull request; ORCA-CC1 and VSC-CC2 are open. -> the pull request GitHub shows, to change in a test."""
+        self.event("SessionStart")
+        for name, session in (("orca-cc1", "R"), ("vsc-cc2", "S")):
+            agents.write(agents.STATE / "windows" / f"{name}.json", {"name": name, "kind": "claude", "session": session, "pid": 5, "began": "then"})
+        now = agents.time.strftime("%Y-%m-%dT%H:%M:%SZ", agents.time.gmtime(agents.time.time() + 1))
+        self.pr = {"number": 7, "title": "LOS8-1 x", "state": "OPEN", "isDraft": False, "isCrossRepository": False, "headRefName": "LOS8-1/x",
+                   "headRefOid": self.HEAD, "mergeCommit": None, "commits": [{"committedDate": now, "authors": [{"name": "VSC-CX1"}]}],
+                   "statusCheckRollup": [{"conclusion": "SUCCESS"}], **pr}
+        github = mock.patch.object(agents, "github", lambda verb, *_: [self.pr, *more] if verb == "list" else self.pr)
+        github.start()
+        self.addCleanup(github.stop)
+        self.send("build-1")
+        self.ends("build-1", "A", "Built.")
+
+    def ends(self, task, session, said):
+        self.assertTrue(agents.take(task, session), task)
+        self.event("Stop", session, last_assistant_message=f"{said}\n[done {task}]")
+        agents.advance()
+
+    def verdict(self, word, task="review-7-aaaaaaaaaaaa-1", session="R", number="7", revision="a" * 12):
+        self.ends(task, session, f"Line 3 is wrong.\n[verdict {number} {revision} {word}]")
+
+    def tasks(self):
+        return {path.stem: agents.read(path)["name"] for path in (agents.STATE / "tasks").glob("*.json") if path.stem != "build-1"}
+
+    def test_a_built_revision_goes_through_every_stage_once_and_only_on_evidence(self):
+        self.built()
+        agents.advance()  # a replay, or a restart in the middle
+        self.assertEqual(self.tasks(), {"review-7-aaaaaaaaaaaa-1": "orca-cc1"})
+        self.pr["statusCheckRollup"] = [{"status": "IN_PROGRESS", "conclusion": ""}]
+        self.verdict("clean")
+        self.assertEqual(len(self.tasks()), 1)  # no merge before the checks are green
+        self.pr["statusCheckRollup"] = [{"conclusion": "SUCCESS"}]
+        agents.advance()
+        self.assertEqual(self.tasks()["land-7-aaaaaaaaaaaa-1"], "vsc-cx1")
+        self.pr.update(state="MERGED", mergeCommit={"oid": self.MERGE})
+        self.ends("land-7-aaaaaaaaaaaa-1", "A", "Merged.")
+        self.verdict("clean", "proof-7-bbbbbbbbbbbb-1", revision="b" * 12)
+        self.ends("close-7-bbbbbbbbbbbb-1", "A", "Next one started.")
+        self.assertEqual((len(self.tasks()), agents.due()), (4, []))
+        self.assertIn("proof-7-bbbbbbbbbbbb-1 with ORCA-CC1", agents.reply("build-1")[0])
+
+    def test_defects_go_back_to_the_builder_and_a_second_failure_stops(self):
+        self.built()
+        self.verdict("problems")
+        fix = agents.read(agents.task_path("fix-7-aaaaaaaaaaaa-1"))
+        self.assertEqual((fix["name"], "Line 3 is wrong." in fix["text"]), ("vsc-cx1", True))
+        self.pr["headRefOid"] = "c" * 40
+        self.ends("fix-7-aaaaaaaaaaaa-1", "A", "Fixed.")
+        self.verdict("problems", "review-7-cccccccccccc-1", revision="c" * 12)
+        self.assertEqual((len(self.tasks()), agents.due()), (3, []))
+        self.assertIn("failed twice", agents.reply("build-1")[0])
+
+    def test_a_wrong_or_missing_verdict_revision_or_merge_stops(self):
+        for number, revision, word, change in (("8", "a" * 12, "clean", {}), ("7", "d" * 12, "clean", {}), ("7", "a" * 12, "fine", {}),
+                                               ("7", "a" * 12, "held", {}), ("7", "a" * 12, "clean", {"headRefOid": "d" * 40}),
+                                               ("7", "a" * 12, "clean", {"state": "CLOSED"})):
+            with self.subTest(number=number, revision=revision, word=word, change=change):
+                self.setUp()
+                self.built()
+                self.pr.update(change)
+                self.verdict(word, number=number, revision=revision)
+                self.assertEqual((len(self.tasks()), agents.due()), (1, []))
+        self.setUp()
+        self.built()
+        self.verdict("clean")
+        self.ends("land-7-aaaaaaaaaaaa-1", "A", "The release needs Jim's yes.")  # not merged: nothing follows
+        self.assertEqual((len(self.tasks()), agents.due()), (2, []))
+
+    def test_only_a_revision_of_this_task_goes_on(self):
+        for change in ({"title": "LOS8-12 x"}, {"headRefName": "other"}, {"isCrossRepository": True}, {"isDraft": True},
+                       {"commits": [{"committedDate": "2026-01-01T00:00:00Z", "authors": []}]}):
+            with self.subTest(change=change):
+                self.setUp()
+                self.built(**change)
+                self.assertEqual((self.tasks(), agents.due()), ({}, []))
+
+    def test_a_reviewer_is_independent_and_one_that_never_starts_is_replaced(self):
+        self.built(commits=[{"committedDate": "2099-01-01T00:00:00Z", "authors": [{"name": "ORCA-CC1"}]}])
+        self.assertEqual(self.tasks(), {"review-7-aaaaaaaaaaaa-1": "vsc-cc2"})  # ORCA-CC1 is on a commit
+        self.pr["commits"][0]["authors"] = []
+        with mock.patch.object(agents, "TAKE_BY", -1):
+            agents.advance()
+        self.assertEqual(self.tasks()["review-7-aaaaaaaaaaaa-2"], "orca-cc1")
+        with mock.patch.object(agents, "TAKE_BY", -1):
+            agents.advance()
+        self.assertEqual((len(self.tasks()), agents.due()), (2, []))  # two tries, then it stops and says so
+        self.assertIn("did not finish", agents.reply("build-1")[0])
+
+    def test_with_no_free_reviewer_the_task_waits_for_the_next_event_and_the_off_switch_holds_it(self):
+        with mock.patch.object(agents, "reviewers", return_value=[]):
+            self.built()
+        self.assertIn("waiting: no idle independent chat", agents.reply("build-1")[0])
+        home = agents.STATE / "home"
+        agents.write(home / ".lifeos" / "agent-start" / "DISABLED", {})
+        with mock.patch.object(agents.Path, "home", return_value=home):
+            agents.advance()
+        self.assertEqual(self.tasks(), {})
+        agents.advance()
+        self.assertEqual(len(self.tasks()), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

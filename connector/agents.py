@@ -18,6 +18,7 @@ Names (Jim, Dec 24 2026). A VS Code window has one Claude and one Codex, and bot
 Orca has as many as the work needs: ORCA-CC1, ORCA-CC2, ORCA-CX1 ... The Claude Mac app has two: APP-CC1 and APP-CC2. A closed chat's number is used again,
 so names never pile up. In a full VS Code window the newest chat has the name. In the app a chat keeps its name until it closes, or until Jim uses another
 chat while this one was neither used nor on screen for 10 minutes. A chat that another chat started is a helper and never has a name (Jim, Dec 26 2026).
+Until the app says who started a chat it gets none. A helper found holding one loses it, and Jim's chat that had it gets it back.
 When Jim types "You are APP-CC1" (or 2) and nothing else in an app chat, that chat has the name at once; the old one still finishes and answers its open task.
 A task for a closed Orca name goes to the newest finished chat in that name's own folder; only when there is none, or Orca refuses, a new chat opens there
 with the task as its first message. "codex" or "claude" is any idle chat, or a new one."""
@@ -247,8 +248,8 @@ def vs_window(pid):
     return next((host for host, command in parents(pid) if "Code Helper (Plugin)" in command), 0)
 
 
-def pick(place, kind, session, host, folder, replace=True):
-    """The name for a chat that opens now, or "". Call it with the lock held. Without `replace` an app chat gets only a free name."""
+def pick(place, kind, session, host, folder):
+    """The name for a chat that opens now, or "". Call it with the lock held."""
     stem, others = STEMS[place, kind], {chat["name"]: chat for chat in chats() if chat["session"] != session and live(chat)}
     busy = {task["name"] for task in open_tasks(lock=False) if task["session"] != session}
     same = [name for name in others if spot(name)[0] == place]
@@ -272,8 +273,6 @@ def pick(place, kind, session, host, folder, replace=True):
                                      for chat in chats() if spot(chat["name"]) == (place, kind)):
         return ""
     free = next(n for n in range(1, 101) if n not in used)
-    if place == "claude-app" and free > APP_CHATS and not replace:
-        return ""
     if place == "claude-app" and free > APP_CHATS:
         # The app keeps old chats running unseen, so the two names go to the chats in use. APP-CC1 first: it is always on the left.
         waits = {task.get("reply_session") for task in open_tasks(lock=False)}  # its answer is still to come
@@ -329,6 +328,25 @@ def unname(session, keep=""):
     name = named(session).get("name", keep)
     if name != keep:
         (STATE / "windows" / f"{name}.json").unlink(missing_ok=True)
+
+
+def step_down(session):
+    """A helper holds no name. It goes back to the chat of Jim's that had it before, unless the app has archived that chat (its
+    process may have ended: it gets a new one when it is next used); without one the name stays free. Call it with the lock held."""
+    chat = named(session)
+    if not chat:
+        return
+    name = chat["name"]
+    relabel(session, f"{name}-former")
+    write(former(session), dict(chat, name="", was=name))
+    (STATE / "windows" / f"{name}.json").unlink(missing_ok=True)
+    before = read(STATE / "before" / f"{name}.json")
+    mine = before.get("session", "")
+    about = next((about for about in app_records() if about["cliSessionId"] == mine), {})
+    if about and not about.get("isArchived") and starter(mine) == "" and not named(mine):
+        write(STATE / "windows" / f"{name}.json", dict(before, name=name, name_notice=f"You are {name.upper()}.", turn=False))
+        former(mine).unlink(missing_ok=True)
+        relabel(mine, name)
 
 
 def task_path(task):
@@ -948,6 +966,10 @@ def hook(kind, event, me):
     desktop = kind == "claude" and os.environ.get("CLAUDE_CODE_ENTRYPOINT") == "claude-desktop"
     app = desktop and not os.environ.get("ORCA_AGENT_SESSION_ID")
     given = what == "UserPromptSubmit" and GIVEN.match(str(event.get("prompt") or ""))
+    by = starter(session) if app and what in ("SessionStart", "UserPromptSubmit") else ""
+    if by:
+        with locked():
+            step_down(session)
     told = name_notice(session, what)
     if what in ("UserPromptSubmit", "Stop"):
         with locked():
@@ -961,16 +983,16 @@ def hook(kind, event, me):
                     if task.get("session") == session and task.get("state") == "taken":
                         write(path, dict(task, asked_continue=False, last_turn_at=time.time(),
                                          prompted_by_task=False))
-    by = starter(session) if app and what in ("SessionStart", "UserPromptSubmit") else ""
     said = app and what == "UserPromptSubmit" and CLAIM.fullmatch(str(event.get("prompt") or ""))
-    for _ in range(20 if said else 0):  # the app may still be writing who started this chat
+    first = app and what == "UserPromptSubmit" and not named(session)
+    for _ in range(20 if said or first else 0):  # the app may still be writing who started this chat
         if by is not None:
             break
         time.sleep(0.1)
         by = starter(session)
     wanted = said.group(1).lower() if said and by == "" else ""
     # An app chat is a helper, lost its name or none was free; an Orca chat was handed a task after its program ended or was started again.
-    nameless = app and (by or not named(session)) or given and os.environ.get("ORCA_AGENT_SESSION_ID") and not live(named(session))
+    nameless = app and (by or not live(named(session))) or given and os.environ.get("ORCA_AGENT_SESSION_ID") and not live(named(session))
     if what == "SessionStart" or what == "UserPromptSubmit" and (nameless or wanted):
         chain = parents(me)
         programs = [(pid, os.path.basename(ps("comm", pid))) for pid, _ in chain]
@@ -983,16 +1005,18 @@ def hook(kind, event, me):
             place = ""  # an agent that a chat runs is inside that chat's window, or has its variable, but it is not that chat
         if host and (place, kind) in STEMS:
             with locked():  # two chats that open at once get two names
-                # When a chat opens, the app may not have written yet who started it: then it takes no other chat's name, and its first message asks again.
+                # When a chat opens, the app may not have written yet who started it: then it gets no name, and its first message asks again.
                 if wanted and place == "claude-app":
                     name = claim(wanted, session)
                 else:
-                    wanted, name = "", "" if by else pick(place, kind, session, host, Path(str(event.get("cwd") or "/")), by is not None or what != "SessionStart")
+                    wanted, name = "", "" if by != "" else pick(place, kind, session, host, Path(str(event.get("cwd") or "/")))
                 if app:
-                    told = no_name(session, by, "" if name else what)
+                    told = no_name(session, by, "" if name or by is None else what)  # unknown: told when the app has it
                 if not name:
                     return told
-                previous = named(session)
+                previous, held = named(session), window(name)
+                if app and held and held["session"] != session and starter(held["session"]) == "":
+                    write(STATE / "before" / f"{name}.json", held)  # it gets the name back if a helper turns out to hold it
                 unname(session, keep=name)  # Orca and VS Code can open the same Codex thread: it has only its newest name
                 write(STATE / "windows" / f"{name}.json", {**({"manual_name": True} if wanted or previous.get("manual_name") else {}),
                                                            "name": name, "kind": kind, "session": session, "pid": host,

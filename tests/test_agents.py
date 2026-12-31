@@ -571,6 +571,21 @@ class Connector(unittest.TestCase):
             self.assertIn("answered your task task-1", str(agents.wait({"session_id": "one"})))  # the old asker still gets its answer
         self.assertEqual(sorted(agents.rows()), ["app-cc1", "app-cc2"])
 
+    def test_a_helper_never_keeps_a_name_and_it_goes_back_to_the_chat_that_had_it(self):
+        self.app_chats()
+        agents.write(agents.STATE / "windows" / "app-cc1.json", dict(agents.window("app-cc1"), began="ended"))  # quiet, unloaded
+        with mock.patch.object(agents.time, "sleep"):
+            self.assertIsNone(self.event("SessionStart", "help", "claude"))  # the app has not said who started it
+            self.assertNotIn("You are APP", self.says("help", "go"))
+        self.assertEqual(agents.window("app-cc1")["session"], "one")
+        self.app_record("help")
+        self.assertIn("You are APP-CC1.", self.says("help", "go"))  # taken for Jim's
+        self.app_record("help", spawnedFrom={"sessionId": "local_two"})
+        self.assertIn("You are a helper chat of APP-CC2", self.says("help", "go"))
+        self.assertEqual((agents.named("help"), agents.window("app-cc1")["session"]), ({}, "one"))
+        self.assertIn("You are APP-CC1.", self.says("one", "hi"))
+        self.assertEqual(agents.window("app-cc1")["began"], "then")
+
     def test_only_jims_own_whole_message_gives_a_name_and_never_to_a_helper(self):
         self.app_chats()
         self.app_record("help", spawnedFrom={"sessionId": "local_one"})

@@ -9,6 +9,7 @@
   agents.py layout < json                     APP-CC1 hands over the app's window layout it just read: {"on_screen": [local_... ids]}
   agents.py whoami PID,PID... [CHAT]          the name of the chat that runs one of these processes
   agents.py advance                           started by a chat's own Stop or SessionStart: takes answered tasks one stage on, then ends
+  agents.py again TASK                        look once more at a stage that stopped, when its cause is gone: the next event reads all its evidence anew
   agents.py wait                              a Claude chat's own background hook (not in Orca): sleeps until a task comes, then wakes it
 
 A task goes sent -> taken -> answered, and only the chat moves it: it takes the task itself, and it answers by ending its message
@@ -79,7 +80,7 @@ IDLE = 5 * 60
 ACTIVE = 60 * 60  # a turn flag counts this long after the chat's last activity: a turn stopped by hand sends no Stop event
 TAKEN_MAX = 24 * 60 * 60  # no taken task holds its chat and ticket longer than this
 DELIVERED = "LOS8-"  # tickets whose answered tasks go on by themselves; their pull requests are in ORCA_REPO's repository
-VERDICT = re.compile(r"\[verdict ([0-9]+) ([0-9a-f]{12}) (clean|problems|held)\]")
+VERDICT = re.compile(r"\[verdict ([0-9]+) ([0-9a-f]{12}) (clean|problems|held|not live)\]")
 BUILT = re.compile(r"\[built ([0-9]+) ([0-9a-f]{12})[0-9a-f]*\]")
 CLOSED = re.compile(r"\[ticket ([A-Z][A-Z0-9]{1,9}-[0-9]{1,6}) ([A-Za-z][A-Za-z ]{1,30})\]")
 NEXT = re.compile(r"\[next (" + DELIVERED + r"[0-9]{1,6})\]")
@@ -88,6 +89,9 @@ RELEASED = ("Agent Go", "In Progress")  # as the Edge Gateway's own dispatch che
 FRESH = 300  # seconds an answer about Jira counts as read now
 ON_MAC = {"connector/agents.py": "v8_agents.py", "connector/start-agent": "start-agent", "connector/install-connector": "install-connector"}  # -> ~/.lifeos/bin
 NOT_RUN = re.compile(r"(?:tests|docs|skills|\.github)/.*|[^/]+\.md|LICENSE|\.gitignore")  # files that no target runs
+GATEWAY = re.compile(r"(?:gateway|brain)/.*")  # files that a gateway release packs: they run in the live Edge Gateway, never on the test target
+LIVE_GATEWAY = "the live Edge Gateway"
+RELEASE_BY = 6 * 86400  # seconds a merged change may wait for its release: less than KEEP
 TRIES = 2  # a stage that fails twice, or that two chats did not finish, stops
 PR_FIELDS = "number,title,state,isDraft,isCrossRepository,headRefName,headRefOid,mergeCommit,commits,statusCheckRollup,files,changedFiles"
 _awake_allowed = True
@@ -1276,7 +1280,8 @@ def edge(operation, **asked):
     if not any(str(word).endswith("/lifeos_mcp_stdio.py") for word in bridge.get("args") or []):
         return {}, "this Mac has no bridge to the Edge Gateway"
     call = {"operation": operation, "arguments": asked, **({"community": "buzz-production"} if operation == "agent_dispatch" else {})}
-    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "buzz_read", "arguments": call}}
+    call = {"name": operation, "arguments": {}} if operation == "buzz_capabilities" else {"name": "buzz_read", "arguments": call}
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": call}
     try:
         said = json.loads(json.loads(ran([bridge["command"], *bridge["args"]], 40, input=json.dumps(call) + "\n") or "")["result"]["content"][0]["text"])
         return (said["data"], "") if said.get("ok") is True else ({}, str(said.get("error") or "refused")[:80])
@@ -1368,14 +1373,25 @@ def running(pr, revision):
         if name == "connector/agents.py" and ran([sys.executable, "-I", str(Path.home() / ".lifeos" / "bin" / ON_MAC[name]), "list"], 20) is None:
             return None, f"the installed {ON_MAC[name]} does not answer"
         proofs.append(f"{ON_MAC[name]} on the Mac, sha256 {hashlib.sha256(body).hexdigest()}")
-    if any(not name.startswith("connector/") for name in names):
-        live, why = test_target()
+    names = [name for name in names if not name.startswith("connector/")]
+    for where, read_live, here in (("the test target", test_target, any(not GATEWAY.fullmatch(name) for name in names)),
+                                   (LIVE_GATEWAY, live_gateway, any(map(GATEWAY.fullmatch, names)))):
+        if not here:
+            continue
+        live, why = read_live()
         if why:
             return None, why
         if live != revision and not all(github_field(f"compare/{pair}", "status") in ("ahead", "identical") for pair in (f"{revision}...{live}", f"{live}...main")):
-            return False, f"the test target runs {live}, which is not known to hold {revision[:12]}"
-        proofs.append(f"the test target, HTTP 200 at {live}")
+            return False, f"{where} runs {live}, which is not known to hold {revision[:12]}"
+        proofs.append(f"{where}, {'release' if where == LIVE_GATEWAY else 'HTTP 200 at'} {live}")
     return True, "; ".join(proofs)
+
+
+def live_gateway():
+    """The commit that the live Edge Gateway says it was released from."""
+    said, why = edge("buzz_capabilities")
+    live = str((said.get("server") or {}).get("release") or "")
+    return (live, "") if re.fullmatch(r"[0-9a-f]{40}", live) else ("", f"{LIVE_GATEWAY}'s release could not be read ({why or 'it names no full commit'})")
 
 
 def test_target():
@@ -1444,9 +1460,9 @@ def step(task):
         return settle(task, task["flow_note"])
     if after and is_open(after):
         return None
-    if time.time() - task.get("last_turn_at", 0) > TAKEN_MAX:
-        return settle(task, f"stopped: the next stage could not start for a day; last: {task.get('flow_note', 'nothing')}", tell="stage")
     flow = task.get("flow") or {"stage": "build", "builder": task["name"], "session": task["session"], "fails": 0, "asker": task.get("reply_session", "")}
+    if time.time() - task.get("last_turn_at", 0) > (RELEASE_BY if flow["stage"] in ("land", "proof") else TAKEN_MAX):
+        return settle(task, f"stopped: the next stage could not start in time; last: {task.get('flow_note', 'nothing')}", tell="stage")
     stage, ticket = flow["stage"], task["ticket"]
     if stage == "close":
         return finish(task, flow)
@@ -1465,7 +1481,7 @@ def step(task):
                  "its newest commit predates this task's start" if not pr["commits"] or committed(pr["commits"][-1]) < int(task["taken"]) else "")
         if wrong:
             return settle(task, f"stopped: pull request {pr['number']} on branch {pr['headRefName']} does not count: {wrong}", tell="stage")
-        return hand(task, dict(flow, pr=pr["number"], head=pr["headRefOid"]), "review", pr)
+        return hand(task, dict(flow, pr=pr["number"], head=pr["headRefOid"], again=False), "review", pr)
     pr = github("view", str(flow["pr"]))
     if pr is None:
         return settle(task, "waiting: GitHub could not be read", waits=True)
@@ -1482,8 +1498,17 @@ def step(task):
     if task_path(f"{stem}-{int(turn) + 1}").exists():
         return settle(task, "none: another chat had taken over this check")
     said = marked(VERDICT, task["answer"])
+    if stage == "proof" and not flow.get("again"):
+        early = LIVE_GATEWAY not in flow["live"] and any(GATEWAY.fullmatch(one["path"]) for one in pr.get("files") or [])  # asked by an older connector
+        if early or said == [(str(flow["pr"]), flow["merge"][:12], "not live")]:  # once more, on something newer than what that chat tested
+            there, live = running(pr, flow["merge"])
+            if not there or live == flow["live"]:
+                return hold(task, f"not live yet when it was tested; {live}")
+            return hand(task, dict(flow, live=live, again=True), "proof", pr)
     if len(said) != 1 or said[0][:2] != (str(flow["pr"]), flow["merge" if stage == "proof" else "head"][:12]):
         return settle(task, f"stopped: no single verdict on this revision of pull request {flow['pr']}", tell="stage")
+    if said[0][2] == "not live":
+        return settle(task, f"stopped: {task['name'].upper()} says that pull request {flow['pr']} is not live, against what was read", tell="stage")
     if said[0][2] == "held":
         return settle(task, "stopped: it needs a decision of Jim's; the answer says which", tell="stage")
     if stage == "review" and pr["state"] != "OPEN":
@@ -1503,6 +1528,16 @@ def step(task):
     if not there:
         return settle(task, f"stopped: the verdict is clean, but {live}", tell="stage")
     return hand(task, dict(flow, live=live), "close", pr)
+
+
+def again(task):
+    """A stopped stage is due once more. This decides nothing: `step` reads GitHub, Jira and what runs again, and stops as before when nothing changed."""
+    with locked():
+        now = read(task_path(task)) if TASK.fullmatch(task) else {}
+        if now.get("state") != "answered" or not str(now.get("flow_note", "")).startswith("stopped: "):
+            return f"refused not_stopped {task}", 10
+        write(task_path(task), dict(now, flow_due=True))
+    return f"due {task}", 0
 
 
 def finish(task, flow):
@@ -1563,7 +1598,7 @@ def hand(task, flow, stage, pr, findings=""):
     """Start `stage` for this revision once. Its id comes from the revision, so a replay or a restart finds the task that is there already."""
     judge, flow = stage in ("review", "proof"), dict(flow, stage=stage)
     revision = flow["merge"] if stage in ("proof", "close") else flow["head"]
-    stem = f"{stage}-{flow['pr']}-{revision[:12]}"
+    stem = f"{stage}-{flow['pr']}-{revision[:12]}" + ("-again" if stage == "proof" and flow.get("again") else "")
     before = [one for one in (read(task_path(f"{stem}-{n}")) for n in range(1, TRIES + 1)) if one]
     last = before[-1] if before else {}
     if last and (last["state"] == "answered" or is_open(last)):
@@ -1596,7 +1631,8 @@ STAGES = {
             "needs. Then do the test deploy that the ticket allows. A production release needs Jim's own yes for it, or the routine Edge Gateway "
             "exception in AGENTS.md. Put what happened on the ticket.",
     "proof": "Pull request {pr} by {builder} is merged as {revision}. Check that what the ticket promises works on the deployed or the approved test system "
-             "with this revision in it. No new exam. The connector read what runs just now: {live}. Say what you did there and what you saw.",
+             "with this revision in it. No new exam. The connector read what runs just now: {live}. Say what you did there and what you saw. If the "
+             "place where this change works does not have it yet, your verdict is [verdict {pr} {short} not live], not held.",
     "close": "{by} proved pull request {pr}, merged as {revision}. Put the evidence on the ticket and set its status to what is true: Done only when all its "
              "steps are. What runs: {live}. Just before the closing mark put the status you set on a line of its own, exactly as Jira shows it: "
              "[ticket KEY STATUS]. If it is Done, add a line [next KEY] with the top LOS8 ticket that is already released and approved, waits for nothing "
@@ -1802,6 +1838,8 @@ def _main(argv):
         said, code = send(*argv[1:], sys.stdin.read(TEXT_MAX + 1))
     elif argv == ["layout"]:  # run by APP-CC1 after it reads the layout with its own window tools; the Edge Gateway's key cannot reach it
         said, code = record_layout(sys.stdin.read(4000))
+    elif argv[:1] == ["again"] and len(argv) == 2:  # on the Mac only: the Edge Gateway's key cannot reach it
+        said, code = again(argv[1])
     elif argv[:1] == ["reply"] and len(argv) == 2:
         said, code = reply(argv[1])
     else:

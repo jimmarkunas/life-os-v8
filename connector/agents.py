@@ -1232,7 +1232,8 @@ def advance():
         turn.close()
         for task in due():
             if (Path.home() / ".lifeos" / "agent-start" / "DISABLED").exists():
-                return
+                hold(task, "the off switch is on")
+                continue
             try:
                 step(task)
             except Exception as error:  # noqa: BLE001  one bad record never holds up the others
@@ -1461,7 +1462,7 @@ def step(task):
                  f"a branch name must start with {ticket}/ or {ticket}-" if not re.match(ticket + "[/-]", pr["headRefName"]) else
                  f"its newest commit is {pr['headRefOid'][:12]}, not {built[0][1]}" if pr["headRefOid"][:12] != built[0][1] else
                  "it comes from another repository" if pr["isCrossRepository"] else "it is a draft" if pr["isDraft"] else
-                 "its newest commit is older than this task" if not pr["commits"] or committed(pr["commits"][-1]) < int(task["taken"]) else "")
+                 "its newest commit predates this task's start" if not pr["commits"] or committed(pr["commits"][-1]) < int(task["taken"]) else "")
         if wrong:
             return settle(task, f"stopped: pull request {pr['number']} on branch {pr['headRefName']} does not count: {wrong}", tell="stage")
         return hand(task, dict(flow, pr=pr["number"], head=pr["headRefOid"]), "review", pr)

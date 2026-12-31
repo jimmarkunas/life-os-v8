@@ -1080,6 +1080,20 @@ class Connector(unittest.TestCase):
         agents.advance()
         self.assertEqual(len(self.tasks()), 1)
 
+    def test_off_switch_names_the_hold_and_resumes_the_review_when_removed(self):
+        home = agents.STATE / "home"
+        disabled = home / ".lifeos" / "agent-start" / "DISABLED"
+        disabled.parent.mkdir(parents=True)
+        disabled.touch()
+        with mock.patch.object(agents.Path, "home", return_value=home):
+            self.built()
+            self.assertIn("Next stage: held: the off switch is on", agents.reply("build-1")[0])
+            self.assertEqual(self.tasks(), {})
+            disabled.unlink()
+            self.event("Stop", "A")
+            agents.advance()  # the hook starts the separate stage runner after it returns
+            self.assertEqual(self.tasks(), {"review-7-aaaaaaaaaaaa-1": "orca-cc1"})
+
     def test_jira_holds_a_stage_that_is_not_released_blocked_unapproved_or_unread_and_only_that_task(self):
         for change, word in (({"status": "Backlog"}, "Backlog in Jira, not released"), ({"key": "LOS8-3"}, "not its Jira record"), ({"blocked_by": ["LOS8-5"]}, "LOS8-5 could not be read"),
                              ({"blocked_by": ["LOS8-2"]}, "waits for LOS8-2, which is In Progress"), (None, "could not be read in Jira (source_unavailable)"), ("no approval", "did not pass"),

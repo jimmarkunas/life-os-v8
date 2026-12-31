@@ -222,11 +222,14 @@ class Text(unittest.TestCase):
             got = text.brain_search(self.host, "pat", "kite")
             self.assertEqual((got["status"], got["could_not_read"]), ("partial", ["memory"]))
             self.assertEqual([p["text"] for p in got["passages"] if p["source"] == "memory"], ["Kite one"])
-            text._BUSY[0] = True  # another call holds the model for longer than a search waits
+            began = time.monotonic()  # the call given up still runs: no second one beside it, and the search ends on time
             with mock.patch.object(text, "TURN", 0.05):
                 got = text.brain_search(self.host, "pat", "kite")
-            text._BUSY[0] = False
+            self.assertLess(time.monotonic() - began, 1)
         self.assertEqual((got["status"], got["could_not_read"]), ("partial", ["embedding"]))
+        hang.set()
+        self.host.memory = lambda caller, question: []
+        self.assertEqual(text.brain_search(self.host, "pat", "kite")["status"], "ok")
 
     def test_the_held_vectors_rank_as_the_plain_sum_and_follow_the_index(self):
         numbers = random.Random(3)
@@ -234,11 +237,17 @@ class Text(unittest.TestCase):
         query = [numbers.uniform(-1, 1) for _ in range(768)]
         score = text._ranker(query)
         plain = sorted(rows, key=lambda r: -score(r[1][: text.SHORT]))[:40]
-        near = [r[0] for r in text._Pile(rows).nearest(query, lambda r: True)]
+        near = [r[0] for _, r in text._Pile(rows).nearest(query, lambda r: True)]
         self.assertEqual(near[:40], [r[0] for r in plain])
         ask = lambda who: str(text.brain_search(self.host, who, "tail is blue")["passages"])
         self.assertIn("The tail is blue", ask("bea"))
         self.assertNotIn("The tail is blue", ask("pat"))  # the same held rows, another caller
+        whole = ask("bea")
+        with mock.patch.multiple(text, PART=2, ROWS=3):  # more than may be held: read in parts, the same answer
+            text._KEPT.clear()
+            self.assertEqual(ask("bea"), whole)
+            self.assertIsNone(text._KEPT["v8"][1])
+        text._KEPT.clear()
         with sqlite3.connect(f"{self.host.folder}/text.sqlite") as db:
             db.execute("DELETE FROM passage WHERE ref LIKE 'drive:%'")
         self.assertNotIn("The tail is blue", ask("bea"))

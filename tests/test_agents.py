@@ -927,7 +927,7 @@ class Connector(unittest.TestCase):
                    "headRefOid": self.HEAD, "mergeCommit": None, "commits": [{"committedDate": now, "authors": [{"name": "VSC-CX1"}]}],
                    "statusCheckRollup": [{"conclusion": "SUCCESS"}], **pr}
         github = mock.patch.object(agents, "github", lambda verb, *_: [self.pr] if verb == "list" else self.pr)
-        self.jira, self.passes, self.runs = {f"LOS8-{n}": {"status": "In Progress"} for n in (1, 2, 9)}, {"LOS8-1", "LOS8-2", "LOS8-9"}, (True, "it runs")
+        self.jira, self.passes, self.runs = {f"LOS8-{n}": {"status": "In Progress"} for n in (1, 2, 9, 30)}, {"LOS8-1", "LOS8-2", "LOS8-9"}, (True, "it runs")
         for patch in (github, mock.patch.object(agents, "edge", self.edge), mock.patch.object(agents, "running", lambda *_: self.runs),
                       mock.patch.object(agents, "CHECKED_FROM", 1)):
             patch.start()
@@ -938,7 +938,7 @@ class Connector(unittest.TestCase):
     def edge(self, operation, ticket="", proposed="", **asked):
         """The Edge Gateway's answers in its own form, from self.jira, self.passes and self.listed."""
         if proposed:
-            if json.loads(proposed)["parent"] in self.jira:
+            if json.loads(proposed)["parent"] in set(self.jira) - {"LOS8-30"}:
                 return self.listed
             return {**self.listed[0], "code": "ticket_no_parent"}, ""  # an epic
         if operation == "agent_dispatch":
@@ -1161,6 +1161,13 @@ class Connector(unittest.TestCase):
         said = self.edge
         with mock.patch.object(agents, "edge", lambda what, **asked: ({}, "late") if "LOS8-2" in asked.get("proposed", "") else said(what, **asked)):
             self.assertIn("nothing shows whether LOS8-1 is a sub-task (late)", agents.not_ready("LOS8-1", "vsc-cx1"))
+
+    def test_a_ticket_under_a_closed_or_unread_parent_is_held(self):
+        self.built()
+        self.assertEqual(agents.not_ready("LOS8-1", "vsc-cx1"), "")
+        for change, word in (({"status": "Done"}, "LOS8-30 is Done"), ({"status": "Cancelled"}, "LOS8-30 is Cancelled"), ({"key": "LOS8-3"}, "not its Jira record")):
+            with self.subTest(word=word), mock.patch.dict(self.jira, {"LOS8-30": change}):
+                self.assertIn(word, agents.not_ready("LOS8-1", "vsc-cx1"))
 
     def test_a_ticket_older_than_the_approval_check_is_held(self):
         with mock.patch.object(agents, "edge", side_effect=AssertionError("asked")):

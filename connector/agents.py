@@ -84,6 +84,7 @@ BUILT = re.compile(r"\[built ([0-9]+) ([0-9a-f]{12})[0-9a-f]*\]")
 CLOSED = re.compile(r"\[ticket ([A-Z][A-Z0-9]{1,9}-[0-9]{1,6}) ([A-Za-z][A-Za-z ]{1,30})\]")
 NEXT = re.compile(r"\[next (" + DELIVERED + r"[0-9]{1,6})\]")
 CHECKED_FROM = 41  # LOS8-41 is the first ticket made after Dec 25 2026, 1 PM CT; the Edge Gateway never looks for Jim's approval on an older one
+CLOSED_AS = ("Done", "Cancelled")
 RELEASED = ("Agent Go", "In Progress")  # as the Edge Gateway's own dispatch check
 FRESH = 300  # seconds an answer about Jira counts as read now
 ON_MAC = {"connector/agents.py": "v8_agents.py", "connector/start-agent": "start-agent", "connector/install-connector": "install-connector"}  # -> ~/.lifeos/bin
@@ -1327,6 +1328,9 @@ def not_ready(key, agent):
         return f"{key} is a sub-task, and the ticket check asks no approval of one; the coordinator must hand on its next step"
     if code != "ticket_no_parent":
         return f"nothing shows whether {key} is a sub-task ({why or code})"
+    above, why = ticket_now(seen["parent"])  # a closed task gets the same answer as an epic
+    if why or above["status"] in CLOSED_AS:
+        return f"nothing shows whether {key} is a sub-task ({why or seen['parent'] + ' is ' + above['status']})"
     return ""
 
 

@@ -515,25 +515,58 @@ class Connector(unittest.TestCase):
 
     def test_a_chat_that_another_chat_started_never_has_an_app_name(self):
         self.app_chats()
-        real_live = agents.live
-        with mock.patch.object(agents, "live", side_effect=lambda chat: real_live(chat) and not chat.get("ended_at")):
-            self.event("SessionEnd", "two", "claude")
-            self.assertEqual(agents.window("app-cc2")["session"], "two")
-            self.assertIn("ended_at", agents.window("app-cc2"))
-            self.assertIn("You are APP-CC2.", str(self.event("SessionStart", "two", "claude")))  # returning chat reclaims its name
-            self.event("SessionEnd", "two", "claude")
-            self.assertIsNone(self.event("SessionStart", "help", "claude"))  # new chat waits while a closed app chat holds its name
-            self.assertEqual(agents.named("help"), {})
-            self.app_record("help", spawnedFrom={"sessionId": "local_one"})
-            self.assertIn("You are a helper chat of APP-CC1 and have no agent name. Sign with APP-CC1 helper.",
-                          str(self.event("UserPromptSubmit", "help", "claude", prompt="hi")))
-            self.assertIsNone(self.event("UserPromptSubmit", "help", "claude", prompt="hi"))
-            self.assertEqual(agents.window("app-cc2")["session"], "two")
-            self.app_record("three", spawnedFrom={"sessionId": "local_one", "userFork": True})
-            self.assertIsNone(self.event("SessionStart", "three", "claude"))
-            now = agents.time.time()
-            with mock.patch.object(agents.time, "time", return_value=now + agents.APP_NAME_HOLD + 1):
-                self.assertIn("You are APP-CC2.", str(self.event("SessionStart", "three", "claude")))
+        self.app_record("two", isArchived=True)  # a name is free
+        with mock.patch.object(agents.time, "sleep"):
+            self.assertIsNone(self.event("SessionStart", "help", "claude"))  # the app has not said who started it
+        self.app_record("help", spawnedFrom={"sessionId": "local_one"})
+        self.assertIn("You are a helper chat of APP-CC1 and have no agent name. Sign with APP-CC1 helper.", self.says("help", "hi"))
+        self.assertEqual(self.says("help", "hi"), "None")
+        self.assertEqual(agents.named("help"), {})
+        self.app_record("three", spawnedFrom={"sessionId": "local_one", "userFork": True})
+        self.assertIn("You are APP-CC2.", str(self.event("SessionStart", "three", "claude")))
+
+    def test_a_closed_app_chat_keeps_its_name_and_a_task_for_it_says_so(self):
+        self.app_chats()
+        real, asleep = agents.live, {"one"}
+        with mock.patch.object(agents, "live", lambda chat: real(chat) and chat.get("session") not in asleep), mock.patch.object(agents, "resume") as resume:
+            self.event("SessionEnd", "one", "claude")
+            with mock.patch.object(agents.time, "time", return_value=agents.time.time() + 5 * 86400):
+                self.assertIsNone(self.event("SessionStart", "three", "claude"))
+                self.assertIn('type only "You are APP-CC1" or "You are APP-CC2" here', self.says("three", "hi"))
+                self.assertEqual(self.says("three", "hello again"), "None")
+            self.assertEqual(agents.gateway("v1 status app-cc1", ""), ("app-cc1 - claude-app chat-closed 0 closed state=unknown project=life-os-v8", 0))
+            for window in ("", " claude-app 0"):
+                self.assertEqual(agents.gateway("v1 start app-cc1 LOS8-1 task-1" + window, "go"), ("refused app_cc_one_chat_is_closed", 2))
+            self.assertFalse(agents.task_path("task-1").exists())
+            resume.assert_not_called()
+            asleep.clear()
+            self.assertIn("You are APP-CC1.", str(self.event("SessionStart", "one", "claude")))
+
+    def test_a_closed_chat_that_lost_its_name_still_gets_its_task_when_it_opens_again(self):
+        self.app_chats()
+        self.assertEqual(self.send("task-1", "LOS8-1", "app-cc1"), "sent app-cc1 task-1")
+        agents.write(agents.STATE / "windows" / "app-cc1.json", dict(agents.window("app-cc1"), began="ended"))
+        self.assertIn("You are APP-CC1.", self.says("three", "You are APP-CC1"))
+        opens = lambda _: self.event("SessionStart", "one", "claude")  # noqa: E731  the naming hook runs beside the waiting one
+        with mock.patch.object(agents.time, "sleep", side_effect=opens):
+            self.assertIn("(task task-1, LOS8-1) go", str(agents.wait({"session_id": "one"})))
+        self.event("Stop", "one", "claude", last_assistant_message="fine\n[done task-1]")
+        self.assertEqual(agents.reply("task-1")[0], "answered app-cc1-former task-1\nfine")
+        self.assertEqual(agents.window("app-cc1")["session"], "three")
+
+    def test_an_app_name_moves_only_by_jims_word_or_when_he_archives_the_chat(self):
+        self.app_chats()
+        for name in ("app-cc1", "app-cc2"):
+            os.utime(agents.STATE / "windows" / f"{name}.json", (1, 1))  # unused for years
+        self.assertNotIn("You are APP-CC", str(self.event("SessionStart", "three", "claude")))
+        self.assertEqual([agents.window(f"app-cc{n}")["session"] for n in (1, 2)], ["one", "two"])
+        self.app_record("one", isArchived=True)
+        self.assertIn("You are APP-CC1.", self.says("three", "hi"))
+        agents.write(agents.STATE / "windows" / "app-cc2.json", dict(agents.window("app-cc2"), began="ended"))
+        self.app_record("four")
+        self.assertIn("You are APP-CC2.", self.says("four", "You are APP-CC2"))  # his word also moves the name of a closed chat
+        self.assertNotIn("You are APP-CC2.", str(self.event("SessionStart", "two", "claude")))
+        self.assertEqual([agents.window(f"app-cc{n}")["session"] for n in (1, 2)], ["three", "four"])
 
     def says(self, session, prompt):
         return str(self.event("UserPromptSubmit", session, "claude", prompt=prompt))
@@ -579,7 +612,7 @@ class Connector(unittest.TestCase):
             self.assertNotIn("You are APP", self.says("help", "go"))
         self.assertEqual(agents.window("app-cc1")["session"], "one")
         self.app_record("help")
-        self.assertIn("You are APP-CC1.", self.says("help", "go"))  # taken for Jim's
+        self.assertIn("You are APP-CC1.", self.says("help", "You are APP-CC1"))  # taken for Jim's
         self.app_record("help", spawnedFrom={"sessionId": "local_two"})
         self.assertIn("You are a helper chat of APP-CC2", self.says("help", "go"))
         self.assertEqual((agents.named("help"), agents.window("app-cc1")["session"]), ({}, "one"))
@@ -721,17 +754,6 @@ class Connector(unittest.TestCase):
         self.assertEqual(agents.record_layout('{"on_screen":["local_one","local_two"]}'), ("layout 2", 0))
         self.assertEqual(agents.window("app-cc1")["session"], "two")
 
-    def test_an_app_chat_that_was_just_used_keeps_its_name_and_the_nameless_one_is_told_once(self):
-        self.app_chats()
-        self.assertIsNone(self.event("SessionStart", "three", "claude"))
-        self.assertIn("You have no agent name now.", str(self.event("UserPromptSubmit", "three", "claude", prompt="hi")))
-        self.assertIsNone(self.event("UserPromptSubmit", "three", "claude", prompt="hi"))
-        os.utime(agents.STATE / "windows" / "app-cc2.json", (2, 2))
-        self.assertIsNone(self.event("SessionStart", "unknown", "claude"))  # maybe a helper: it takes nobody's name
-        self.assertIn("You are APP-CC2.", str(self.event("UserPromptSubmit", "three", "claude", prompt="hi")))
-        self.assertIn("You have no agent name now.", str(self.event("UserPromptSubmit", "two", "claude", prompt="hi")))
-        self.assertEqual([agents.window(f"app-cc{n}")["session"] for n in (1, 2)], ["one", "three"])
-
     def test_only_a_chat_the_claude_app_itself_runs_is_app_cc1_and_only_it_gets_the_task(self):
         self.event("SessionStart", "V", "claude")  # a VS Code chat beside it
         self.table["command"] = "claude"
@@ -746,46 +768,20 @@ class Connector(unittest.TestCase):
         os.environ["ORCA_AGENT_SESSION_ID"] = "3540ecf3-47c3-4876-b825-" + "81bf5d6b3595"
         self.assertIsNone(self.event("SessionStart", kind="claude"))
         del os.environ["ORCA_AGENT_SESSION_ID"]
-        for session in ("old", "two", "left", "A", "new"):
+        for session in ("left", "A"):
             self.app_record(session)
-        self.assertIn("You are APP-CC1.", str(self.event("SessionStart", "old", "claude")))
-        self.assertIn("You are APP-CC2.", str(self.event("SessionStart", "two", "claude")))
-        log, windows = agents.STATE / "log", agents.STATE / "windows"
+        log = agents.STATE / "log"
         log.write_text("")
-        os.utime(windows / "app-cc1.json", (1, 1))  # nobody uses either chat, so a new one is APP-CC1 and the next one APP-CC2
-        os.utime(windows / "app-cc2.json", (2, 2))
         self.assertIn("You are APP-CC1.", str(self.event("SessionStart", "left", "claude", transcript_path=str(log))))
         self.assertIn("You are APP-CC2.", str(self.event("SessionStart", kind="claude")))
-        self.event("UserPromptSubmit", "left", "claude", prompt="work")
-        self.event("UserPromptSubmit", kind="claude", prompt="work")
-        self.assertIn("You have no agent name now.", str(self.event("UserPromptSubmit", "two", "claude", prompt="hi")))  # both are working: neither loses its name
-        self.event("Stop", "left", "claude")
-        self.event("Stop", kind="claude")
         agents.send("app-cc1", "task-0", "LOS8-7", "go")
         agents.take("task-0", "left")
-        self.assertIsNone(self.event("UserPromptSubmit", kind="claude", prompt="hi"))  # it has a name
-        self.event("Stop", kind="claude")
-        self.assertIsNone(self.event("UserPromptSubmit", "two", "claude", prompt="hi"))  # A was just used and keeps its name; told once
-        os.utime(windows / "app-cc2.json", (2, 2))
-        self.assertIn("You are APP-CC2.", str(self.event("UserPromptSubmit", "two", "claude", prompt="hi")))  # A was left alone
-        self.event("Stop", "two", "claude")
-        os.utime(windows / "app-cc2.json", (2, 2))
-        self.assertIn("You are APP-CC2.", str(self.event("UserPromptSubmit", kind="claude", prompt="hi")))
-        self.event("Stop", kind="claude")
-        os.utime(log, (1, 1))  # the left chat has been idle for long, but Jim has it on screen: a new chat opens beside it
-        os.utime(windows / "app-cc1.json", (1, 1))
-        os.utime(windows / "app-cc2.json", (2, 2))
-        self.app_record("left", lastFocusedAt=agents.time.time() * 1000)
-        self.assertIn("You are APP-CC2.", str(self.event("SessionStart", "new", "claude")))
-        self.assertEqual(agents.window("app-cc1")["session"], "left")
-        os.utime(windows / "app-cc2.json", (2, 2))
-        self.assertIn("You are APP-CC2.", str(self.event("UserPromptSubmit", kind="claude", prompt="hi")))
         with mock.patch.object(agents, "WAKE_BY", -1):  # APP-CC1 took a task and never woke
-            for file in (log, windows / "app-cc1.json"):
+            for file in (log, agents.STATE / "windows" / "app-cc1.json"):
                 os.utime(file, (3, 3))
             self.assertEqual(self.state("task-0"), "no_answer")
         self.assertEqual(agents.send("app-cc2", "task-1", "LOS8-1", "go\nReply to: VSC-CC1")[0], "sent app-cc2 task-1")
-        for other in ("V", "old", "left"):
+        for other in ("V", "left"):
             self.assertEqual(agents.take("task-1", other), {})
         self.assertIn("go", agents.wait({"session_id": "A"}, 0))
         self.assertEqual(agents.send("vsc-cc1", "task-2", "LOS8-1", "help\nReply to: APP-CC2")[0], "sent vsc-cc1 task-2")

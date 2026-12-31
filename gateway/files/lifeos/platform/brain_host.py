@@ -30,6 +30,7 @@ NOT_A_READ = re.compile(
     r"\b(?:CREATE|MERGE|SET|DELETE|DETACH|REMOVE|DROP|FOREACH|INSERT)\b|\bCALL\s*[\w{(]|\bLOAD\s+CSV\b", re.IGNORECASE
 )
 MAX_FILE = 200_000  # characters of one file
+DRIVE_SECONDS, SCREENING = 25, 3  # one Drive read of a PDF ends by the first; the second, its last part, is for the screening
 NO_TEXT = {  # why the frozen reader gives no text -> the word the brain shows; no text and no note is an empty file
     "not_a_text_file": "file_type",
     "not_a_readable_workbook": "unreadable",
@@ -100,14 +101,18 @@ def local(stamp):
     return datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone(CT).strftime("%Y-%m-%d %I:%M %p")
 
 
-def pdf(google, account, quoted):
-    """The text of a PDF, or None and why there is none; parsed in the gateway's one parsing place, screened like any file."""
+def pdf(google, account, quoted, due):
+    """The text of a PDF, or None and why there is none; parsed in the gateway's one parsing place, screened like any file.
+    `due` (monotonic seconds) ends the download, the wait for that place and the parsing together."""
+    end = due - SCREENING
     url = f"{google_read.DRIVE}/{quoted}?alt=media"
-    data = google._get(account, "drive", url, raw=True, limit=pdf_text.BYTES + 1, binary=True)
-    if not google_read.PARSE.acquire(timeout=30):
+    data = google._get(account, "drive", url, raw=True, limit=pdf_text.BYTES + 1, binary=True, due=end)
+    if not google_read.PARSE.acquire(timeout=max(0.0, end - time.monotonic())):
         raise google_read.GoogleError("google_unavailable", "no_place")
     try:
-        text, why = pdf_text.read(data)
+        text, why = pdf_text.read(data, end - time.monotonic())
+        if why == "late":
+            raise google_read.GoogleError("google_unavailable", "out_of_time")  # no fault of the file
         if text:
             text = drive_text.without_private(text, drive_text.Limit(), None, under_headings=True)[0]
         return text, why
@@ -115,17 +120,17 @@ def pdf(google, account, quoted):
         google_read.PARSE.release()
 
 
-def whole_file(google, account, file_id):
+def whole_file(google, account, file_id, due):
     """One Drive file as text, with the reader's own screening: barred files stay closed, private lines are left out."""
     if not isinstance(file_id, str) or not google_read.ID.match(file_id):
         raise google_read.GoogleError("bad_id")
     quoted = urllib.parse.quote(file_id)
-    meta = google._get(account, "drive", f"{google_read.DRIVE}/{quoted}?fields=id,name,mimeType,modifiedTime,size")
+    meta = google._get(account, "drive", f"{google_read.DRIVE}/{quoted}?fields=id,name,mimeType,modifiedTime,size", due=due)
     if drive_text.barred(meta.get("name")):
         raise google_read.GoogleError("not_found")
     mime = meta.get("mimeType", "")
     if mime == "application/pdf":
-        text, why = pdf(google, account, quoted)
+        text, why = pdf(google, account, quoted, due)
     else:
         text, _, _, why, _ = google._drive_text(account, quoted, mime, google_read.FIND_BYTES)
     return {
@@ -209,10 +214,13 @@ class Readers:
 
     def drive(self, file_id):
         """The file as text. When there is none the error says why in one fixed word; a barred file is only not found."""
-        why = "not_found"
+        why, due = "not_found", time.monotonic() + DRIVE_SECONDS
         for account in ("personal", "bytalos"):
+            if time.monotonic() >= due:
+                why = "google_unavailable"
+                break
             try:
-                found = whole_file(self._client(), account, file_id)
+                found = whole_file(self._client(), account, file_id, due)
             except google_read.GoogleError as error:
                 if error.reason not in ("not_found", "bad_id"):
                     why = "google_unavailable"

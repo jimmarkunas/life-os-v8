@@ -13,25 +13,27 @@ from pathlib import Path
 
 BYTES, PAGES, CHARS = 5_000_000, 200, 200_000
 SECONDS = 15
-MEMORY = 80_000_000  # the whole gateway may hold 512 MB, and systemd stops all of it when it goes over
+MEMORY = 80_000_000  # the whole gateway may hold 512 MB: over it the server swaps, and only when that fails is all of it stopped
 
 
-def read(data):
+def read(data, seconds=SECONDS):
     """-> (text, None), or (None, why): too_large (also in time, memory or pages), scan_no_text, unreadable (damaged, or it
-    needs a password), or failed when the reader itself could not run."""
+    needs a password), failed when the reader itself could not run, or late when the caller had less than SECONDS left."""
     if len(data) > BYTES:
         return None, "too_large"
+    if seconds <= 0:
+        return None, "late"
     command = [sys.executable, "-I", "-B", str(Path(__file__).resolve())]
     try:
         done = subprocess.run(
-            command, input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=SECONDS, env={}, check=False
+            command, input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=min(SECONDS, seconds), env={}, check=False
         )
         if done.returncode == -signal.SIGXCPU:
             return None, "too_large"
         text, why = json.loads(done.stdout)
         return text, why
     except subprocess.TimeoutExpired:
-        return None, "too_large"
+        return None, "too_large" if seconds >= SECONDS else "late"
     except (OSError, ValueError):
         return None, "failed"
 

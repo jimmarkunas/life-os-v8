@@ -5,6 +5,8 @@ import pathlib
 import re
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 import zlib
@@ -75,10 +77,11 @@ class Pdf(unittest.TestCase):
         (root / "vendor/pypdf").mkdir(parents=True)
         (root / "vendor/pypdf/__init__.py").write_text("while True:\n    pass\n")
         self.assertEqual(reader.read(made(WORDS)), (None, "too_large"))
+        self.assertEqual(reader.read(made(WORDS), 0.5), (None, "late"))  # the caller's time ended, not the file's
 
     def test_the_gateway_says_why_a_file_gives_no_text(self):
         class GoogleError(ValueError):
-            reason = property(str)
+            reason = property(lambda self: self.args[0])
 
         platform = mock.MagicMock()
         platform.pdf_text, platform.google_read.GoogleError, platform.google_read.ID = self.pdf, GoogleError, re.compile(r"\w+$")
@@ -88,10 +91,12 @@ class Pdf(unittest.TestCase):
         with mock.patch.dict(sys.modules, {**{f"lifeos{n}": mock.MagicMock() for n in names}, "lifeos.platform": platform}):
             with mock.patch.object(pathlib.Path, "read_text", return_value='{"operations": []}'):
                 host = module(PLATFORM / "brain_host.py")
-        reader = host.Readers("made up", {}, ("", ""))
+        reader, place, dues = host.Readers("made up", {}, ("", "")), threading.Lock(), []
+        platform.google_read.PARSE = place
 
         def drive(personal, other=GoogleError("not_found"), body=b"", note=None, mime="application/pdf"):
-            def get(account, _service, _url, raw=False, **_):
+            def get(account, _service, _url, raw=False, due=None, **_):
+                dues.append(due)
                 name = {"personal": personal, "bytalos": other}[account]
                 if isinstance(name, Exception):
                     raise name
@@ -115,6 +120,12 @@ class Pdf(unittest.TestCase):
             ("empty", drive("note", mime="text/plain")),
         ):
             self.assertEqual(got, ("source_unavailable", why))
+
+        self.assertNotIn(None, dues)  # the file's facts and its download both get the end of the read's time
+        with place, mock.patch.object(host, "DRIVE_SECONDS", host.SCREENING + 0.3):  # another file is being parsed
+            began = time.monotonic()
+            self.assertEqual(drive("letter", body=made(WORDS)), ("source_unavailable", "google_unavailable"))
+            self.assertLess(time.monotonic() - began, 2)
 
 
 if __name__ == "__main__":

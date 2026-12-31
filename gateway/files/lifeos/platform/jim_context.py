@@ -53,6 +53,18 @@ JIRA_OWED_READ = 100  # one page of Jira
 MERGED_OWED_SHOWN = 100
 QUARTER_TITLE = re.compile(r"^Q([1-4]) (20[0-9]{2})\b")
 LABELS = {"owed-by-jim": "owed_by_jim", "owed-to-jim": "owed_to_jim"}
+NOTE = "https://notes.granola.ai/d/"
+_NAME = r"[A-Z][a-z][A-Za-z'\-]*(?: [A-Z][a-z][A-Za-z'\-]*){0,2}"
+_OWES = {  # a sentence of the task's own description that says who owes whom
+    "owed_by_jim": re.compile(rf"(?:^|[.!?\n])\s*Jim owes ({_NAME})\b"),
+    "owed_to_jim": re.compile(rf"(?:^|[.!?\n])\s*({_NAME}) owes Jim\b"),
+}
+_STEP_OWNER = re.compile(rf"^({_NAME}): ")  # how V7 keeps the named owner of a meeting note's next step
+_NOBODY = frozenset("Jim He She They It Who Nobody Someone Somebody Everyone Everybody Anyone Nothing".split())
+PARTY_NOTE = (
+    "An item whose party is unknown is not shown to be owed to anyone. A ticket is Jim's own dated work until a source names "
+    "the other party; its title, its due date and who was in a meeting do not."
+)
 MACHINE_PAGE = "Jim Astro Data (Machine)"
 ASTRO_PAGE = "Astrocartography"
 
@@ -498,6 +510,18 @@ def _held_back(text):
     return bool(exclude.left_out([text or ""]) or exclude.names_bytalos([text or ""]))
 
 
+def _task_party(row, direction):
+    """The other party when the task's description states it ("Jim owes Pat", "Pat owes Jim") in the direction of its label.
+    One full name in the title that starts with the stated name completes it; a name in the title alone says nothing."""
+    words, title = str(row.get("description") or ""), str(row.get("content") or "")
+    stated = set() if _held_back(words) else set(_OWES[direction].findall(words))
+    if len(stated) != 1 or set(next(iter(stated)).split()) & _NOBODY:
+        return {"name": "unknown", "basis": "unknown"}
+    name = stated.pop()
+    full = set(re.findall(rf"\b{re.escape(name)} [A-Z][a-z][A-Za-z'\-]*", title))
+    return {"name": full.pop() if len(full) == 1 else name, "basis": "source"}
+
+
 def _todoist(state, now):
     source = "Todoist (labels owed-by-jim, owed-to-jim)"
     read = state.get("todoist")
@@ -523,7 +547,7 @@ def _todoist(state, now):
                     {
                         "task_id": str(row.get("id")),
                         "text": str(row.get("content") or "")[:TITLE_CHARS],
-                        "party": {"name": "unknown", "basis": "unknown"},
+                        "party": _task_party(row, name),
                         "due": due_date,
                         "date_basis": "source" if due_date else "unknown",
                         "kind": "task",
@@ -587,7 +611,12 @@ def _followup_item(thread):
 
 
 def _thread_party(thread):
-    """Keep a named party only when the followup reader marked it as a guess; Jim is not the other party."""
+    """The owner that a meeting note names for its next step is stated by the source, by the name written there. Any other
+    name is kept only when the followup reader marked it as a guess; Jim is not the other party."""
+    refs = thread.get("source_refs") or []
+    step = _STEP_OWNER.match(str(thread.get("words") or ""))
+    if step and thread.get("owner") == "external" and refs and all(str(r).startswith(NOTE) for r in refs):
+        return {"name": step[1], "basis": "source"}
     name = thread.get("person")
     basis = thread.get("person_basis")
     if not name or basis != "guess" or str(name).strip().casefold() == "jim":
@@ -641,7 +670,7 @@ def _commitments(todoist, followup, jira, today):
     matched_threads = set()
     for direction, task, id_field in task_items:
         item = dict(task)
-        item["party"] = {"name": "unknown", "basis": "unknown"}
+        item["party"] = task.get("party") or {"name": "unknown", "basis": "unknown"}
         item["date_basis"] = item.get("date_basis") or ("source" if item.get("due") else "unknown")
         item["source"] = list(item.get("source") or [])
         item["source_refs"] = list(item.get("source_refs") or [])
@@ -650,7 +679,8 @@ def _commitments(todoist, followup, jira, today):
         ident = item.get(id_field)
         for thread_index, thread in enumerate(((followup or {}).get(direction) or {}).get("items") or []):
             if _source_has_id(thread.get("source_refs"), ident):
-                item["party"] = thread.get("party") or {"name": "unknown", "basis": "unknown"}
+                if item["party"]["basis"] != "source":
+                    item["party"] = thread.get("party") or item["party"]
                 item["source"] = list(dict.fromkeys(item["source"] + list(thread.get("source") or [])))
                 item["source_refs"] = list(dict.fromkeys(item["source_refs"] + list(thread.get("source_refs") or [])))
                 item["thread_id"] = thread.get("thread_id")
@@ -727,7 +757,17 @@ def _commitments(todoist, followup, jira, today):
     )
     return {
         "source_status": source_status,
-        **{direction: {"count": len(items), "items": items} for direction, items in by_direction.items()},
+        **{
+            direction: {
+                "count": len(items),
+                "party_basis": {
+                    basis: sum((item.get("party") or {}).get("basis", "unknown") == basis for item in items)
+                    for basis in ("source", "guess", "unknown")
+                },
+                "items": items,
+            }
+            for direction, items in by_direction.items()
+        },
         "overdue": {"count": len(overdue_items), "items": overdue_items[:LIMIT]},
     }
 
@@ -765,6 +805,7 @@ def _commitment_answer(todoist, followup, jira, today):
                 for direction, group in merged.items()
                 if direction in ("owed_by_jim", "owed_to_jim")
             },
+            "party_note": PARTY_NOTE,
             "source_status": merged["source_status"],
         },
         "overdue": merged["overdue"],

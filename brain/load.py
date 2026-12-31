@@ -73,11 +73,16 @@ def _v7():
     """V7's fixed statements and key functions: the only place that imports lifeos."""
     from lifeos.platform.graph import graph_index as gi
     from lifeos.platform.graph import graph_workspace as gw
+    from lifeos.platform.graph import graph_workspace_exclude
     from lifeos.platform.graph.graph_life_key import id_key, key, term
-    from lifeos.sources.pipeline import graph_workspace_jira
+
+    def jfm_reason(issue):
+        checked = graph_workspace_exclude.jira_without_link_addresses(issue)
+        return ("WORKSPACE_UNCLEAR" if graph_workspace_exclude.names_bytalos(checked)
+                else graph_workspace_exclude.ticket_left_out(checked))
 
     return types.SimpleNamespace(
-        gw=gw, jfm_reason=graph_workspace_jira._reason,
+        gw=gw, jfm_reason=jfm_reason,
         totals=(gi.READ_TOTAL_NODES, gi.READ_TOTAL_RELS), id_key=id_key, key=key, term=term
     )
 

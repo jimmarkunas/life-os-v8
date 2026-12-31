@@ -7,6 +7,7 @@
 A sandboxed Claude window may run this one file outside its sandbox. So it must be run from ~/.lifeos/bin, where such a window cannot change it,
 and it trusts nothing the caller controls: no local checkout, no environment, no choice of commit. Last line: installed, unchanged, restored or refused."""
 
+import fcntl
 import hashlib
 import json
 import os
@@ -38,48 +39,55 @@ def github(path, kind="application/vnd.github+json"):
 
 def merged():
     """-> (commit, its connector), only when every check of that commit is green."""
-    commit = json.loads(github("commits/main"))["sha"]
+    commit = json.loads(github("git/ref/heads/main"))["object"]["sha"]  # the protected branch only: "commits/main" could also mean a tag
     runs = json.loads(github(f"commits/{commit}/check-runs?per_page=100"))["check_runs"]
-    if not runs or any(run["conclusion"] != "success" for run in runs):
+    ends = {run["conclusion"] for run in runs}
+    if "success" not in ends or ends - {"success", "skipped", "neutral"}:
         raise Refused(f"the checks of {commit} are not all green")
     return commit, github(f"contents/connector/agents.py?ref={commit}", "application/vnd.github.raw")
 
 
-def works():
-    """Does the installed file start and list the open chats?"""
+def works(path):
+    """Does this file list the open chats, and answer a hook without an error?"""
     try:
-        return subprocess.run(["/usr/bin/python3", "-I", str(BIN / "v8_agents.py"), "list"], cwd="/", env=CLEAN, stdin=subprocess.DEVNULL,
-                              capture_output=True, timeout=30, check=False).returncode == 0
+        for words, given in ((["list"], b""), (["hook", "claude"], b"{}")):
+            done = subprocess.run(["/usr/bin/python3", "-I", str(path), *words], cwd="/", env=CLEAN, input=given, capture_output=True,
+                                  timeout=30, check=False)
+            if done.returncode or done.stderr:
+                return False
+        return True
     except (OSError, subprocess.TimeoutExpired):
         return False
 
 
-def put(name, body):
-    """Whole or not at all: a hook may start this file at any moment."""
+def draft(name, body):
     new = BIN / f".{name}.{os.getpid()}"
     with open(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700), "wb") as out:
         out.write(body)
-    os.replace(new, BIN / name)
+    return new
 
 
 def swap(body):
-    """Install this file and keep the one before it; when the new one does not work, everything is as it was."""
-    now, kept = (BIN / "v8_agents.py").read_bytes(), BIN / "v8_agents.py.previous"
-    older = kept.read_bytes() if kept.exists() else None
+    """Install this file and keep the one before it. It is tried under another name first: a hook may start the live one at any moment."""
+    live = BIN / "v8_agents.py"
+    now = live.read_bytes()
     if now == body:
         return False
-    put(kept.name, now)
-    put("v8_agents.py", body)
-    if not works():
-        put("v8_agents.py", now)
-        if older is not None:
-            put(kept.name, older)
-        raise Refused("the new file does not work; the one before is back")
+    new = draft(live.name, body)
+    try:
+        if not works(new):
+            raise Refused("the new file does not work; nothing changed")
+        os.replace(draft("v8_agents.py.previous", now), BIN / "v8_agents.py.previous")
+        os.replace(new, live)
+    finally:
+        new.unlink(missing_ok=True)
     return True
 
 
 def main(argv):
     try:
+        turn = open(BIN / ".install-connector.lock", "w")  # one at a time; it lets go when this program ends
+        fcntl.flock(turn, fcntl.LOCK_EX)
         if argv == ["--rollback"]:
             if not (BIN / "v8_agents.py.previous").exists():
                 raise Refused("there is no earlier file")

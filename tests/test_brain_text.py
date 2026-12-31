@@ -6,6 +6,7 @@ import json
 import random
 import sqlite3
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -233,6 +234,34 @@ class Text(unittest.TestCase):
         self.assertEqual((mine["ws"], "KITE" in mine["text"], "page changed" in mine["text"]), ("Personal", False, True))
         self.host.blocks[GUIDE] = [para("Now for TGP.")]  # since the index pass
         self.assertNotIn("page changed", text.brain_read(self.host, "pat", "recent")["text"])
+
+    def test_recent_checks_live_entries_in_parallel_and_keeps_other_results(self):
+        for ref, day in ((GUIDE, "2027-03-09"), (KID, "2027-03-07")):
+            self.change("UPDATE doc SET edited = ? WHERE ref = ?", day, f"notion:{ref}")
+        self.host.broken.add(GUIDE)
+        original, lock, active, most = text._original, threading.Lock(), [0], [0]
+
+        def slow(host, *args):
+            with lock:
+                active[0] += 1
+                most[0] = max(most[0], active[0])
+            try:
+                time.sleep(0.02)
+                return original(host, *args)
+            finally:
+                with lock:
+                    active[0] -= 1
+
+        timed = text.Timed(self.host)
+        with mock.patch.object(text, "_original", side_effect=slow):
+            got = text.brain_read(timed, "bea", "recent")
+        self.assertGreaterEqual(most[0], 2)
+        self.assertIn("Some changes could not be checked.", got["text"])
+        self.assertNotIn("For TGP only", got["text"])
+        self.assertEqual(got["text"], "Changes since 2027-03-03. Pages and decisions as of the last index pass; only what the brain holds is listed.\n"
+                         "Some changes could not be checked.\n2027-03-07 [Personal] page changed: Kite guide (notion:" + KID + ")")
+        self.assertGreater(timed.requests, 0)
+        self.assertEqual(timed.parallel_stages, {"page", "blocks"})
 
     def test_a_passage_that_names_an_employer_of_a_checked_record_is_marked(self):
         self.change("UPDATE passage SET text = 'Employer or client: Kite Works Ltd\nStatus: Reviewed' WHERE ref = ?", f"notion:{ROW}")

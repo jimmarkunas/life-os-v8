@@ -9,12 +9,14 @@ import json
 import os
 import re
 import sys
+import threading
+import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from lifeos.platform import app_chats, drive_text, google_read, memory_honcho
+from lifeos.platform import app_chats, drive_text, google_read, limits, memory_honcho
 from lifeos.platform.clock import CT
 from lifeos.platform.gate import authorization_gate, mcp_access
 from lifeos.platform.graph import graph_aura, graph_connected, graph_workspace as gw
@@ -112,16 +114,72 @@ class Readers:
     """The reads both the gateway and the refresh job give the brain. Every one is a read; nothing else is let through."""
 
     def __init__(self, notion_token, google, jira, opener=urllib.request.urlopen):
-        self._notion = Client(
-            {"NOTION_READONLY_TOKEN": notion_token}, token_name="NOTION_READONLY_TOKEN", allow_missing_source=True
-        )
+        def make_notion():
+            client_box, ticks = {}, [0]
+
+            def clock():
+                ticks[0] += 1
+                if ticks[0] % 2 == 0:
+                    self._pace_notion(client_box)
+                return time.monotonic()
+
+            client = Client(
+                {"NOTION_READONLY_TOKEN": notion_token}, token_name="NOTION_READONLY_TOKEN", allow_missing_source=True,
+                clock=clock,
+            )
+            client_box["client"] = client
+            return client
+
+        self._notion_pace_lock, self._notion_next = threading.Lock(), 0.0
+        self._notion_gap, self._notion_smooth = limits.NOTION_GAP_SECONDS, 0
+        self._notion_factory, self._notion_local = make_notion, threading.local()
+        self._notion = make_notion()
+        self._notion_local.client = self._notion
         self._google, self._jira, self._opener = {"creds": google}, jira, opener
+
+    def _notion_client(self):
+        client = getattr(self._notion_local, "client", None)
+        if client is None:
+            client = self._notion_factory()
+            self._notion_local.client = client
+        return client
+
+    def _pace_notion(self, client_box):
+        """Pace every V7 request attempt, including retries, across all of this gateway's Notion clients."""
+        with self._notion_pace_lock:
+            client = client_box.get("client")
+            local_gap = getattr(getattr(client, "_client", None), "_gap", self._notion_gap)
+            if local_gap > self._notion_gap:
+                self._notion_gap, self._notion_smooth = local_gap, 0
+            now = time.monotonic()
+            wait = self._notion_next - now
+            if wait > 0:
+                time.sleep(wait)
+            self._notion_next = time.monotonic() + self._notion_gap
+
+    def _notion_call(self, method, path, body=None, once=False):
+        """Use one V7 client per thread and keep its mutable retry state private to that thread."""
+        client = self._notion_client()
+        try:
+            answer = client.call_once(method, path, body) if once else client.call(method, path, body)
+        except Exception:
+            with self._notion_pace_lock:
+                local_gap = getattr(getattr(client, "_client", None), "_gap", self._notion_gap)
+                if local_gap > self._notion_gap:
+                    self._notion_gap, self._notion_smooth = local_gap, 0
+            raise
+        with self._notion_pace_lock:
+            self._notion_smooth += 1
+            if self._notion_smooth >= limits.NOTION_CALLS_TO_SPEED_UP:
+                self._notion_gap = max(self._notion_gap / limits.NOTION_RATE_SLOWDOWN, limits.NOTION_GAP_SECONDS)
+                self._notion_smooth = 0
+        return answer
 
     def notion(self, path, body=None):
         path = "/" + path.removeprefix("/v1").lstrip("/")
         if body is not None and path != "/search" and not QUERY.fullmatch(path):
             raise BrainError("access_denied")
-        return self._notion.call("GET" if body is None else "POST", path, body)
+        return self._notion_call("GET" if body is None else "POST", path, body)
 
     def drive(self, file_id):
         for account in ("personal", "bytalos"):
@@ -194,13 +252,18 @@ class Host(Readers):
         from lifeos.platform import goals
 
         def notion(method, path, body=None):
-            return self._notion.call(method, path, body)
+            return self._notion_call(method, path, body)
 
         def fetch(url):
             with self._opener(url, timeout=20) as reply:
                 return reply.read(1_000_000).decode()
 
-        ports = {"jira": self.jira, "notion": notion, "once": self._notion.call_once, "fetch": fetch}
+        ports = {
+            "jira": self.jira,
+            "notion": notion,
+            "once": lambda method, path, body=None: self._notion_call(method, path, body, once=True),
+            "fetch": fetch,
+        }
         return work(goals, os.path.join(self._folder, "goals"), ports)
 
     def after_index(self):

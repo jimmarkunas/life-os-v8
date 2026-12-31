@@ -23,6 +23,7 @@ import re
 import sqlite3
 import time
 import types
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 
 from brain import graph, load, sources
@@ -217,6 +218,7 @@ class Timed:
 
     def __init__(self, host):
         self._host, self.requests, self.spent, self._at, self._since = host, 0, {}, None, 0.0
+        self.parallel_stages = set()
 
     def __getattr__(self, name):
         return getattr(self._host, name)
@@ -951,24 +953,52 @@ def _recent(host, allowed):
     except Exception:  # noqa: BLE001
         notes.append("Tickets could not be read.")
     lines, spaces, live = [], set(), {}  # live: ref -> (title, workspace), or None when it is not to be given
-    for day, ref, title, said in sorted(found, key=lambda i: i[0], reverse=True):
-        if not (ws := _shown(host, held, ref, title, allowed)):
+    ordered = sorted(found, key=lambda i: i[0], reverse=True)
+    checks, shown = [], []
+    for _, ref, title, _ in ordered:
+        ws = _shown(host, held, ref, title, allowed)
+        shown.append(bool(ws))
+        if not ws or ref in live:
             continue
-        if ref not in live:
-            if len(live) == PROVED:
-                notes.append("Older changes are not shown.")
-                break
-            live[ref] = None
-            try:  # what it says now decides, as in a direct read
-                kind, _, ident = ref.partition(":")
-                got = _original(host, None, kind, ident, allowed, kind == "notion" and _where(host, ref, held)[1])
-                now = sources.workspace(None, got["title"], got["text"], default=ws)
-                if {now} | got.get("spaces", set()) <= allowed:
-                    live[ref] = got["title"], now
-            except Exception:  # noqa: BLE001
-                notes += [] if "Some changes could not be checked." in notes else ["Some changes could not be checked."]
-            _stage(host, "recent")
-        if live[ref]:
+        if len(live) == PROVED:
+            notes.append("Older changes are not shown.")
+            break
+        live[ref] = None
+        checks.append((ref, title, ws))
+
+    def check(ref, title, ws):
+        timed = Timed(host._host if isinstance(host, Timed) else host)
+        try:  # what it says now decides, as in a direct read
+            kind, _, ident = ref.partition(":")
+            got = _original(timed, None, kind, ident, allowed, kind == "notion" and _where(host, ref, held)[1])
+            now = sources.workspace(None, got["title"], got["text"], default=ws)
+            result = (got["title"], now) if {now} | got.get("spaces", set()) <= allowed else None
+        except Exception:  # noqa: BLE001
+            result = None
+            failed = True
+        else:
+            failed = False
+        timed.stage("recent")
+        return ref, result, failed, timed
+
+    if checks:
+        _stage(host, None)  # The parallel page and block sums are children of this recent span, not its elapsed time.
+        with ThreadPoolExecutor(max_workers=min(3, len(checks))) as workers:
+            pending = [workers.submit(check, ref, title, ws) for ref, title, ws in checks]
+            for future in pending:
+                ref, result, failed, timed = future.result()
+                live[ref] = result
+                if failed:
+                    notes += [] if "Some changes could not be checked." in notes else ["Some changes could not be checked."]
+                if isinstance(host, Timed):
+                    host.requests += timed.requests
+                    for stage, elapsed in timed.spent.items():
+                        if stage != "recent":
+                            host.spent[stage] = host.spent.get(stage, 0.0) + elapsed
+                            host.parallel_stages.add(stage)
+        _stage(host, "recent")
+    for (day, ref, _, said), may_show in zip(ordered, shown):
+        if may_show and live.get(ref):
             title, ws = live[ref]
             lines.append(f"{day} [{ws}] {said.format(title)} ({ref})")
             spaces.add(ws)

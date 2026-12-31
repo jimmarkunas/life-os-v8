@@ -345,6 +345,25 @@ class LoadTest(unittest.TestCase):
         self.assertEqual(notes["own_rule_missing"], 1)
         self.assertEqual({r["ws"] for r in done["jira:BAD"][0].values() if r["kind"] == "Project"}, {"TGP"})
 
+    def test_owner_wins_in_either_reader_order_and_keeps_the_other_value(self):
+        rid = "Personal/Task:fixture"
+        jira = {"kind": "Task", "ws": "Personal", "key": "fixture", "source": "jira:project LOS8",
+                "source_version": "2026-12-20", "status": "To Do", "due": "2027-01-12"}
+        todoist = {**jira, "source": "todoist:personal", "source_version": "2026-12-29", "status": "Done",
+                   "due": "2026-12-30"}
+        for sources in ((todoist, jira), (jira, todoist)):
+            done = {row["source"]: ({rid: row}, {}) for row in sources}
+            records, _ = load._merge(done)
+            self.assertEqual((records[rid]["source"], records[rid]["source_version"], records[rid]["status"]),
+                             ("jira:project LOS8", "2026-12-20", "To Do"))
+            self.assertEqual(
+                records[rid]["conflicts"],
+                [
+                    {"field": "status", "value": "Done", "source": "todoist:personal", "date": "2026-12-29"},
+                    {"field": "due", "value": "2026-12-30", "source": "todoist:personal", "date": "2026-12-29"},
+                ],
+            )
+
     def test_a_read_whose_answer_was_cut_off_is_asked_once_more_and_a_write_never(self):
         v7, cut, asked = Fake(), http.client.IncompleteRead(b"x"), []
 

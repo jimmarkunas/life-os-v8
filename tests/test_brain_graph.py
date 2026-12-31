@@ -312,5 +312,32 @@ class Graph(unittest.TestCase):
         self.assertEqual(ask("brain_find", query='{"kind": "Task"}')["advise"], c.ADVISE_LINE)
 
 
+    def test_owner_wins_over_a_newer_other_area_value_and_keeps_its_provenance(self):
+        rid = f"{P}/Task:fixture"
+        other = {"id": rid, "kind": "Task", "ws": P, "key": "fixture", "source": "todoist:personal",
+                 "source_version": "2026-12-29", "status": "Done"}
+        owner = {**other, "source": "jira:project LOS8", "source_version": "2026-12-20", "status": "To Do"}
+        combined = graph._Graph([(c.AREA_V7, {rid: other}, {}), (c.AREA_V8, {rid: owner}, {})], [])
+        self.assertEqual((combined.records[rid]["status"], combined.records[rid]["source"],
+                          combined.records[rid]["source_version"]), ("To Do", "jira:project LOS8", "2026-12-20"))
+        self.assertEqual(combined.records[rid]["conflicts"], [
+            {"field": "status", "value": "Done", "source": "todoist:personal", "date": "2026-12-29"}
+        ])
+
+    def test_equal_owner_uses_newer_date_and_missing_dates_keep_v8_fallback(self):
+        base = {"kind": "Decision", "ws": P, "key": "fixture", "status": "old"}
+        newer = c.merge_versions(
+            {**base, "source": "notion:first", "source_version": "2026-12-20"},
+            {**base, "source": "notion:second", "source_version": "2026-12-29", "status": "new"},
+        )
+        self.assertEqual((newer["status"], newer["source"], newer["source_version"]),
+                         ("new", "notion:second", "2026-12-29"))
+        fallback = c.merge_versions(
+            {**base, "source": "fixture:v7", "status": "V7"},
+            {**base, "source": "fixture:v8", "status": "V8"},
+        )
+        self.assertEqual((fallback["status"], fallback["source"]), ("V8", "fixture:v8"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -13,7 +13,12 @@ def load():
     if data.get("version") != 1:
         raise ValueError("unsupported_gateway_ops_source")
     data["operations"] += json.loads(ADDED.read_text())["operations"]
-    return data
+    try:
+        from lifeos.platform import write_keys  # previews and single-use keys on the task and calendar writes
+
+        return write_keys.install(data)
+    except ImportError:  # a release of lifeos/buzz alone has no writes to guard
+        return data
 
 
 def bind_read(handlers, source=None):

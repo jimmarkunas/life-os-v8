@@ -915,6 +915,7 @@ class Connector(unittest.TestCase):
         self.assertEqual(agents.read(agents.task_path("task-1"))["state"], "stopped")
 
     HEAD, MERGE = "a" * 40, "b" * 40
+    listed = {"code": "ticket_one_owner", "provenance": {"source": "jira", "query": "ticket_check"}}, ""
 
     def built(self, said=f"[built 7 {'a' * 12}]", **pr):
         """VSC-CX1 ends build-1 with a pull request; ORCA-CC1 and VSC-CC2 are open. -> the pull request GitHub shows, to change in a test."""
@@ -927,14 +928,18 @@ class Connector(unittest.TestCase):
                    "statusCheckRollup": [{"conclusion": "SUCCESS"}], **pr}
         github = mock.patch.object(agents, "github", lambda verb, *_: [self.pr] if verb == "list" else self.pr)
         self.jira, self.passes, self.runs = {f"LOS8-{n}": {"status": "In Progress"} for n in (1, 2, 9)}, {"LOS8-1", "LOS8-2", "LOS8-9"}, (True, "it runs")
-        for patch in (github, mock.patch.object(agents, "edge", self.edge), mock.patch.object(agents, "running", lambda *_: self.runs)):
+        for patch in (github, mock.patch.object(agents, "edge", self.edge), mock.patch.object(agents, "running", lambda *_: self.runs),
+                      mock.patch.object(agents, "CHECKED_FROM", 1)):
             patch.start()
             self.addCleanup(patch.stop)
         self.send("build-1")
         self.ends("build-1", "A", f"Built.\n{said}")
 
-    def edge(self, operation, ticket, **asked):
-        """The Edge Gateway's answers in its own form, from self.jira and self.passes."""
+    def edge(self, operation, ticket="", proposed="", **asked):
+        """The Edge Gateway's answers in its own form, from self.jira, self.passes and self.listed."""
+        if proposed:
+            self.assertIn(json.loads(proposed)["parent"], self.jira)
+            return self.listed
         if operation == "agent_dispatch":
             self.assertEqual(asked["mode"], "check")  # the connector never sends anything this way
             return ({"state": "checked", "ticket": ticket}, "") if ticket in self.passes else ({}, "ticket_check_failed")
@@ -1130,6 +1135,29 @@ class Connector(unittest.TestCase):
                  mock.patch.object(agents, "github_field", lambda _, field: fields.get(field)), mock.patch.object(agents, "ran", return_value=answer):
                 self.assertIs(agents.running({"files": [{"path": path}], "changedFiles": 1}, revision)[0], want)
         self.assertIsNone(agents.running({"files": [{"path": "smoke/app.py"}], "changedFiles": 2}, revision)[0])
+
+    def test_a_ticket_whose_approval_was_not_really_looked_at_is_held(self):
+        good = self.listed[0]
+        for listed, word in (({**good, "code": "ticket_no_inventory"}, "ticket_no_inventory"), ({**good, "code": "ticket_no_parent"}, "ticket_no_parent"),
+                             ({"code": good["code"]}, "ticket_one_owner"), ({}, "source_unavailable")):
+            with self.subTest(word=word):
+                self.setUp()
+                self.listed = listed, "" if listed else word
+                self.built()
+                self.says_why("held: ", "approval of LOS8-1 was looked at", word)
+                self.assertEqual((self.tasks(), len(agents.due())), ({}, 1))
+                self.listed = good, ""
+                agents.advance()
+                self.assertEqual(len(self.tasks()), 1)  # goes on once the whole list is read
+
+    def test_a_ticket_older_than_the_approval_check_is_held(self):
+        with mock.patch.object(agents, "edge", side_effect=AssertionError("asked")):
+            self.assertIn("older than the approval check", agents.not_ready("LOS8-40", "vsc-cc1"))
+        self.built()
+        self.jira["LOS8-41"] = {"status": "In Progress"}
+        self.passes.add("LOS8-41")
+        with mock.patch.object(agents, "CHECKED_FROM", 41):
+            self.assertEqual(agents.not_ready("LOS8-41", "vsc-cc1"), "")
 
     def test_the_edge_gateway_is_asked_over_the_configured_bridge_and_a_refusal_is_no_answer(self):
         def says(**said):

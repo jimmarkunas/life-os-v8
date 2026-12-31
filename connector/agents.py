@@ -83,6 +83,7 @@ VERDICT = re.compile(r"\[verdict ([0-9]+) ([0-9a-f]{12}) (clean|problems|held)\]
 BUILT = re.compile(r"\[built ([0-9]+) ([0-9a-f]{12})[0-9a-f]*\]")
 CLOSED = re.compile(r"\[ticket ([A-Z][A-Z0-9]{1,9}-[0-9]{1,6}) ([A-Za-z][A-Za-z ]{1,30})\]")
 NEXT = re.compile(r"\[next (" + DELIVERED + r"[0-9]{1,6})\]")
+CHECKED_FROM = 41  # LOS8-41 is the first ticket made after Dec 25 2026, 1 PM CT; the Edge Gateway never looks for Jim's approval on an older one
 RELEASED = ("Agent Go", "In Progress")  # as the Edge Gateway's own dispatch check
 FRESH = 300  # seconds an answer about Jira counts as read now
 ON_MAC = {"connector/agents.py": "v8_agents.py", "connector/start-agent": "start-agent", "connector/install-connector": "install-connector"}  # -> ~/.lifeos/bin
@@ -1293,6 +1294,8 @@ def not_ready(key, agent):
     which looks for Jim's quoted approval. All read again each time: a yes that was taken back does not count."""
     if not key.startswith(DELIVERED):
         return f"{key} is not a {DELIVERED[:-1]} ticket"
+    if int(key[len(DELIVERED):]) < CHECKED_FROM:
+        return f"{key} is older than the approval check, so nothing shows that Jim approved it; the coordinator must hand on its next step"
     seen, why = ticket_now(key)
     if why:
         return why
@@ -1303,7 +1306,15 @@ def not_ready(key, agent):
         if why or blocker["status"] != "Done":
             return why or f"{key} waits for {other}, which is {blocker['status']}"
     said, why = edge("agent_dispatch", agent=agent, ticket=key, idempotency_key=f"check-{key}", mode="check", text="Check only.")
-    return "" if (said.get("state"), said.get("ticket")) == ("checked", key) else f"the ticket check did not pass {key} ({why or 'no clear answer'})"
+    if (said.get("state"), said.get("ticket")) != ("checked", key):
+        return f"the ticket check did not pass {key} ({why or 'no clear answer'})"
+    # It also passes a ticket when it could not read Jira's whole list or did not find the ticket there. So ask about a sub-task that nobody
+    # makes: only with the whole list read, and this ticket open in it, is the answer that a sub-task needs two agents.
+    said, why = edge("jira_ticket", proposed=json.dumps({"type": "Sub-task", "summary": "connector list probe", "parent": key}))
+    source = said.get("provenance") or {}
+    if (said.get("code"), source.get("source"), source.get("query")) != ("ticket_one_owner", "jira", "ticket_check"):
+        return f"nothing shows that the approval of {key} was looked at ({why or said.get('code') or 'no clear answer'})"
+    return ""
 
 
 def running(pr, revision):

@@ -256,6 +256,8 @@ MAX_DEPTH, MAX_ROWS = 5, 100
 # not counted: TIMEOUT, never a part of the answer.
 # "not_recorded" names what the graph cannot know for these rows ("3 of 9 have no due date", "no company for 4 people").
 
+# brain_map "sources": one entry for each row of the source list the caller may know of, or "unknown": {"row", "ws", "use", "state",
+#            "reason"?, "last_read", "last_good_read"}; the states are explained in states.py, an excluded row has no dates
 # brain_search answer: {"status": "ok" | "empty" | "partial", "passages": [PASSAGE], "could_not_read": [source], "as_of"}
 # PASSAGE = {"ref", "source", "ws", "title", "heading", "text" (the whole section, at most 2,500 characters), "more": bool,
 #            "edited", "score" (0 to 1, by meaning), "checked"?: {"note", "refs": [{"ref", "title"}]}}  <- it names an

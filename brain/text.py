@@ -30,7 +30,7 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 
-from brain import graph, load, sources
+from brain import graph, load, sources, states
 from brain.contract import WORKSPACES, Refused
 
 V7_WS = "Personal"  # V7's section file has no workspace column; what V8 does not own there is what V7 gives Personal
@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS passage (id INTEGER PRIMARY KEY, ref TEXT, ws TEXT, t
   edited TEXT, vector BLOB, section INTEGER, part INTEGER);
 CREATE INDEX IF NOT EXISTS passage_ref ON passage (ref);
 CREATE TABLE IF NOT EXISTS above (ref TEXT PRIMARY KEY, chain TEXT);
+CREATE TABLE IF NOT EXISTS row (n INTEGER PRIMARY KEY, ref TEXT, ws TEXT, use TEXT, state TEXT, reason TEXT, at TEXT, good TEXT);
 DROP TABLE IF EXISTS clear;
 """
 
@@ -714,7 +715,7 @@ def index(host):
     spaces = {w.casefold(): w for w in WORKSPACES}
     rows = [{"ref": _norm(r["ref"]), "what": r["what"], "use": r["use"], "ws": spaces.get(r["workspace"].strip().casefold(), "")}
             for r in table]  # fmt: skip
-    listed, failed, held = {r["ref"]: (r["ws"], r["use"]) for r in rows}, {}, set()
+    listed, failed, held, broke = {r["ref"]: (r["ws"], r["use"]) for r in rows}, {}, set(), set()
     try:
         with _v7db(host) as v7:
             parents = _parents(v7)
@@ -728,7 +729,8 @@ def index(host):
             db.executemany("INSERT OR REPLACE INTO listed VALUES (?, ?, ?, ?)", [(r["ref"], r["ws"], r["use"], r["what"]) for r in rows])
             db.executemany("INSERT OR REPLACE INTO above VALUES (?, ?)", [(r, json.dumps(c)) for r, c in fresh.items()])
             db.execute("DELETE FROM above WHERE ref NOT IN (SELECT ref FROM listed)")
-        blocked = _blocked(listed, *_chains(db))  # by the last chain read of each, this time's or an older one
+        chains, lost = _chains(db)
+        blocked = _blocked(listed, chains, lost)  # by the last chain read of each, this time's or an older one
         for n, row in enumerate(rows, 1):
             space = row["ws"] and sources.workspace(None, row["what"], default=row["ws"])
             if row["ref"] in unread:
@@ -742,6 +744,7 @@ def index(host):
                 kind = failure(error)  # "notion" says nothing true of a file or a ticket that failed
                 other = {"drive": "drive", "jira": "jira"}.get(row["ref"].partition(":")[0]) if kind == "notion" else None
                 failed.setdefault(n, (n, other or kind, space))
+                broke.add(n)
                 why |= set() if other else {kind}
                 held |= {r for (r,) in db.execute("SELECT ref FROM doc WHERE src = ?", (row["ref"],))}
         kids = {r: json.loads(k or "[]") for r, k in db.execute("SELECT ref, kids FROM doc")}
@@ -750,9 +753,46 @@ def index(host):
         with db:
             db.executemany("DELETE FROM passage WHERE ref = ?", [(r,) for r in gone])
             db.executemany("DELETE FROM doc WHERE ref = ?", [(r,) for r in gone])
+            _keep_states(db, rows, blocked, lost, failed, broke)
     named = next((k for k in ("rate_limited", "database", "notion", "source_list") if k in why), None)
     return {"status": "partial" if failed else "ok", "documents": len(held - set(gone)), "removed": len(gone),
             "could_not_read": list(failed.values()), "as_of": _now(), **({"failure": named} if named else {})}  # fmt: skip
+
+
+def _keep_states(db, rows, blocked, lost, failed, broke):
+    """How the read of each row of the list ended, for states.py: `failed` by row number, `broke` those whose read stopped,
+    `lost` the pages whose place in Notion is not known. Rows that the refresh loads have no state here."""
+    now, good = _now(), dict(db.execute("SELECT ref, good FROM row"))
+    holds = {src for (src,) in db.execute("SELECT DISTINCT doc.src FROM doc JOIN passage ON passage.ref = doc.ref")}
+    out = []
+    for n, row in enumerate(rows, 1):
+        ref = row["ref"]
+        if row["use"] == "out":
+            state = "excluded", "marked_out"
+        elif row["use"] != "text":
+            state = None, None
+        elif ref in lost:
+            state = "unavailable", "place_unknown"
+        elif ref in blocked:
+            state = "excluded", "below_an_excluded_page"
+        elif not row["ws"]:
+            state = "unavailable", "workspace_unknown"
+        elif n in failed:
+            state = "unavailable" if n in broke else "partial", failed[n][1]
+        else:
+            state = ("readable", None) if ref in holds else ("empty", "no_text")
+        entry = states.kept(*state, now, {"good": good.get(ref)})
+        space = row["ws"] and sources.workspace(None, row["what"], default=row["ws"])
+        out.append((n, ref, space, row["use"], *(entry[k] for k in ("state", "reason", "at", "good"))))
+    db.execute("DELETE FROM row")
+    db.executemany("INSERT INTO row VALUES (?, ?, ?, ?, ?, ?, ?, ?)", out)
+
+
+def source_rows(host, caller):
+    """-> (the state of each row the caller may know of, {row number: number shown}); see states.rows."""
+    held = host.scope(caller)
+    with _own(host) as db:
+        return states.rows(db, held)
 
 
 def failed_rows(host, caller, index):

@@ -39,7 +39,7 @@ def person(key, name, **more):
 
 
 AREA = [person("pat", "Pat Sample"), person("c1", "Cy Twin"), person("c2", "Cy Twin"), person("h", "No Body", suppressed=True),
-        *({"p": {"kind": "Commitment", "ws": "Personal", "key": f"{n:016d}", "source": c.SOURCE, "status": "open"}} for n in (1, 20))]  # fmt: skip
+        *({"p": {"kind": "Commitment", "ws": "Personal", "key": f"{n:016d}", "source": c.SOURCE, "status": "open"}} for n in (1, 20, 22))]  # fmt: skip
 
 
 class Store:
@@ -88,6 +88,24 @@ class Owes(unittest.TestCase):
         self.assertEqual(len(load._checked(build.records, Counter())), len(build.records))
         self.assertEqual(len(load._merge({"x": (build.records, build.links)})[1]), 1)
         self.assertEqual(len(built(None, Store()).links), 3)  # print-only: the most there can be
+
+    def test_a_sentence_of_any_source_links_in_its_own_direction_and_one_that_is_gone_is_no_longer_open(self):
+        rows = [
+            thread(1, "Jim owes Pat Sample the draft", "jim", TODO, "2027-01-04T12:00:00Z", "source"),
+            thread(2, "Pat Sample owes Jim a review", refs=TODO),  # no date
+            thread(3, "Pat Sample owes Jim a review", "jim", TODO),  # the store says the other direction
+            thread(4, "Jim owes Pat a call", "jim", TODO),  # a first name only
+            thread(5, "Ask if Jim owes Pat Sample a call", "jim", TODO),
+            thread(6, "Jim owes Pat Sample a call", "ambiguous", TODO),
+        ]
+        build, ident = built(Both(), Store(rows)), "Personal/Commitment:{:016d}".format
+        links = {(e["src"], e["dst"]): e for e in build.links.values()}
+        self.assertEqual(set(links), {(ident(1), "Personal/Person:pat"), ("Personal/Person:pat", ident(2))})
+        for link in links.values():
+            self.assertEqual((link["source"], link["source_version"], link["basis"]), (c.SOURCE, "2026-12-20", "inferred"))
+            load.check_link(link, build.records)
+        self.assertNotIn("due", build.records[ident(2)])
+        self.assertEqual([build.records[ident(n)]["status"] for n in (1, 20, 22)], ["open", "closed", "withdrawn"])
 
     def test_a_store_that_is_old_silent_or_shut_keeps_the_last_links_and_the_switch_hides_them(self):
         v7 = Both()

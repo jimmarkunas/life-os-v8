@@ -157,10 +157,10 @@ class _Build:
         self.records[rid] = {**self.records.get(rid, {}), **rec}
         return rid
 
-    def link(self, kind, src, dst, basis="confirmed"):
+    def link(self, kind, src, dst, basis="confirmed", version=None):
         ws = src.split("/", 1)[0]
         link = {"type": kind, "src": src, "dst": dst, "ws": ws, "true_from": "unknown", "true_until": "unknown",
-                "seen_on": self.day, "source": self.label, "source_version": self.day, "basis": basis,
+                "seen_on": self.day, "source": self.label, "source_version": version or self.day, "basis": basis,
                 "confidence": "high" if basis == "confirmed" else "medium", "suppressed": False}  # fmt: skip
         self.links[self.v7.gw.link_id(link)] = link
 

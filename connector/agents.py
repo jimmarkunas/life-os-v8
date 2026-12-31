@@ -1289,6 +1289,16 @@ def ticket_now(key):
     return seen, ""
 
 
+def under(parent):
+    """What the Edge Gateway's ticket check says to a sub-task, which nobody makes, under this ticket. -> its code and "", or "" and why there is none.
+    ticket_one_owner: the whole list was read and the parent is an open task, sub-task or bug in it. ticket_no_parent: it is an epic, closed or not there."""
+    said, why = edge("jira_ticket", proposed=json.dumps({"type": "Sub-task", "summary": "connector list probe zq7", "parent": parent}))
+    source = said.get("provenance") or {}
+    if (source.get("source"), source.get("query")) != ("jira", "ticket_check"):
+        return "", why or "no clear answer"
+    return str(said.get("code")), ""
+
+
 def not_ready(key, agent):
     """Why no work may start on this ticket now, or "". Released, nothing open that blocks it, and through the Edge Gateway's own ticket check,
     which looks for Jim's quoted approval. All read again each time: a yes that was taken back does not count."""
@@ -1308,12 +1318,15 @@ def not_ready(key, agent):
     said, why = edge("agent_dispatch", agent=agent, ticket=key, idempotency_key=f"check-{key}", mode="check", text="Check only.")
     if (said.get("state"), said.get("ticket")) != ("checked", key):
         return f"the ticket check did not pass {key} ({why or 'no clear answer'})"
-    # It also passes a ticket when it could not read Jira's whole list or did not find the ticket there. So ask about a sub-task that nobody
-    # makes: only with the whole list read, and this ticket open in it, is the answer that a sub-task needs two agents.
-    said, why = edge("jira_ticket", proposed=json.dumps({"type": "Sub-task", "summary": "connector list probe", "parent": key}))
-    source = said.get("provenance") or {}
-    if (said.get("code"), source.get("source"), source.get("query")) != ("ticket_one_owner", "jira", "ticket_check"):
-        return f"nothing shows that the approval of {key} was looked at ({why or said.get('code') or 'no clear answer'})"
+    # It also passes a ticket when it could not read Jira's whole list or did not find the ticket there, and it asks no approval of a sub-task.
+    code, why = under(key)
+    if code != "ticket_one_owner":
+        return f"nothing shows that the approval of {key} was looked at ({why or code})"
+    code, why = under(seen.get("parent"))
+    if code == "ticket_one_owner":
+        return f"{key} is a sub-task, and the ticket check asks no approval of one; the coordinator must hand on its next step"
+    if code != "ticket_no_parent":
+        return f"nothing shows whether {key} is a sub-task ({why or code})"
     return ""
 
 

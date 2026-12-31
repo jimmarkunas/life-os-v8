@@ -938,15 +938,16 @@ class Connector(unittest.TestCase):
     def edge(self, operation, ticket="", proposed="", **asked):
         """The Edge Gateway's answers in its own form, from self.jira, self.passes and self.listed."""
         if proposed:
-            self.assertIn(json.loads(proposed)["parent"], self.jira)
-            return self.listed
+            if json.loads(proposed)["parent"] in self.jira:
+                return self.listed
+            return {**self.listed[0], "code": "ticket_no_parent"}, ""  # an epic
         if operation == "agent_dispatch":
             self.assertEqual(asked["mode"], "check")  # the connector never sends anything this way
             return ({"state": "checked", "ticket": ticket}, "") if ticket in self.passes else ({}, "ticket_check_failed")
         if ticket not in self.jira:
             return {}, "source_unavailable"
         now = agents.datetime.datetime.now(agents.zoneinfo.ZoneInfo("America/Chicago")).strftime("%b %d %Y, %I:%M %p CT")
-        return {"key": ticket, "blocked_by": [], "provenance": {"source": "jira", "key": ticket, "fetched_at": now}, **self.jira[ticket]}, ""
+        return {"key": ticket, "blocked_by": [], "parent": "LOS8-30", "provenance": {"source": "jira", "key": ticket, "fetched_at": now}, **self.jira[ticket]}, ""
 
     def merged(self):
         """Up to the proof, which ORCA-CC1 has."""
@@ -1139,7 +1140,7 @@ class Connector(unittest.TestCase):
     def test_a_ticket_whose_approval_was_not_really_looked_at_is_held(self):
         good = self.listed[0]
         for listed, word in (({**good, "code": "ticket_no_inventory"}, "ticket_no_inventory"), ({**good, "code": "ticket_no_parent"}, "ticket_no_parent"),
-                             ({"code": good["code"]}, "ticket_one_owner"), ({}, "source_unavailable")):
+                             ({"code": good["code"]}, "no clear answer"), ({}, "source_unavailable")):
             with self.subTest(word=word):
                 self.setUp()
                 self.listed = listed, "" if listed else word
@@ -1149,6 +1150,17 @@ class Connector(unittest.TestCase):
                 self.listed = good, ""
                 agents.advance()
                 self.assertEqual(len(self.tasks()), 1)  # goes on once the whole list is read
+
+    def test_a_sub_task_is_held_because_nobody_checks_its_approval(self):
+        with mock.patch.object(agents, "reviewers", return_value=[]):
+            self.built()
+        self.jira["LOS8-1"]["parent"] = "LOS8-2"  # a task, not an epic
+        agents.advance()
+        self.says_why("held: ", "LOS8-1 is a sub-task")
+        self.assertEqual((self.tasks(), len(agents.due())), ({}, 1))
+        said = self.edge
+        with mock.patch.object(agents, "edge", lambda what, **asked: ({}, "late") if "LOS8-2" in asked.get("proposed", "") else said(what, **asked)):
+            self.assertIn("nothing shows whether LOS8-1 is a sub-task (late)", agents.not_ready("LOS8-1", "vsc-cx1"))
 
     def test_a_ticket_older_than_the_approval_check_is_held(self):
         with mock.patch.object(agents, "edge", side_effect=AssertionError("asked")):

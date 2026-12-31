@@ -76,6 +76,8 @@ def _clean(props):
     """Only what is known: V7 writes "unknown" for a gap, and a list as text with commas."""
     row = {}
     for name, value in props.items():
+        if name == "conflicts":
+            value = c.decode_conflicts(value)
         if name in LISTS:
             items = value if isinstance(value, (list, tuple)) else re.split(r"[,;]", str(value or ""))
             value = [str(i).strip() for i in items if str(i).strip().lower() not in ("", "unknown")]
@@ -134,14 +136,14 @@ def _namesakes(companies):
 
 
 class _Graph:
-    """The caller's workspaces, both areas made one: a record held twice keeps all its fields, and V8's value wins."""
+    """The caller's workspaces, both areas made one: matching records merge by owner and date; V8 breaks ties."""
 
     def __init__(self, parts, missing):
         self.records, self.links, self.near, self.missing = {}, {}, {}, missing
         for _, records, links in parts:  # V7's area first, so V8's goes on top
             for mine, theirs in ((self.records, records), (self.links, links)):
                 for key, row in theirs.items():
-                    mine[key] = {**mine.get(key, {}), **row}
+                    mine[key] = c.merge_versions(mine[key], row) if key in mine else row
         self.kinds = {kind: [] for kind in c.KINDS}
         self.records = {i: r for i, r in self.records.items() if r["kind"] != "Person" or r.get("name")}  # see people.py
         for record in self.records.values():
@@ -715,7 +717,7 @@ def brain_map(host, caller):
         "the rule and its exceptions, the state and date when the source has them. When a link's basis is inferred, say "
         "so and never state it as a fact. A promise can also be an open ticket that someone is waiting on. An open task "
         "is progress on a goal only when it serves the goal's stated focus. For proof, say what he himself did and name "
-        "the source that shows it.",
+        "the source that shows it. If the same record has conflicting source values, show both values with source and date.",
         "workspaces": sorted(scope),
         "kinds": {kind: _kind(records, kind) for kind, records in graph.kinds.items()},
         "links": {

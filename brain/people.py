@@ -70,9 +70,13 @@ def _title(title, company):
 
 
 def held(driver, v7):
+    return names(driver._run(v7.gw.READ_AREA_NODES, {"ns": AREA_V7}))
+
+
+def names(rows):
     """{name or other name: ids} of the people V7's area shows in Personal."""
     out = {}
-    for row in driver._run(v7.gw.READ_AREA_NODES, {"ns": AREA_V7}):
+    for row in rows:
         p = row["p"]
         if (p.get("kind"), p.get("ws")) == ("Person", "Personal") and not p.get("suppressed"):
             for name in (p.get("name"), *str(p.get("alias") or "").split(";")):

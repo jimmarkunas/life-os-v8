@@ -45,7 +45,7 @@ class Server(unittest.TestCase):
         adapter.Client = Client
         platform = mock.MagicMock()
         platform.limits = types.SimpleNamespace(
-            NOTION_GAP_SECONDS=0.4, NOTION_CALLS_TO_SPEED_UP=100, NOTION_RATE_SLOWDOWN=2.0
+            NOTION_GAP_SECONDS=0.4, NOTION_GAP_MAX_SECONDS=3.2, NOTION_RATE_SLOWDOWN=2.0
         )
         modules = {f"lifeos{name}": mock.MagicMock() for name in ("", ".platform", ".platform.clock", ".platform.gate", ".platform.graph", ".platform.notion")}
         modules["lifeos.platform"] = platform
@@ -60,6 +60,30 @@ class Server(unittest.TestCase):
         self.assertEqual(len(request_clients), 3)
         self.assertGreater(peak[0], 1)
         self.assertTrue(all(b - a >= 0.39 for a, b in zip(started, started[1:])), started)
+
+        # a limit slows every client once, 20 good calls undo it, and the client that met it does not bring it back
+        client, limited = reader._notion, [True]
+        reader._pace_notion = lambda box: None
+
+        def call(*_args):
+            if limited.pop() if limited else False:
+                client._client._gap *= 2
+                raise RuntimeError("NOTION_RATE_LIMITED")
+            return {}
+
+        client.call = call
+        timed = server.text.Timed(types.SimpleNamespace(notion=reader.notion, notion_pace=reader.notion_pace))
+        timed.spent = {"page": 1.0}
+        with self.assertRaises(RuntimeError):
+            timed.notion("pages/a")
+        with mock.patch.object(server, "_WAITING") as waiting:
+            server._log(object(), "brain_read", {}, {"ref": None, "status": "ok"}, "ok", time.monotonic(), timed)
+        line = json.loads(waiting.put_nowait.call_args[0][0][1])
+        self.assertEqual((line["notion"], line["notion_gap_ms"], line["notion_limits"]), (1, [400, 800], 1))
+        for _ in range(20):
+            reader.notion("pages/a")
+        reader._heed(client)
+        self.assertEqual(reader.notion_pace(), (0.4, 1))
 
     def test_a_long_answer_says_it_is_cut(self):
         whole = {"status": "ok", "rows": [{"name": "x" * 900}] * 100, "total": 100}
@@ -83,8 +107,9 @@ class Server(unittest.TestCase):
                 raise got
             return got
 
-        with mock.patch.object(server.text, "index", side_effect=index):
+        with mock.patch.object(server.text, "index", side_effect=index), mock.patch.object(server.text, "_recent", side_effect=OSError) as ahead:
             server._index(host, state)
+        self.assertEqual(ahead.call_args_list, [mock.call(host, frozenset(server.WORKSPACES))] * len(hooks))  # and its failure stops nothing
         self.assertEqual(seen[1:3], ["rate_limited", "database"])
         self.assertEqual(waits, [300, 900, 3600, 3600, 3600, 2400, 3600, 14400, 14400])
         self.assertEqual(hooks[:2], [0, 14400])
@@ -118,6 +143,34 @@ class Server(unittest.TestCase):
                              ("ask_sources", {"_client": "unknown"}), ("ask_sources", {"_client": "holder", "out": long})):  # fmt: skip
                 self.assertIs(ask(op, args, {}), args.get("out", old))
             self.assertIs(host.pointing(lambda *_: old, {})("ask_sources", {"_client": "holder"}, {}), old)  # no brain running
+
+    def test_questions_go_to_the_model_in_one_call_and_come_back_in_order(self):
+        path = pathlib.Path(__file__).parents[1] / "gateway/files/lifeos/platform/brain_host.py"
+        spec = importlib.util.spec_from_file_location("made_up_embedding_host", path)
+        module, names = importlib.util.module_from_spec(spec), ("", ".platform", ".platform.clock", ".platform.gate", ".platform.graph")
+        names += (".platform.notion", ".platform.notion.notion_adapter")
+        with mock.patch.dict(sys.modules, {f"lifeos{n}": mock.MagicMock() for n in names}):
+            with mock.patch.object(pathlib.Path, "read_text", return_value='{"operations": []}'):
+                spec.loader.exec_module(module)
+        waiting, calls = [0], []
+        module.graph_connected = types.SimpleNamespace(_TURN=threading.Condition(), _QUESTIONS=waiting, MODEL="made-up", DIMENSIONS=2)
+        rows = [{"index": 1, "embedding": [3, 4]}, {"index": 0, "embedding": [1, 2]}]
+
+        def call(path, body):
+            calls.append((path, body, waiting[0]))
+            return {"data": rows}
+
+        host = object.__new__(module.Host)
+        host._embed = types.SimpleNamespace(_call=call)
+        self.assertEqual(host.embed_questions(["kite", "sail"]), [[1.0, 2.0], [3.0, 4.0]])
+        sent = {"model": "made-up", "input": ["search_query: kite", "search_query: sail"]}
+        self.assertEqual(calls, [("/v1/embeddings", sent, 1)])  # documents wait meanwhile
+        self.assertEqual(host.embed_memories(["kite", "sail"]), [[1.0, 2.0], [3.0, 4.0]])
+        self.assertEqual(calls[1][1]["input"], ["search_document: kite", "search_document: sail"])
+        rows.pop()
+        with self.assertRaises(ValueError):
+            host.embed_questions(["kite", "sail"])
+        self.assertEqual(waiting, [0])
 
     def test_memory_history_never_returns_a_revoked_version(self):
         path = pathlib.Path(__file__).parents[1] / "gateway/files/lifeos/platform/brain_host.py"
@@ -290,6 +343,16 @@ class Lookups(unittest.TestCase):
         finally:
             server._WAITING.join()  # the line is written by its own thread
 
+    def test_brain_map_never_hints_at_a_failure_in_a_workspace_the_caller_cannot_see(self):
+        def seen(**index):
+            with mock.patch.object(server.text, "failed_rows", return_value={}):
+                return server.run("brain_map", {"_client": "claude"}, {"host": self.host, "index": {"as_of": "now", **index}})["text_index"]
+        nothing_failed, elsewhere_failed = seen(status="ok"), seen(status="partial", failure="drive")
+        self.assertEqual(nothing_failed, {"status": "ok", "as_of": "now"})
+        self.assertEqual(elsewhere_failed, nothing_failed)
+        whole = {"status": "SOURCE_UNAVAILABLE", "failure": "drive"}  # the whole refresh failed: everyone reads why
+        self.assertEqual(seen(**whole), {"as_of": "now", **whole})
+
     def lines(self):
         return [json.loads(x) for x in self.path.read_text().splitlines()]
 
@@ -369,6 +432,21 @@ class Lookups(unittest.TestCase):
             hold.set()
             server._WAITING.join()
         self.assertLessEqual(written.call_count, server.LOG_QUEUE + 1)
+
+    def test_search_log_keeps_numeric_stage_times_without_the_question(self):
+        def search(timed, caller, question, workspace=None, limit=None):
+            timed.stage("question embedding")
+            timed.stage(None)
+            timed.stage("memory vectors")
+            timed.stage(None)
+            return {"status": "ok", "passages": []}
+
+        with mock.patch.object(server.text, "brain_search", side_effect=search):
+            self.call("brain_search", question="Synthetic private query")
+        line = self.lines()[-1]
+        self.assertIn("memory vectors", line["stages"])
+        self.assertTrue(all(type(value) is int for value in line["stages"].values()))
+        self.assertNotIn("Synthetic private query", json.dumps(line))
 
     def test_only_jims_chat_reads_the_log_newest_first(self):
         self.call("brain_map", "codex")

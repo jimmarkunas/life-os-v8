@@ -100,6 +100,18 @@ class Connector(unittest.TestCase):
         self.assertEqual(agents.reply("task-1")[0], "answered vsc-cx1 task-1\nResult A.")
         self.assertEqual(agents.reply("task-2")[0], "answered vsc-cx1 task-2\nResult B.")
 
+    def test_a_mark_behind_the_last_sentence_ends_the_task_and_says_so(self):
+        self.event("SessionStart")
+        self.send("task-1")
+        agents.take("task-1", "A")
+        for said in ("I will end with [done task-1]", "> It works. [done task-1]", "It works. `So. [done task-1]", "It works. [done task-1]\nNow the tests."):
+            self.event("Stop", last_assistant_message=said)
+            self.assertEqual(agents.read(agents.task_path("task-1"))["state"], "taken", said)
+        self.event("Stop", last_assistant_message="PASS.\nInstalled `v8_agents.py`; see comment 20288. [done task-1]")  # VSC-CX1, Dec 31
+        said = agents.reply("task-1")[0]
+        self.assertTrue(said.startswith("answered vsc-cx1 task-1\nPASS.\nInstalled `v8_agents.py`; see comment 20288.\n"), said)
+        self.assertIn("not on a line of its own", said)
+
     def test_an_old_or_repeated_task_never_runs(self):
         self.event("SessionStart")
         self.send("task-1")
@@ -913,6 +925,282 @@ class Connector(unittest.TestCase):
         self.assertEqual(agents.read(agents.task_path("task-1")), old)  # nothing is written without the lock
         agents.gateway("v1 reply vsc-cx1 task-1", "")
         self.assertEqual(agents.read(agents.task_path("task-1"))["state"], "stopped")
+
+    HEAD, MERGE = "a" * 40, "b" * 40
+    listed = {"code": "ticket_one_owner", "provenance": {"source": "jira", "query": "ticket_check"}}, ""
+
+    def built(self, said=f"[built 7 {'a' * 12}]", **pr):
+        """VSC-CX1 ends build-1 with a pull request; ORCA-CC1 and VSC-CC2 are open. -> the pull request GitHub shows, to change in a test."""
+        self.event("SessionStart")
+        for name, session in (("orca-cc1", "R"), ("vsc-cc2", "S")):
+            agents.write(agents.STATE / "windows" / f"{name}.json", {"name": name, "kind": "claude", "session": session, "pid": 5, "began": "then"})
+        now = agents.time.strftime("%Y-%m-%dT%H:%M:%SZ", agents.time.gmtime(agents.time.time() + 1))
+        self.pr = {"number": 7, "title": "LOS8-1 x", "state": "OPEN", "isDraft": False, "isCrossRepository": False, "headRefName": "LOS8-1/x",
+                   "headRefOid": self.HEAD, "mergeCommit": None, "commits": [{"committedDate": now, "authors": [{"name": "VSC-CX1"}]}],
+                   "statusCheckRollup": [{"conclusion": "SUCCESS"}], **pr}
+        github = mock.patch.object(agents, "github", lambda verb, *_: [self.pr] if verb == "list" else self.pr)
+        self.jira, self.passes, self.runs = {f"LOS8-{n}": {"status": "In Progress"} for n in (1, 2, 9, 30)}, {"LOS8-1", "LOS8-2", "LOS8-9"}, (True, "it runs")
+        for patch in (github, mock.patch.object(agents, "edge", self.edge), mock.patch.object(agents, "running", lambda *_: self.runs)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.send("build-1")
+        self.ends("build-1", "A", f"Built.\n{said}")
+
+    def edge(self, operation, ticket="", proposed="", **asked):
+        """The Edge Gateway's answers in its own form, from self.jira, self.passes and self.listed."""
+        if proposed:
+            if json.loads(proposed)["parent"] in set(self.jira) - {"LOS8-30"}:
+                return self.listed
+            return {**self.listed[0], "code": "ticket_no_parent"}, ""  # an epic
+        if operation == "agent_dispatch":
+            self.assertEqual(asked["mode"], "check")  # the connector never sends anything this way
+            return ({"state": "checked", "ticket": ticket}, "") if ticket in self.passes else ({}, "ticket_check_failed")
+        if ticket not in self.jira:
+            return {}, "source_unavailable"
+        now = agents.datetime.datetime.now(agents.zoneinfo.ZoneInfo("America/Chicago")).strftime("%b %d %Y, %I:%M %p CT")
+        return {"key": ticket, "blocked_by": [], "parent": "LOS8-30", "type": "Task", "created": "2026-12-26T09:00:00.000-0600", "provenance": {"source": "jira", "key": ticket, "fetched_at": now}, **self.jira[ticket]}, ""
+
+    def merged(self):
+        """Up to the proof, which ORCA-CC1 has."""
+        self.built()
+        self.verdict("clean")
+        self.pr.update(state="MERGED", mergeCommit={"oid": self.MERGE})
+        self.ends("land-7-aaaaaaaaaaaa-1", "A", "Merged.")
+
+    def proved(self):
+        self.merged()
+        self.verdict("clean", "proof-7-bbbbbbbbbbbb-1", revision="b" * 12)
+
+    def says_why(self, *words):
+        for word in words:
+            self.assertIn(word, agents.reply("build-1")[0])
+
+    def ends(self, task, session, said):
+        self.assertTrue(agents.take(task, session), task)
+        self.event("Stop", session, last_assistant_message=f"{said}\n[done {task}]")
+        agents.advance()
+
+    def verdict(self, word, task="review-7-aaaaaaaaaaaa-1", session="R", number="7", revision="a" * 12):
+        self.ends(task, session, f"Line 3 is wrong.\n[verdict {number} {revision} {word}]")
+
+    def tasks(self):
+        return {path.stem: agents.read(path)["name"] for path in (agents.STATE / "tasks").glob("*.json") if path.stem != "build-1"}
+
+    def test_a_built_revision_goes_through_every_stage_once_and_only_on_evidence(self):
+        self.built()
+        agents.advance()  # a replay, or a restart in the middle
+        self.assertEqual(self.tasks(), {"review-7-aaaaaaaaaaaa-1": "orca-cc1"})
+        self.pr["statusCheckRollup"] = [{"status": "IN_PROGRESS", "conclusion": ""}]
+        self.verdict("clean")
+        self.assertEqual(len(self.tasks()), 1)  # no merge before the checks are green
+        self.pr["statusCheckRollup"] = [{"conclusion": "SUCCESS"}]
+        agents.advance()
+        self.assertEqual(self.tasks()["land-7-aaaaaaaaaaaa-1"], "vsc-cx1")
+        self.pr.update(state="MERGED", mergeCommit={"oid": self.MERGE})
+        self.ends("land-7-aaaaaaaaaaaa-1", "A", "Merged.")
+        self.verdict("clean", "proof-7-bbbbbbbbbbbb-1", revision="b" * 12)
+        self.jira["LOS8-1"]["status"] = "Done"
+        self.ends("close-7-bbbbbbbbbbbb-1", "A", "[ticket LOS8-1 Done]\n[next LOS8-9]")
+        agents.advance()
+        self.assertEqual((len(self.tasks()), agents.read(agents.task_path(f"next-7-{'b' * 12}"))["ticket"]), (5, "LOS8-9"))
+        self.ends(f"next-7-{'b' * 12}", "A", "Nothing to build.")
+        self.assertEqual((len(self.tasks()), agents.due()), (5, []))
+        self.assertIn("proof-7-bbbbbbbbbbbb-1 with ORCA-CC1", agents.reply("build-1")[0])
+
+    def test_defects_go_back_to_the_builder_and_a_second_failure_stops(self):
+        self.built()
+        self.verdict("problems")
+        fix = agents.read(agents.task_path("fix-7-aaaaaaaaaaaa-1"))
+        self.assertEqual((fix["name"], "Line 3 is wrong." in fix["text"]), ("vsc-cx1", True))
+        self.pr["headRefOid"] = "c" * 40
+        self.ends("fix-7-aaaaaaaaaaaa-1", "A", f"[built 7 {'c' * 12}]")
+        self.verdict("problems", "review-7-cccccccccccc-1", revision="c" * 12)
+        self.assertEqual((len(self.tasks()), agents.due()), (3, []))
+        self.assertIn("failed twice", agents.reply("build-1")[0])
+
+    def test_a_wrong_or_missing_verdict_revision_or_merge_stops(self):
+        for number, revision, word, change in (("8", "a" * 12, "clean", {}), ("7", "d" * 12, "clean", {}), ("7", "a" * 12, "fine", {}),
+                                               ("7", "a" * 12, "held", {}), ("7", "a" * 12, "clean", {"headRefOid": "d" * 40}),
+                                               ("7", "a" * 12, "clean", {"state": "CLOSED"})):
+            with self.subTest(number=number, revision=revision, word=word, change=change):
+                self.setUp()
+                self.built()
+                self.pr.update(change)
+                self.verdict(word, number=number, revision=revision)
+                self.assertEqual((len(self.tasks()), agents.due()), (1, []))
+        self.setUp()
+        self.built()
+        self.verdict("clean")
+        self.ends("land-7-aaaaaaaaaaaa-1", "A", "The release needs Jim's yes.")  # not merged: nothing follows
+        self.assertEqual((len(self.tasks()), agents.due()), (2, []))
+
+    def test_only_a_revision_that_its_builder_names_goes_on(self):
+        for said in ("I reviewed 7.", "Write [built 7 aaaaaaaaaaaa] later", f"[built 8 {'a' * 12}]", f"[built 7 {'d' * 12}]"):
+            with self.subTest(said=said):
+                self.setUp()
+                self.built(said)
+                self.assertEqual((self.tasks(), agents.due()), ({}, []))
+                self.assertEqual("Next stage" in agents.reply("build-1")[0], said.startswith("["))  # ordinary work is left alone
+        for change in ({"title": "LOS8-12 x"}, {"headRefName": "other"}, {"isCrossRepository": True}, {"isDraft": True},
+                       {"commits": [{"committedDate": "2026-01-01T00:00:00Z", "authors": []}]}):
+            with self.subTest(change=change):
+                self.setUp()
+                self.built(**change)
+                self.assertEqual((self.tasks(), agents.due()), ({}, []))
+
+    def test_a_branch_may_have_a_hyphen_after_its_own_ticket_and_a_stop_names_it(self):
+        self.built(headRefName="LOS8-1-commitment-party")  # as pull request 131
+        self.assertEqual(len(self.tasks()), 1)
+        self.setUp()
+        self.built(headRefName="LOS8-10-other")
+        self.assertEqual(self.tasks(), {})
+        self.says_why("on branch LOS8-10-other", "must start with LOS8-1/ or LOS8-1-")
+
+    def test_a_reviewer_is_independent_and_one_that_never_starts_is_replaced(self):
+        self.built(commits=[{"committedDate": "2099-01-01T00:00:00Z", "authors": [{"name": "ORCA-CC1"}]}])
+        self.assertEqual(self.tasks(), {"review-7-aaaaaaaaaaaa-1": "vsc-cc2"})  # ORCA-CC1 is on a commit
+        self.pr["commits"][0]["authors"] = []
+        with mock.patch.object(agents, "TAKE_BY", -1):
+            agents.advance()
+        self.assertEqual(self.tasks()["review-7-aaaaaaaaaaaa-2"], "orca-cc1")
+        with mock.patch.object(agents, "TAKE_BY", -1):
+            agents.advance()
+        self.assertEqual((len(self.tasks()), agents.due()), (2, []))  # two tries, then it stops and says so
+        self.assertIn("did not finish", agents.reply("build-1")[0])
+
+    def test_with_no_free_reviewer_the_task_waits_for_the_next_event_and_the_off_switch_holds_it(self):
+        with mock.patch.object(agents, "reviewers", return_value=[]):
+            self.built()
+        self.assertIn("waiting: no idle independent chat", agents.reply("build-1")[0])
+        home = agents.STATE / "home"
+        agents.write(home / ".lifeos" / "agent-start" / "DISABLED", {})
+        with mock.patch.object(agents.Path, "home", return_value=home):
+            agents.advance()
+        self.assertEqual(self.tasks(), {})
+        agents.advance()
+        self.assertEqual(len(self.tasks()), 1)
+
+    def test_jira_holds_a_stage_that_is_not_released_blocked_unapproved_or_unread_and_only_that_task(self):
+        for change, word in (({"status": "Backlog"}, "Backlog in Jira, not released"), ({"key": "LOS8-3"}, "not its Jira record"), ({"blocked_by": ["LOS8-5"]}, "LOS8-5 could not be read"),
+                             ({"blocked_by": ["LOS8-2"]}, "waits for LOS8-2, which is In Progress"), (None, "could not be read in Jira (source_unavailable)"), ("no approval", "did not pass"),
+                             ({"provenance": {"source": "jira", "key": "LOS8-1", "fetched_at": "Dec 01 2026, 01:00 PM CT"}}, "not a fresh one")):
+            with self.subTest(word=word):
+                self.setUp()
+                with mock.patch.object(agents, "reviewers", return_value=[]):
+                    self.built()
+                was = self.jira.pop("LOS8-1")
+                if change == "no approval":
+                    self.passes.remove("LOS8-1")
+                if change is not None:
+                    self.jira["LOS8-1"] = {**was, **(change if isinstance(change, dict) else {})}
+                agents.advance()
+                self.says_why("held: ", word)
+                self.assertEqual((self.tasks(), len(agents.due())), ({}, 1))
+                self.assertEqual(self.send("other-1", "LOS8-2", "vsc-cc2"), "sent vsc-cc2 other-1")  # other work goes on
+                self.jira["LOS8-1"] = was
+                self.passes.add("LOS8-1")
+                agents.advance()
+                self.assertIn("review-7-aaaaaaaaaaaa-1", self.tasks())
+
+    def test_a_clean_verdict_passes_only_when_the_revision_runs_before_and_after_the_test(self):
+        for runs, word, waits in (((False, "the test target runs another one"), "stopped: the verdict is clean, but", 0), ((None, "HTTP 503"), "held: HTTP 503", 1)):
+            with self.subTest(word=word):
+                self.setUp()
+                self.merged()
+                self.runs = runs
+                self.verdict("clean", "proof-7-bbbbbbbbbbbb-1", revision="b" * 12)
+                self.says_why(word)
+                self.assertEqual((len(self.tasks()), len(agents.due())), (3, waits))
+        self.setUp()
+        with mock.patch.object(agents, "hand", side_effect=agents.hand) as hand:
+            self.built()
+            self.verdict("clean")
+            self.pr.update(state="MERGED", mergeCommit={"oid": self.MERGE})
+            self.runs = (False, "not deployed")
+            self.ends("land-7-aaaaaaaaaaaa-1", "A", "Merged.")
+            self.assertEqual([call.args[2] for call in hand.call_args_list], ["review", "land"])  # no proof of what does not run
+
+    def test_only_a_close_that_jira_confirms_starts_the_next_ticket_and_only_a_ready_one(self):
+        for status, said, change, word, waits in (
+                ("In Progress", "[ticket LOS8-1 Done]\n[next LOS8-9]", {}, "is In Progress in Jira, not Done", 0), ("Done", "Closed.\n[next LOS8-9]", {}, "did not name the status", 0),
+                ("Done", "[ticket LOS8-2 Done]\n[next LOS8-9]", {}, "did not name the status", 0), ("In Progress", "[ticket LOS8-1 In Progress]\n[next LOS8-9]", {}, "stays open", 0),
+                (None, "[ticket LOS8-1 Done]\n[next LOS8-9]", {}, "could not be read in Jira", 1), ("Done", "[ticket LOS8-1 Done]\n[next LOS8-9]", {"status": "Backlog"}, "LOS8-9 is Backlog", 1),
+                ("Done", "[ticket LOS8-1 Done]\n[next LOS8-9]", {"blocked_by": ["LOS8-2"]}, "LOS8-9 waits for LOS8-2", 1)):
+            with self.subTest(status=status, said=said, change=change):
+                self.setUp()
+                self.proved()
+                self.jira["LOS8-9"].update(change)
+                self.jira["LOS8-1"]["status"] = status
+                if not status:
+                    del self.jira["LOS8-1"]
+                self.ends("close-7-bbbbbbbbbbbb-1", "A", said)
+                self.says_why(word)
+                self.assertEqual((len(self.tasks()), len(agents.due())), (4, waits))
+
+    def test_what_runs_is_read_from_the_installed_file_and_the_health_answer(self):
+        home, revision, other = agents.STATE / "home", "b" * 40, "c" * 40
+        (home / ".lifeos" / "bin").mkdir(parents=True)
+        (home / ".lifeos" / "bin" / "v8_agents.py").write_text("x\n")
+        agents.write(home / ".v8" / "ship.env", {})
+        (home / ".v8" / "ship.env").write_text("V8_TEST_HOST=box\n")
+        good = {"sha": "587be6b4c3f93f93c489c0111bba5596147a26cb"}  # git's checksum of "x"
+        def health(code=200, sha=revision):
+            return json.dumps({"ok": True, "sha": sha}) + f"\n{code}"
+        for path, fields, answer, want in (
+                ("connector/agents.py", good, "", True), ("connector/agents.py", {"sha": other}, "", False), ("connector/agents.py", {}, "", None), ("connector/agents.py", good, None, None),
+                ("connector/new.py", good, "", False), ("docs/x.md", good, health(), False), ("smoke/app.py", {}, health(), True), ("smoke/app.py", {}, health(503), None),
+                ("smoke/app.py", {}, None, None), ("smoke/app.py", {}, health(sha="b" * 12), None), ("smoke/app.py", {"status": "diverged"}, health(sha=other), False),
+                ("smoke/app.py", {}, health(sha=other), False), ("smoke/app.py", {"status": "ahead"}, health(sha=other), True)):
+            with self.subTest(path=path, fields=fields, answer=answer), mock.patch.object(agents.Path, "home", return_value=home), mock.patch.object(agents, "ORCA_REPO", home), \
+                 mock.patch.object(agents, "github_field", lambda _, field: fields.get(field)), mock.patch.object(agents, "ran", return_value=answer):
+                self.assertIs(agents.running({"files": [{"path": path}], "changedFiles": 1}, revision)[0], want)
+        self.assertIsNone(agents.running({"files": [{"path": "smoke/app.py"}], "changedFiles": 2}, revision)[0])
+
+    def test_a_ticket_whose_approval_was_not_really_looked_at_is_held(self):
+        good = self.listed[0]
+        for listed, word in (({**good, "code": "ticket_no_inventory"}, "ticket_no_inventory"), ({**good, "code": "ticket_no_parent"}, "ticket_no_parent"),
+                             ({"code": good["code"]}, "no clear answer"), ({}, "source_unavailable")):
+            with self.subTest(word=word):
+                self.setUp()
+                self.listed = listed, "" if listed else word
+                self.built()
+                self.says_why("held: ", "approval of LOS8-1 was looked at", word)
+                self.assertEqual((self.tasks(), len(agents.due())), ({}, 1))
+                self.listed = good, ""
+                agents.advance()
+                self.assertEqual(len(self.tasks()), 1)  # goes on once the whole list is read
+
+    def test_only_a_task_made_after_the_approval_check_goes_on_from_the_first_stage(self):
+        for change, word in (({"type": "Bug"}, "is a Bug"), ({"type": "Sub-task"}, "is a Sub-task"), ({"type": None}, "is a ticket of unknown type"),
+                             ({"created": "2026-12-20T09:00:00.000-0600"}, "made before the approval check"),  # moved here since: a new number, its old date
+                             ({"created": "2026-12-25T12:59:59.000-0600"}, "made before the approval check"), ({"created": None}, "creation date of LOS8-1 could not be read"),
+                             ({"created": "Dec 26"}, "creation date of LOS8-1 could not be read")):
+            with self.subTest(change=change):
+                self.setUp()
+                with mock.patch.object(agents, "reviewers", return_value=[]):
+                    self.built()
+                self.jira["LOS8-1"].update(change)
+                agents.advance()
+                self.says_why("held: ", word)
+                self.assertEqual((self.tasks(), len(agents.due())), ({}, 1))  # not even the first automatic stage
+                self.assertIn(word.replace("LOS8-1", "LOS8-9"), self.next_one(change))
+                self.assertEqual(self.send("by-hand-1", "LOS8-2", "vsc-cc2"), "sent vsc-cc2 by-hand-1")  # what the coordinator sends asks nothing of this
+        self.assertEqual(self.next_one({"created": "2026-12-25T13:00:00.000-0600"}), "")
+
+    def next_one(self, change):
+        with mock.patch.dict(self.jira, {"LOS8-9": {"status": "Agent Go", **change}}):
+            return agents.not_ready("LOS8-9", "vsc-cx1")
+
+    def test_the_edge_gateway_is_asked_over_the_configured_bridge_and_a_refusal_is_no_answer(self):
+        def says(**said):
+            return json.dumps({"result": {"content": [{"text": json.dumps(said)}]}})
+        with mock.patch.object(agents.Path, "home", return_value=agents.STATE), mock.patch.object(agents, "ran", return_value=says(ok=True, data={"key": "K"})) as ran:
+            agents.write(agents.STATE / ".claude.json", {"mcpServers": {"lifeos-buzz": {"command": "python3", "args": ["/x/lifeos_mcp_stdio.py"]}}})
+            self.assertEqual(agents.edge("jira_ticket", ticket="K"), ({"key": "K"}, ""))
+            self.assertEqual(ran.call_args.args[0], ["python3", "/x/lifeos_mcp_stdio.py"])
+            for answer, why in ((says(ok=False, error="ticket_not_released"), "ticket_not_released"), (None, "did not answer"), ('{"error": {}}', "did not answer")):
+                ran.return_value = answer
+                self.assertIn(why, agents.edge("jira_ticket", ticket="K")[1])
 
 
 if __name__ == "__main__":

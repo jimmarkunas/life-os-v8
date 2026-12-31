@@ -14,6 +14,7 @@ nested deeper than NEST; a Jira table or media is flattened to its text."""
 
 import datetime
 import hashlib
+import heapq
 import itertools
 import json
 import math
@@ -21,12 +22,15 @@ import operator
 import os
 import re
 import sqlite3
+import struct
+import threading
 import time
 import types
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 
-from brain import graph, load, sources
+from brain import graph, load, sources, states
 from brain.contract import WORKSPACES, Refused
 
 V7_WS = "Personal"  # V7's section file has no workspace column; what V8 does not own there is what V7 gives Personal
@@ -36,6 +40,14 @@ SPLIT, NAV, SECTIONS, LEVELS = "reconstruction/v1", "Source navigation:", 64, 3 
 FILE_WHY = {"file_type", "too_large", "empty", "not_found", "google_unavailable", "scan_no_text", "unreadable"}
 FAILED = 20  # rows that brain_map names, of those the last pass could not read
 RECENT, PROVED = 7, 40  # days that brain_read "recent" covers; entries it reads live, newest first
+# seconds after its start at which a search has its question's vector, and those of its memories, or goes on without; seconds of
+# one model call; memory vectors held; passages read into one _Pile; passages held of each of the two indexes, about 1 KB each: 120 MB at most for both
+TURN, END, CALL, VECTORS, PART, ROWS = 8.0, 11.0, 4.0, 1000, 5000, 60000
+SETTLED = 120  # seconds after its last edit from which a page's edit time, which Notion gives by the minute, tells every later edit
+# the questions that wait for the model; hash of a memory's text -> its vector
+_MODEL, _BUSY, _ASKING, _VECTORS = threading.Condition(), [False], [], OrderedDict()
+_MADE_BY = [""]  # the model that made _VECTORS, as the host names it
+_KEPT, _KEEP, _PASS = {}, threading.Lock(), threading.Lock()  # name -> (the state of its file, what was made of it)
 CHECKED = "A reviewed Career Evidence record exists for this employer. Open it, and take its facts over this passage."
 # a list row's What that names a career document, unless it also names what never gets the mark ("CV review")
 _CAREER = re.compile(r"\b(?:resume|cv|candidate experience|career (?:highlights|history|evidence))\b|^portfolio(?:,|$)", re.IGNORECASE)
@@ -56,7 +68,6 @@ _NUMBER = re.compile(
 _LINK = re.compile(r"(https?://\S+)")  # the digits of a web address are no account number
 _DAY = re.compile(r"^(?:\d{4}-\d{2}-\d{2}|today(?:[+-]\d{1,3})?)$")
 _TICKET, _PROJECT = re.compile(r"^[A-Z][A-Z0-9]+-\d+$"), re.compile(r"^[A-Z][A-Z0-9]+$")
-_V7 = {}  # (workspace, path, file and -wal times and sizes) -> ({id: parent id}, [(passage id, page, vector)])
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS listed (ref TEXT PRIMARY KEY, ws TEXT, use TEXT, what TEXT);
 CREATE TABLE IF NOT EXISTS doc (ref TEXT PRIMARY KEY, src TEXT, ws TEXT, title TEXT, edited TEXT, kids TEXT, given TEXT);
@@ -64,6 +75,9 @@ CREATE TABLE IF NOT EXISTS passage (id INTEGER PRIMARY KEY, ref TEXT, ws TEXT, t
   edited TEXT, vector BLOB, section INTEGER, part INTEGER);
 CREATE INDEX IF NOT EXISTS passage_ref ON passage (ref);
 CREATE TABLE IF NOT EXISTS above (ref TEXT PRIMARY KEY, chain TEXT);
+CREATE TABLE IF NOT EXISTS row (n INTEGER PRIMARY KEY, ref TEXT, ws TEXT, use TEXT, state TEXT, reason TEXT, at TEXT, good TEXT);
+CREATE TABLE IF NOT EXISTS meant (key BLOB PRIMARY KEY, model TEXT, vector BLOB);
+CREATE TABLE IF NOT EXISTS judged (ref TEXT PRIMARY KEY, edited TEXT, given TEXT, ws TEXT);
 DROP TABLE IF EXISTS clear;
 """
 
@@ -106,12 +120,79 @@ def _ranker(query):
     return score
 
 
-def _best(rows, query, n, at):
-    """The rows nearest the question, best first; `at` is the index of each row's vector. The first numbers say most (the
-    model is made so): they pick 4n, which are then compared whole."""
-    score = _ranker(query)
-    near = sorted(rows, key=lambda r: -score(r[at][:SHORT]))[: n * 4]
-    return sorted(((score(r[at]), r) for r in near), key=lambda x: -x[0])
+class _Pile:
+    """Rows (passage id, ...) whose vectors are compared with a question in one step. Of each vector only the first SHORT
+    numbers are held. They lie by column, each column one long integer with 32 bits a row, so that 192 multiplications in C
+    give the sum of every row at once."""
+
+    def __init__(self, rows):  # each row with its vector last
+        self.rows = [r[:-1] for r in rows]
+        short = [r[-1][:SHORT].ljust(SHORT, b"\x80") for r in rows]  # 128 is zero
+        flat, self.columns = b"".join(short), []
+        for j in range(SHORT):
+            slots = bytearray(4 * len(rows))
+            slots[::4] = flat[j::SHORT]
+            self.columns.append(int.from_bytes(slots, "little"))
+        self.sums = [sum(b) for b in short]
+        self.sizes = [math.sqrt(sum(map(operator.mul, b, b)) - 256 * t + 16384 * SHORT) or math.inf for b, t in zip(short, self.sums)]
+
+    def nearest(self, query, keep):
+        """-> (score, row) of the rows that `keep` lets through, nearest first by the first SHORT numbers."""
+        short = [*query[:SHORT], *[0.0] * (SHORT - len(query))]
+        most = max(map(abs, short)) or 1.0
+        weights = [round(x * 32767 / most) + 32768 for x in short]  # a sum stays under 2 ** 32
+        raw = sum(map(operator.mul, weights, self.columns)).to_bytes(4 * len(self.rows), "little")
+        base = 128 * sum(weights) - 32768 * 128 * SHORT
+        near = [(t[0] - 32768 * b - base) / size for t, b, size in zip(struct.iter_unpack("<I", raw), self.sums, self.sizes)]
+        return ((near[i], self.rows[i]) for i in sorted(range(len(near)), key=near.__getitem__, reverse=True) if keep(self.rows[i]))
+
+
+def _best(db, piles, query, n, keep):
+    """The rows nearest the question that `keep` lets through, best first. The first numbers say most (the model is made
+    so): they pick 4n, which are then compared whole."""
+    score, near = _ranker(query), (x for pile in piles for x in itertools.islice(pile.nearest(query, keep), n * 4))
+    near = heapq.nlargest(n * 4, near, key=lambda x: x[0])
+    whole = ((r, db.execute("SELECT vector FROM passage WHERE id = ?", r[:1]).fetchone()) for _, r in near)
+    return sorted(((score(v[0]), r) for r, v in whole if v and v[0]), key=lambda x: -x[0])
+
+
+def _kept(name, stamp, make, keep=True):
+    """What make() gave for this state of a file; the one before it goes first. Many callers at once: one makes it."""
+    with _KEEP:
+        if _KEPT.get(name, ("",))[0] != stamp:
+            _KEPT.pop(name, None)
+            made = make()
+            if not keep:
+                return made
+            _KEPT[name] = (stamp, made)
+        return _KEPT[name][1]
+
+
+def _read(db, sql):
+    rows = db.execute(sql)
+    while part := rows.fetchmany(PART):
+        yield _Pile(part)
+
+
+def _piles(name, stamp, db, sql, keep=True):
+    """The passages of one index as _Piles: held, or when they are more than ROWS read again part by part for each search,
+    one search at a time. So what is in memory has a limit however large an index grows."""
+
+    def make():
+        held, left, rows = [], ROWS, db.execute(sql)
+        while part := rows.fetchmany(min(PART, left + 1)):  # one row over the limit tells, before it is made into a _Pile
+            left -= len(part)
+            if left < 0:
+                return None
+            held.append(_Pile(part))
+        return held
+
+    def again():
+        with _PASS:
+            yield from _read(db, sql)
+
+    held = _kept(name, stamp, make, keep)
+    return again() if held is None else held
 
 
 def _norm(ref):
@@ -202,6 +283,18 @@ def _own(host):
     return closing(db)
 
 
+@contextmanager
+def _state(host):
+    """-> (the text index, its state, whether what is made of it may be kept). No writer can commit until this ends, so all
+    that is read here is of one state. A file written this very moment could change again under the same time: not kept."""
+    with _own(host) as db:
+        db.execute("BEGIN")
+        db.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        path = os.path.join(host.state_dir(), "text.sqlite")
+        held = os.stat(path)
+        yield db, (path, held.st_ino, held.st_mtime_ns, held.st_size), time.time() - held.st_mtime > 0.05
+
+
 def _v7db(host):
     return closing(sqlite3.connect(f"file:{host.sections()}?mode=ro", uri=True, timeout=5))
 
@@ -214,12 +307,13 @@ def _allowed(host, caller, workspace=None):
 
 
 class Timed:
-    """The host for one brain_read, that also keeps where its time went: `spent`, seconds by stage, one stage at a time, and
-    `requests`, the calls to Notion that V8 made. V7's client repeats and waits inside a call and does not say so here."""
+    """The host for one search or read, keeping seconds by stage and V8's Notion request count. V7's client repeats and waits
+    inside a call and does not say so here."""
 
     def __init__(self, host):
         self._host, self.requests, self.spent, self._at, self._since = host, 0, {}, None, 0.0
         self.parallel_stages = set()
+        self.pace = getattr(host, "notion_pace", lambda: None)()
 
     def __getattr__(self, name):
         return getattr(self._host, name)
@@ -239,6 +333,85 @@ class Timed:
 def _stage(host, name):
     """From here the time counts for this stage (None: for none). -> the stage before."""
     return host.stage(name) if isinstance(host, Timed) else None
+
+
+class _Ask:
+    """A text that waits for its vector: a question, or a memory (`key`: the hash of its text). `began`: when its call began."""
+
+    def __init__(self, text, query):
+        self.text, self.key = text, None if query else hashlib.sha256(text.encode()).digest()
+        self.began, self.done, self.vector, self.error = None, False, None, None
+
+
+def _call(host, batch):
+    """One call of the model, for questions or for memories; whoever waits for one of them gets it."""
+    query, texts, vectors, error = batch[0].key is None, [a.text for a in batch], [None] * len(batch), None
+    try:
+        many = getattr(host, "embed_questions" if query else "embed_memories", None)
+        vectors = many(texts) if many else [host.embed(t, query) for t in texts]
+        if len(vectors) != len(batch):
+            raise ValueError("vectors")
+        vectors = vectors if query else [_small(v) for v in vectors]
+    except BaseException as problem:  # noqa: BLE001 - raised again in each caller's thread
+        vectors, error = [None] * len(batch), problem
+    with _MODEL:
+        for ask, vector in zip(batch, vectors):
+            ask.vector, ask.error, ask.done = vector, error, True
+            if ask.key and vector:
+                _VECTORS[ask.key] = vector
+        while len(_VECTORS) > VECTORS:
+            _VECTORS.popitem(last=False)
+        _BUSY[0] = False
+        _MODEL.notify_all()
+
+
+def _meanings(host, texts, query, until):
+    """-> an _Ask for each question, or for each memory, with its vector (small for a memory), from the one local model, which
+    answers in turn, questions first. What waits when it is free goes in one call, up to PIECE characters; memories only where
+    the host can do that. Waits until `until`, and for a call CALL seconds at most; what has no vector then is not `done`. A call
+    that was given up keeps its turn until it ends (the client has its own limit), so two never run at once, and a memory's
+    vector that comes late is still held. A memory whose text was seen before needs no call; only a hash of the text is held."""
+    asks = [_Ask(t, query) for t in texts]
+    with _MODEL:
+        _ASKING.extend(asks)
+        try:
+            while True:
+                for ask in asks:
+                    if not ask.done and ask.key in _VECTORS:
+                        _VECTORS.move_to_end(ask.key)
+                        ask.vector, ask.done = _VECTORS[ask.key], True
+                _ASKING[:] = [a for a in _ASKING if not a.done]
+                left = [a for a in asks if not a.done]
+                rest = min([until, *(a.began + CALL for a in left if a.began)]) - time.monotonic()
+                if not left or rest <= 0:
+                    return asks
+                mine = [a for a in left if not a.began]
+                if not mine or _BUSY[0] or not query and any(a.key is None for a in _ASKING):
+                    _MODEL.wait(rest)
+                    continue
+                batch, size = mine[:1], len(mine[0].text)
+                for ask in [*mine[1:], *(a for a in _ASKING if a not in mine)] if query or hasattr(host, "embed_memories") else ():
+                    same = (ask.key is None) == query and (query or all(ask.key != a.key for a in batch))
+                    if same and size + len(ask.text) <= PIECE:
+                        batch.append(ask)
+                        size += len(ask.text)
+                threading.Thread(target=_call, args=(host, batch), daemon=True).start()  # it ends only after this lets the lock go
+                _BUSY[0] = True
+                for ask in batch:
+                    ask.began = time.monotonic()
+                _ASKING[:] = [a for a in _ASKING if a not in batch]
+                _MODEL.notify_all()
+        finally:
+            _ASKING[:] = [a for a in _ASKING if a not in asks]
+            _MODEL.notify_all()
+
+
+def _meaning(host, text, query, until):
+    """-> the one vector, or the error that kept it away."""
+    ask = _meanings(host, [text], query, until)[0]
+    if ask.error or not ask.done:
+        raise ask.error or TimeoutError("model")
+    return ask.vector
 
 
 # ---------------------------------------------------------------------------------------------- Notion reading
@@ -432,24 +605,27 @@ def _shut(listed, kids, parents=None, blocked=()):
 
 
 def _held(host):
-    with _own(host) as db:
+    with _state(host) as state:
+        return _held_in(*state)
+
+
+def _held_in(db, stamp, keep):
+    def make():
         listed = {r: (ws, use) for r, ws, use in db.execute("SELECT ref, ws, use FROM listed")}
         rows = db.execute("SELECT ref, ws, kids FROM doc").fetchall()
-        chains = _chains(db)
-    kids = {r: json.loads(k or "[]") for r, _, k in rows}
-    return types.SimpleNamespace(listed=listed, docs={r: ws for r, ws, _ in rows}, shut=_shut(listed, kids, blocked=_blocked(listed, *chains)))
+        kids = {r: json.loads(k or "[]") for r, _, k in rows}
+        return types.SimpleNamespace(listed=listed, docs={r: ws for r, ws, _ in rows}, shut=_shut(listed, kids, blocked=_blocked(listed, *_chains(db))))
+
+    return _kept("held", stamp, make, keep)
 
 
 def _v7_rows(host, db):
-    """-> ({id: parent id}, [(passage id, page, vector)], {ids V7 marks out}); the out marks are read live."""
+    """-> ({id: parent id}, the _Piles of (passage id, page), {ids V7 marks out}); the out marks are read live."""
     path = host.sections()
-    stamp = tuple(x for p in (path, path + "-wal") for x in ((os.stat(p).st_mtime_ns, os.stat(p).st_size) if os.path.exists(p) else (0, 0)))
-    if (V7_WS, path, stamp) not in _V7:
-        parents = _parents(db)
-        _V7.clear()
-        served = "SELECT id, page, vector FROM passage WHERE vector IS NOT NULL AND page IN (SELECT id FROM page)"
-        _V7[(V7_WS, path, stamp)] = (parents, db.execute(served).fetchall())
-    return (*_V7[(V7_WS, path, stamp)], {i for (i,) in db.execute("SELECT id FROM node WHERE out")})
+    stamp = (path, *(x for p in (path, path + "-wal") for x in ((os.stat(p).st_mtime_ns, os.stat(p).st_size) if os.path.exists(p) else (0, 0))))
+    served = "SELECT id, page, vector FROM passage WHERE vector IS NOT NULL AND page IN (SELECT id FROM page)"
+    parents, piles = _kept("v7 parents", stamp, lambda: _parents(db)), _piles("v7", stamp, db, served)
+    return parents, piles, {i for (i,) in db.execute("SELECT id FROM node WHERE out")}
 
 
 def _owner(parents, marked, page, held):
@@ -580,7 +756,7 @@ def index(host):
     spaces = {w.casefold(): w for w in WORKSPACES}
     rows = [{"ref": _norm(r["ref"]), "what": r["what"], "use": r["use"], "ws": spaces.get(r["workspace"].strip().casefold(), "")}
             for r in table]  # fmt: skip
-    listed, failed, held = {r["ref"]: (r["ws"], r["use"]) for r in rows}, {}, set()
+    listed, failed, held, broke = {r["ref"]: (r["ws"], r["use"]) for r in rows}, {}, set(), set()
     try:
         with _v7db(host) as v7:
             parents = _parents(v7)
@@ -594,7 +770,8 @@ def index(host):
             db.executemany("INSERT OR REPLACE INTO listed VALUES (?, ?, ?, ?)", [(r["ref"], r["ws"], r["use"], r["what"]) for r in rows])
             db.executemany("INSERT OR REPLACE INTO above VALUES (?, ?)", [(r, json.dumps(c)) for r, c in fresh.items()])
             db.execute("DELETE FROM above WHERE ref NOT IN (SELECT ref FROM listed)")
-        blocked = _blocked(listed, *_chains(db))  # by the last chain read of each, this time's or an older one
+        chains, lost = _chains(db)
+        blocked = _blocked(listed, chains, lost)  # by the last chain read of each, this time's or an older one
         for n, row in enumerate(rows, 1):
             space = row["ws"] and sources.workspace(None, row["what"], default=row["ws"])
             if row["ref"] in unread:
@@ -608,6 +785,7 @@ def index(host):
                 kind = failure(error)  # "notion" says nothing true of a file or a ticket that failed
                 other = {"drive": _no_file(error), "jira": "jira"}.get(row["ref"].partition(":")[0]) if kind == "notion" else None
                 failed.setdefault(n, (n, other or kind, space))
+                broke.add(n)
                 why |= set() if other else {kind}
                 held |= {r for (r,) in db.execute("SELECT ref FROM doc WHERE src = ?", (row["ref"],))}
         kids = {r: json.loads(k or "[]") for r, k in db.execute("SELECT ref, kids FROM doc")}
@@ -616,9 +794,46 @@ def index(host):
         with db:
             db.executemany("DELETE FROM passage WHERE ref = ?", [(r,) for r in gone])
             db.executemany("DELETE FROM doc WHERE ref = ?", [(r,) for r in gone])
+            _keep_states(db, rows, blocked, lost, failed, broke)
     named = next((k for k in ("rate_limited", "database", "notion", "source_list") if k in why), None)
     return {"status": "partial" if failed else "ok", "documents": len(held - set(gone)), "removed": len(gone),
             "could_not_read": list(failed.values()), "as_of": _now(), **({"failure": named} if named else {})}  # fmt: skip
+
+
+def _keep_states(db, rows, blocked, lost, failed, broke):
+    """How the read of each row of the list ended, for states.py: `failed` by row number, `broke` those whose read stopped,
+    `lost` the pages whose place in Notion is not known. Rows that the refresh loads have no state here."""
+    now, good = _now(), dict(db.execute("SELECT ref, good FROM row"))
+    holds = {src for (src,) in db.execute("SELECT DISTINCT doc.src FROM doc JOIN passage ON passage.ref = doc.ref")}
+    out = []
+    for n, row in enumerate(rows, 1):
+        ref = row["ref"]
+        if row["use"] == "out":
+            state = "excluded", "marked_out"
+        elif row["use"] != "text":
+            state = None, None
+        elif ref in lost:
+            state = "unavailable", "place_unknown"
+        elif ref in blocked:
+            state = "excluded", "below_an_excluded_page"
+        elif not row["ws"]:
+            state = "unavailable", "workspace_unknown"
+        elif n in failed:
+            state = "unavailable" if n in broke else "partial", failed[n][1]
+        else:
+            state = ("readable", None) if ref in holds else ("empty", "no_text")
+        entry = states.kept(*state, now, {"good": good.get(ref)})
+        space = row["ws"] and sources.workspace(None, row["what"], default=row["ws"])
+        out.append((n, ref, space, row["use"], *(entry[k] for k in ("state", "reason", "at", "good"))))
+    db.execute("DELETE FROM row")
+    db.executemany("INSERT INTO row VALUES (?, ?, ?, ?, ?, ?, ?, ?)", out)
+
+
+def source_rows(host, caller):
+    """-> (the state of each row the caller may know of, {row number: number shown}); see states.rows."""
+    held = host.scope(caller)
+    with _own(host) as db:
+        return states.rows(db, held)
 
 
 def failed_rows(host, caller, index):
@@ -633,14 +848,13 @@ def failed_rows(host, caller, index):
 def _v7(host, query, allowed, n):
     held = _held(host)
     with _v7db(host) as db:
-        parents, rows, marked = _v7_rows(host, db)
-        shown = {}
-        rows = [r for r in rows if not _is_list(r[1]) and shown.setdefault(r[1], _owner(parents, marked, r[1], held))[0] == "v7"]
+        parents, piles, marked = _v7_rows(host, db)
         named = "SELECT p.page FROM words w JOIN passage p ON p.id = w.rowid WHERE words MATCH 'tgp'"  # as brain_read decides
         tgp = {page for (page,) in db.execute(named)}
-        rows = [r for r in rows if ("TGP" if r[1] in tgp else V7_WS) in allowed]  # before the best are picked
+        # who may see a row is asked before the best are picked
+        keep = lambda r: ("TGP" if r[1] in tgp else V7_WS) in allowed and not _is_list(r[1]) and _owner(parents, marked, r[1], held)[0] == "v7"
         found, seen = [], set()
-        for score, (ident, page, _) in _best(rows, query, n, 2):
+        for score, (ident, page) in _best(db, piles, query, n, keep):
             words = db.execute("SELECT title, heading FROM words WHERE rowid = ?", (ident,)).fetchone()
             if not words or (page, words[1]) in seen or len(found) >= n:
                 continue  # a row V7 is writing now is skipped
@@ -657,15 +871,15 @@ def _v7(host, query, allowed, n):
 
 
 def _v8(host, query, allowed, n, records):
-    shut = _held(host).shut
-    with _own(host) as db:
-        marks = ",".join("?" * len(allowed))
-        kind = "IN" if records else "NOT IN"  # records are tickets and table rows; the rest are whole documents
-        kept = "SELECT ref FROM doc WHERE src LIKE 'jira:%' OR src LIKE 'notiondb:%'"
-        picked = f"SELECT id, vector, ref FROM passage WHERE ws IN ({marks}) AND ref {kind} ({kept})"
-        rows = [r for r in db.execute(picked, sorted(allowed)) if r[2] not in shut and not _is_list(r[2].partition(":")[2])]
+    with _state(host) as (db, stamp, fresh):
+        shut = _held_in(db, stamp, fresh).shut
+        # records are tickets and table rows; the rest are whole documents
+        picked = """SELECT id, ref, ws, ref IN (SELECT ref FROM doc WHERE src LIKE 'jira:%' OR src LIKE 'notiondb:%'), vector
+                    FROM passage"""
+        piles = _piles("v8", stamp, db, picked, fresh)
+        keep = lambda r: r[2] in allowed and r[3] == records and r[1] not in shut and not _is_list(r[1].partition(":")[2])
         found, seen = [], set()
-        for score, (ident, _, _) in _best(rows, query, n, 1):
+        for score, (ident, *_) in _best(db, piles, query, n, keep):
             ref, ws, title, heading, edited, section, part = db.execute(
                 "SELECT ref, ws, title, heading, edited, section, part FROM passage WHERE id = ?", (ident,)
             ).fetchone()
@@ -678,14 +892,64 @@ def _v8(host, query, allowed, n, records):
     return found
 
 
-def _memory(host, caller, question, query, allowed, n):
+def _memory(host, caller, question, query, allowed, n, until):
+    """-> (passages, True when a memory is missing because the model did not answer). The memories are read live each time."""
     score = _ranker(query)
+    _stage(host, "memory list")
     held = [m for m in host.memory(caller, question) if sources.workspace(None, m["text"], default=V7_WS) in allowed]
-    return [
-        _passage(f"memory:{question}", "memory", sources.workspace(None, m["text"], default=V7_WS), m.get("source", ""), "", _window(_pieces(m["text"]) or [""], 0),
-                 m.get("day", ""), score(_small(host.embed(m["text"], False))))
-        for m in held[: min(n, 5)]
-    ]  # fmt: skip
+    _stage(host, "memory vectors")
+    held = held[: min(n, 5)]
+    asks = _meanings(host, [m["text"] for m in held], False, until)
+    found = [
+        _passage(f"memory:{question}", "memory", sources.workspace(None, m["text"], default=V7_WS), m.get("source", ""), "",
+                 _window(_pieces(m["text"]) or [""], 0), m.get("day", ""), score(ask.vector))
+        for m, ask in zip(held, asks) if ask.vector
+    ]
+    _stage(host, None)
+    return found, len(found) < len(held)
+
+
+def warm(host):
+    """Before each index pass: the vectors of the current memories, so that searches at once do not queue for them. They are
+    kept beside the index, by the hash of the text and without it, so that a restart needs no model call; that of a memory that
+    is gone is deleted here. Which memories there are is never kept: each search reads that live. A vector is used only with the
+    model that made it; where the host cannot name the model, nothing is taken from the file or put there."""
+    try:
+        model = getattr(host, "embed_model", str)()
+    except Exception:  # noqa: BLE001
+        model = ""
+    with _own(host) as db:  # the newest first
+        kept = dict(db.execute("SELECT key, vector FROM meant WHERE model = ? ORDER BY rowid DESC LIMIT ?", (model, VECTORS))) if model else {}
+        rows = db.execute("SELECT count(*) FROM meant").fetchone()[0]
+    with _MODEL:
+        if model and _MADE_BY[0] not in ("", model):
+            _VECTORS.clear()
+        _MADE_BY[0] = model or _MADE_BY[0]
+        for key, vector in kept.items():
+            if key not in _VECTORS and len(_VECTORS) < VECTORS:
+                _VECTORS[key] = vector
+                _VECTORS.move_to_end(key, last=False)
+    texts = {hashlib.sha256(t.encode()).digest(): t for t in getattr(host, "memories", list)()}  # it fails: nothing is deleted
+    failed, held = 0, {k: v for k, v in kept.items() if k in texts}
+    try:
+        for key, words in itertools.islice(texts.items(), VECTORS):
+            try:
+                vector = _meaning(host, words, False, time.monotonic() + 60)
+                held.pop(key, None)
+                held = {key: vector, **held}
+            except Exception:  # noqa: BLE001  the first call may wait while the model loads
+                failed += 1
+                if failed > 3:
+                    raise
+    finally:  # also after a pass that stopped: what is listed stays, the oldest beyond VECTORS goes
+        held = dict(itertools.islice(held.items(), VECTORS))
+        if model and (held != kept or rows != len(kept)):
+            with _own(host) as db, db:
+                db.execute("DELETE FROM meant")
+                db.executemany("INSERT INTO meant VALUES (?, ?, ?)", [(k, model, v) for k, v in reversed(held.items())])
+        with _MODEL:
+            for key in kept.keys() - held.keys():
+                _VECTORS.pop(key, None)
 
 
 def _turns(own, rest):
@@ -736,29 +1000,48 @@ def _mark(host, found, allowed):
 
 
 def brain_search(host, caller, question, workspace=None, limit=None):
+    began = time.monotonic()
     allowed, n = _allowed(host, caller, workspace), max(1, min(int(limit or LIMIT), MOST))
     own, rest, failed = [], [], []
+    _stage(host, "question embedding")
     try:
-        query = host.embed(question, True)
+        query = _meaning(host, question, True, began + TURN)
     except Exception:  # noqa: BLE001
         return {"status": "partial", "passages": [], "could_not_read": ["embedding"], "as_of": _now()}
+    finally:
+        _stage(host, None)
+
+    def memory():
+        if not {V7_WS, "TGP"} & allowed:
+            return []
+        found, partial = _memory(host, caller, question, query, allowed, n, began + END)
+        if partial:
+            failed.append("memory")
+        return found
+
     reads = (
         ("v8 index", own, lambda: _v8(host, query, allowed, n, False)),
         ("notion sections", rest, lambda: _v7(host, query, allowed, n) if {V7_WS, "TGP"} & allowed else []),
         ("v8 records", rest, lambda: _v8(host, query, allowed, n, True)),
-        ("memory", rest, lambda: _memory(host, caller, question, query, allowed, n) if {V7_WS, "TGP"} & allowed else []),
+        ("memory", rest, memory),
     )
     for name, lane, read in reads:
+        _stage(host, name)
         try:
             lane += read()
         except Exception:  # noqa: BLE001
             failed.append(name)
+        finally:
+            _stage(host, None)
     held = _allowed(host, caller, workspace)  # again before the answer leaves
     found = _turns([p for p in own if p["ws"] in held], [p for p in rest if p["ws"] in held])[:n]
+    _stage(host, "checked records")
     try:
         _mark(host, found, held)
     except Exception:  # noqa: BLE001
         failed.append("checked records")
+    finally:
+        _stage(host, None)
     status = "partial" if failed else ("ok" if found else "empty")
     return {"status": status, "passages": found, "could_not_read": failed, "as_of": _now()}
 
@@ -914,12 +1197,14 @@ def _shown(host, held, ref, title, allowed):
 
 def _recent(host, allowed):
     """What changed in the last RECENT days, newest first: decisions and listed pages from the text index, tickets that
-    became Done or changed their due date from Jira. An entry is given only after it was read live, as a direct read."""
+    became Done or changed their due date from Jira. An entry is given only after it was read live, as a direct read; of a page
+    not edited since its text was last read here only the page itself is read, and the workspace its text gave it is used."""
     today = datetime.date.fromisoformat(host.today())
     since, held = (today - datetime.timedelta(days=RECENT)).isoformat(), _held(host)
     found, notes = [], []  # found: (day, ref, stored title, what to say of the live title)
 
     with _own(host) as db:
+        judged = {r: (edited, given, ws) for r, edited, given, ws in db.execute("SELECT ref, edited, given, ws FROM judged")}
         docs = db.execute("SELECT ref, title, edited, src FROM doc WHERE ref LIKE 'notion:%' AND edited >= ?", (since,)).fetchall()
         for ref, title, edited, src in docs:
             if src.startswith("notiondb:"):  # of the tables' rows, only decisions
@@ -959,7 +1244,8 @@ def _recent(host, allowed):
                 break
     except Exception:  # noqa: BLE001
         notes.append("Tickets could not be read.")
-    lines, spaces, live = [], set(), {}  # live: ref -> (title, workspace), or None when it is not to be given
+    lines, spaces, live, new = [], set(), {}, []  # new: rows for `judged`
+    # live: ref -> (title, workspace), or None when it is not to be given
     ordered = sorted(found, key=lambda i: i[0], reverse=True)
     checks, shown = [], []
     for _, ref, title, _ in ordered:
@@ -977,8 +1263,11 @@ def _recent(host, allowed):
         timed = Timed(host._host if isinstance(host, Timed) else host)
         try:  # what it says now decides, as in a direct read
             kind, _, ident = ref.partition(":")
-            got = _original(timed, None, kind, ident, allowed, kind == "notion" and _where(host, ref, held)[1])
-            now = sources.workspace(None, got["title"], got["text"], default=ws)
+            began, (edited, given, was) = time.time(), judged.get(ref, ("", "", ""))
+            got = _original(timed, None, kind, ident, allowed, kind == "notion" and _where(host, ref, held)[1], edited if given == ws else "")
+            now = sources.workspace(None, got["title"], got["text"], default=was if got.get("same") else ws)
+            if got.get("whole") and got["edited"] and began - datetime.datetime.fromisoformat(got["edited"]).timestamp() > SETTLED:
+                new.append((ref, got["edited"], ws, now))
             result = (got["title"], now) if {now} | got.get("spaces", set()) <= allowed else None
         except Exception:  # noqa: BLE001
             result = None
@@ -1004,6 +1293,13 @@ def _recent(host, allowed):
                             host.spent[stage] = host.spent.get(stage, 0.0) + elapsed
                             host.parallel_stages.add(stage)
         _stage(host, "recent")
+    if new:
+        try:
+            with _own(host) as db, db:
+                db.executemany("INSERT OR REPLACE INTO judged VALUES (?, ?, ?, ?)", new)
+                db.execute("DELETE FROM judged WHERE ref NOT IN (SELECT ref FROM doc)")
+        except sqlite3.Error:  # the next one reads their text again
+            pass
     for (day, ref, _, said), may_show in zip(ordered, shown):
         if may_show and live.get(ref):
             title, ws = live[ref]
@@ -1014,17 +1310,21 @@ def _recent(host, allowed):
     return {"source": "changes", "title": f"Changes since {since}", "edited": today.isoformat(), "text": text, "spaces": spaces}
 
 
-def _original(host, caller, kind, ident, allowed, meta):
+def _original(host, caller, kind, ident, allowed, meta, known=""):
+    """`known`: the edit time of a page whose text need not be read again when it still has that time."""
     _stage(host, "recent" if kind == "recent" else "page")  # "page" is also a file, a ticket, a calendar or a memory
     if kind == "notion":
         page = host.notion(f"pages/{ident}")
         if meta:  # a meta row: title and date only
             return {"source": "notion", "title": _title(page), "edited": page.get("last_edited_time", ""), "text": ""}
+        if known and page.get("last_edited_time") == known:
+            return {"title": _title(page), "text": "", "same": True}
         _stage(host, "blocks")
-        text, kids, spaces = _notion_text(host, ident, page, list(_blocks(host, ident)), allowed)
+        top = list(_blocks(host, ident))
+        text, kids, spaces = _notion_text(host, ident, page, top, allowed)
         children = [{"ref": f"notion:{k}", "title": t} for k, t in kids]
         return {"source": "notion", "title": _title(page), "edited": page.get("last_edited_time", ""), "text": text,
-                "children": children, "spaces": spaces}  # fmt: skip
+                "children": children, "spaces": spaces, "whole": not any(map(_manifest, top))}  # fmt: skip
     if kind == "drive":
         got = host.drive(ident)
         return {"source": "drive", "title": got.get("title", ""), "edited": got.get("edited", ""), "text": "" if meta else got.get("text", "")}
@@ -1083,6 +1383,7 @@ def brain_read(host, caller, ref, part=None):
     _stage(host, None)
     if kind in ("notion", "drive", "jira"):  # what it says now decides too: a text that names TGP is TGP
         ws = sources.workspace(None, got["title"], got["text"], default=ws)
+    got.pop("whole", None)  # for `recent`: a split page's sections have edit times of their own
     spaces = got.pop("spaces", set()) | ({ws} if ws else set())
     if not spaces <= _allowed(host, caller):  # again before the answer leaves
         raise Refused("UNKNOWN_REF")

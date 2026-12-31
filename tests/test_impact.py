@@ -26,6 +26,7 @@ class ImpactTests(unittest.TestCase):
             "docs/map.json": '{"pkg/core.py": 1}',
             ".github/workflows/ci.yml": "run: python3 -m pkg.core\n",
             "pkg/note.md": "pkg/core.py",
+            ".worktrees/copy/pkg/shadow.py": "from pkg import core\nprint(core.X)\n",
         }
         for n in range(14):
             files[f"pkg/user{n}.py"] = "from pkg import core\nprint(core.X)\n"
@@ -38,6 +39,7 @@ class ImpactTests(unittest.TestCase):
         self.assertEqual(out["first_left"], 14 + 1 - FIRST_MAX)  # 14 users and the workflow
         self.assertEqual(listed[0], ".github/workflows/ci.yml")  # what runs it comes before a plain user
         self.assertNotIn("docs/map.json", listed)  # a registry that names it is not a user
+        self.assertNotIn(".worktrees/copy/pkg/shadow.py", listed)  # a copied checkout is not this repository
         self.assertEqual(len(out["tests"]), TESTS_MAX)
         self.assertEqual(out["tests_left"], 9 + 1 - TESTS_MAX)
         self.assertTrue(all("directly" in why for _, why in out["tests"]))
@@ -58,12 +60,59 @@ class ImpactTests(unittest.TestCase):
         self.assertEqual([f for f, _ in out["first"]], ["deploy/run.sh"])
         self.assertEqual([f for f, _ in out["tests"]], ["tests/test_ship.py"])
 
+    def test_an_operation_its_grant_and_the_module_it_is_handed_to(self):  # life-os-v7 #2576
+        files = {
+            "app/threads.py": 'OPS = {"followup_threads": 1}\ndef run(op): ...\n',
+            "app/context.py": "def wire(readers): ...\n",
+            "app/report.py": "def show(rows): ...\n",
+            "app/server.py": "from app import context, report, threads\n"
+            'context.wire({"followup": (lambda: threads.run("x")) if threads else None})\nreport.show(threads.run("x"))\n',
+            "app/ops.json": '[{"name": "followup_threads"}]',
+            "app/access.json": '{"grants": [{"tool": "followup_threads"}]}',
+            "app/other.json": '[{"name": "followup_threads_old"}, "app/threads.py"]',
+        }
+        listed = [f for f, _ in impact(build(files), ["app/threads.py"])["first"]]
+        # not other.json (another operation, a mere mention) and not report.py (it is given a result)
+        self.assertEqual(listed, ["app/access.json", "app/ops.json", "app/context.py", "app/server.py"])
+
+    def test_a_workflow_and_the_stage_it_runs(self):  # life-os-v7 #1697
+        week, goals = ".github/workflows/week.yml", ".github/workflows/goals.yml"
+        files = {
+            "app/week.py": "",
+            "app/goals.py": "",
+            "app/run.py": 'def _goals():\n    from app import goals\nT = {"the-week": lazy("app.week"), "the-goals": _goals}\n',
+            week: "run: python -m app.run the-week --live\n",
+            goals: "run: python -m app.run the-goals\n",
+            "app/jobs.json": '{"week.yml::job": 1}',
+            "app/config.txt": "WEEK_VIEW flag",
+            "other/config.txt": "OTHER flag",
+        }
+        root = build(files)
+        for target, expected in (
+            ("app/week.py", [week]),
+            ("app/goals.py", [goals, "app/run.py"]),
+            (week, ["app/week.py", "app/config.txt", "app/jobs.json"]),
+        ):
+            self.assertEqual([f for f, _ in impact(root, [target])["first"]], expected, target)
+
+    def test_a_link_out_of_the_folder_is_not_read_and_a_table_name_is_never_printed(self):
+        table = 'OPS = {"private_marker": 1}\n'
+        outside = build({"secret.py": table, "secret.json": '{"tool": "private_marker"}'})
+        root = build({"app/real.py": table, "app/ops.json": '{"tool": "private_marker"}'})
+        (root / "app/linked.py").symlink_to(outside / "secret.py")
+        (root / "app/linked.json").symlink_to(outside / "secret.json")
+        with self.assertRaises(SystemExit) as stopped:
+            impact(root, ["app/linked.py"])
+        self.assertEqual(str(stopped.exception), "not a file of the repository: app/linked.py")
+        self.assertEqual(impact(root, ["app/real.py"])["first"], [("app/ops.json", "holds an entry for real.py")])
+
     def test_runs_on_this_repository(self):
         done = subprocess.run(
             [sys.executable, "scripts/impact.py", ".", "brain/graph.py"], check=False, cwd=ROOT, capture_output=True, text=True
         )
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("tests/test_brain_graph.py", done.stdout)
+        self.assertIn("\nNot seen: files found only by a pattern", done.stdout)
 
 
 if __name__ == "__main__":

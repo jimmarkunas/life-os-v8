@@ -2,8 +2,9 @@
 
 Each call leaves one line in `lookups.jsonl` in host.state_dir(), so that a test can see what an assistant looked up:
 time, caller, operation, ids returned or opened, their workspaces and number, status and milliseconds; never a word of the
-question or the answer. A brain_read also leaves `stages`, the milliseconds spent on the page (or file, ticket, calendar,
-memory), its blocks, the sections of a split page and the list of recent changes, never two at once, so what they leave of
+question or the answer. A brain_search or brain_read also leaves `stages`, the milliseconds spent embedding the question or
+memory, on the index and source reads, or on a page (or file, ticket, calendar, memory), its blocks, the sections of a split
+page and the list of recent changes, never two at once, so what they leave of
 the total is the brain's own work; and `notion`, the calls it made to Notion. How often V7's client repeated a call and how
 long it waited is inside those times and not known here. A refused or failed call leaves only time, operation and status.
 A thread of its own writes the file, so an answer never waits for it. Only LOOKUP_READERS get it back, as brain_read
@@ -49,10 +50,18 @@ def _index(host, state):
     tries, since = 0, INDEX_SECONDS  # `since`: seconds since the gateway's own work ran
     while not state["stop"].is_set():
         try:
+            text.warm(host)
+        except Exception:  # noqa: BLE001  a search then asks for the vectors itself
+            pass
+        try:
             state["index"] = text.index(host)
         except Exception as error:  # noqa: BLE001  what is held stays; brain_map says how old it is
             state["index"] = {"status": "SOURCE_UNAVAILABLE", "failure": text.failure(error)}
         if since >= INDEX_SECONDS:  # once a normal pass, not at every retry
+            try:
+                text._recent(host, frozenset(WORKSPACES))  # so that the next `recent` need not read the text of these pages
+            except Exception:  # noqa: BLE001  it then reads them itself
+                pass
             getattr(host, "after_index", lambda: None)()
             since = 0
         if state["index"].get("status") == "ok":
@@ -88,11 +97,25 @@ def _run(op, args, state, timed):
         if op == "brain_map":
             index = state.get("index") or {"status": "NOT_LOADED"}  # its own counts span every workspace
             shown = {k: index[k] for k in ("status", "as_of", "failure") if k in index}
-            return {**graph.brain_map(host, caller), "text_index": {**shown, **text.failed_rows(host, caller, index)}}
+            failed = text.failed_rows(host, caller, index)
+            if index.get("status") == "partial" and not set(WORKSPACES) <= set(host.scope(caller)):
+                shown.pop("failure", None)  # it may be about a workspace this caller cannot see
+                if not failed:
+                    shown["status"] = "ok"
+            answer = graph.brain_map(host, caller)
+            try:
+                rows, numbers = text.source_rows(host, caller)
+            except Refused:
+                raise
+            except Exception:  # noqa: BLE001  the map is still true without them
+                rows, numbers = [], {}
+            for row in failed.get("failed_rows", ()):
+                row["row"] = numbers.get(row["row"], "unknown")
+            return {**answer, "sources": rows or "unknown", "text_index": {**shown, **failed}}
         if op == "brain_find":
             return fit({**graph.brain_find(host, caller, given["query"]), "advise": ADVISE_LINE}, "rows")
         if op == "brain_search":
-            found = text.brain_search(host, caller, given["question"], given.get("workspace"), given.get("limit"))
+            found = text.brain_search(timed, caller, given["question"], given.get("workspace"), given.get("limit"))
             return fit({**found, "advise": ADVISE_LINE}, "passages")
         if str(given["ref"]).strip() == "lookups":
             return _lookups(host, caller, given.get("part"))
@@ -145,6 +168,9 @@ def _log(host, op, args, answer, status, started, timed):
             }
             if timed.spent:
                 line |= {"stages": {k: round(v * 1000) for k, v in timed.spent.items()}, "notion": timed.requests}
+                if getattr(timed, "pace", None):  # the gap before and after; limits that any Notion read of the gateway met meanwhile
+                    (before, had), (after, has) = timed.pace, timed.notion_pace()
+                    line |= {"notion_gap_ms": [round(before * 1000), round(after * 1000)], "notion_limits": has - had}
                 parallel = getattr(timed, "parallel_stages", None)
                 if isinstance(parallel, set) and parallel:
                     line["parallel_stage_sums"] = sorted(parallel)

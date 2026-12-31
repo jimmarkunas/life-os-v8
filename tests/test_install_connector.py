@@ -1,0 +1,139 @@
+"""The installer must pin main, serialize updates, test the staged file and fail closed on incomplete checks."""
+
+import importlib.machinery
+import importlib.util
+import json
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+path = str(Path(__file__).resolve().parents[1] / "connector" / "install-connector")
+spec = importlib.util.spec_from_loader("install", importlib.machinery.SourceFileLoader("install", path))
+install = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(install)
+ORIGINAL_WORKS = install.works
+
+
+class Install(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.bin = Path(folder.name)
+        self.checks = [("completed", "success"), ("completed", "skipped")]
+        self.total_count = None
+        self.calls = []
+        self.works = True
+        (self.bin / "v8_agents.py").write_bytes(b"old")
+        for name, value in (
+            ("BIN", self.bin),
+            ("github", self.github),
+            ("works", lambda path: self.works and path.read_bytes() in (b"new", b"old")),
+        ):
+            patch = mock.patch.object(install, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def github(self, asked, *_):
+        self.calls.append(asked)
+        if asked == "git/ref/heads/main":
+            return json.dumps({"object": {"sha": "c1"}})
+        if "check-runs" in asked:
+            count = len(self.checks) if self.total_count is None else self.total_count
+            return json.dumps({"total_count": count, "check_runs": [{"status": status, "conclusion": result} for status, result in self.checks]})
+        return b"new"
+
+    def files(self):
+        return {one.name: one.read_bytes() for one in self.bin.iterdir() if not one.name.endswith(".lock")}
+
+    def test_branch_ref_commit_and_file_are_pinned_to_the_same_sha(self):
+        self.assertEqual(install.main([]), 0)
+        self.assertEqual(self.calls[0], "git/ref/heads/main")
+        self.assertIn("commits/c1/check-runs", self.calls[1])
+        self.assertIn("contents/connector/agents.py?ref=c1", self.calls[2])
+
+    def test_skipped_and_neutral_checks_pass_but_failed_cancelled_or_missing_checks_refuse(self):
+        self.checks = [("completed", "skipped"), ("completed", "neutral")]
+        self.assertEqual(install.main([]), 0)
+        for checks, total in (
+            ([("completed", "failed")], None),
+            ([("completed", "cancelled")], None),
+            ([("completed", None)], None),
+            ([("in_progress", None)], None),
+            ([], None),
+            ([("completed", "success")], 2),
+        ):
+            self.bin.joinpath("v8_agents.py").write_bytes(b"old")
+            self.bin.joinpath("v8_agents.py.previous").unlink(missing_ok=True)
+            self.checks, self.total_count = checks, total
+            self.assertEqual((install.main([]), self.files()), (2, {"v8_agents.py": b"old"}))
+
+    def test_new_file_is_tested_under_a_temporary_name_before_replace(self):
+        live = self.bin / "v8_agents.py"
+        checked = []
+
+        def works(staged):
+            checked.append(staged)
+            self.assertNotEqual(staged, live)
+            self.assertEqual(staged.parent, live.parent)
+            self.assertEqual(live.read_bytes(), b"old")
+            return staged.read_bytes() == b"new"
+
+        with mock.patch.object(install, "works", works):
+            self.assertEqual(install.main([]), 0)
+        self.assertTrue(checked[0].name.startswith(".v8_agents.py."))
+        self.assertEqual(live.read_bytes(), b"new")
+
+    def test_two_runs_cannot_enter_install_logic_at_the_same_time(self):
+        entered, release, second_started = threading.Event(), threading.Event(), threading.Event()
+        calls = []
+
+        def slow_merged():
+            calls.append("merged")
+            if len(calls) == 1:
+                entered.set()
+                release.wait(2)
+            return "c1", b"new"
+
+        with mock.patch.object(install, "merged", slow_merged):
+            first = threading.Thread(target=install.main, args=([],))
+            second = threading.Thread(target=lambda: (second_started.set(), install.main([])))
+            first.start()
+            self.assertTrue(entered.wait(1))
+            second.start()
+            self.assertTrue(second_started.wait(1))
+            time.sleep(0.05)
+            self.assertEqual(calls, ["merged"])
+            release.set()
+            first.join(2)
+            second.join(2)
+        self.assertFalse(first.is_alive() or second.is_alive())
+        self.assertEqual(calls, ["merged", "merged"])
+
+    def test_hook_probe_loads_only_the_hook_command_without_sending_or_starting(self):
+        calls = []
+
+        def run(command, **kwargs):
+            calls.append((command, kwargs))
+            return mock.Mock(returncode=0, stderr=b"", stdout=b"")
+
+        with mock.patch.object(install.subprocess, "run", run):
+            self.assertTrue(ORIGINAL_WORKS(self.bin / "v8_agents.py"))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][0][-1], "list")
+        self.assertEqual(calls[1][0][-2:], ["hook", "claude"])
+        self.assertEqual(calls[1][1]["input"], b"{}")
+
+    def test_a_green_main_is_installed_repeat_keeps_backup_and_rollback_restores(self):
+        self.assertEqual(install.main([]), 0)
+        self.assertEqual(self.files(), {"v8_agents.py": b"new", "v8_agents.py.previous": b"old"})
+        self.assertEqual(install.main([]), 0)
+        self.assertEqual(self.files()["v8_agents.py.previous"], b"old")
+        self.assertEqual(install.main(["--rollback"]), 0)
+        self.assertEqual(self.files()["v8_agents.py"], b"old")
+
+
+if __name__ == "__main__":
+    unittest.main()

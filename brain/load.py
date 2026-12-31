@@ -8,12 +8,24 @@ AREA_V8 is ever written. A link whose end is not a record of the load is dropped
 source list (sources.py) says which Notion tables and which Jira project to read. A source that fails to read keeps the rows
 last loaded for it and is named in the counts; a source the list no longer holds is hidden. The area is never emptied."""
 
+import http.client
+import os
 import re
 import types
 from collections import Counter
 
-from brain import sources
-from brain.contract import AREA_V7, AREA_V8, FIELDS, KINDS, LINKS, WORKSPACES
+from brain import sources, states
+from brain.contract import (
+    AREA_V7,
+    AREA_V8,
+    FIELDS,
+    KINDS,
+    LINKS,
+    WORKSPACES,
+    decode_conflicts,
+    encode_conflicts,
+    merge_versions,
+)
 
 MAX_RECORDS, MAX_LINKS = 45000, 90000
 # a database is known by the columns it has, never by its name in the source list
@@ -31,6 +43,7 @@ _EVIDENCE = frozenset(("Employer or client", "Role and level", "Industry", "Prog
 # two tables that career.py loads, under the source names V7 gives them, so that both areas hold one and the same record
 CAREER = {"skills": "notion:skills-and-tools", "evidence": "notion:career-evidence"}
 NO_ROUTE = "other / unknown"
+FOLLOWUPS = "followup:personal"  # V7's name for the store, so that both areas hold one and the same promise
 COMMITMENT_TYPES = ("Commitment", "Milestone")  # a dated promise: this ticket type only, never a guess from words
 _NUMBER = (
     r"(?:\d[\d.,]*|(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|forty|fifty"
@@ -47,6 +60,7 @@ _MONEY = (
 _JIRA_REF = re.compile(r"^jira:project ([A-Z][A-Z0-9]+)$")
 _META = ("name", "day", "decided")  # a `meta` row keeps its title, its day and its workspace only
 _SPLIT, _DAY = re.compile(r"[,;/\n]+"), re.compile(r"^20\d\d-\d\d-\d\d$")
+_SUPERSEDED = re.compile(r"\bsuperseded by\b", re.IGNORECASE)
 _SOURCE = re.compile(r"^[a-z]+:[A-Za-z0-9][A-Za-z0-9._/#-]{0,119}$")
 _OWN = re.compile(
     r"own product \(([^)]*)\)", re.IGNORECASE
@@ -87,7 +101,7 @@ def _pairs(spec):
 
 
 _PAIRS = {name: _pairs(spec) for name, spec in LINKS.items()}
-_COMMON = ("kind", "ws", "key", "source", "source_version", "suppressed")
+_COMMON = ("kind", "ws", "key", "source", "source_version", "suppressed", "conflicts")
 
 
 def check_record(rec):
@@ -97,6 +111,16 @@ def check_record(rec):
     if not _SOURCE.match(rec.get("source", "")) or not _DAY.match(rec.get("source_version", "")):
         raise ValueError("SOURCE_NOT_ALLOWED")
     fields = {f.rstrip("[]"): f.endswith("[]") for f in FIELDS.get(rec["kind"], ())}
+    if "conflicts" in rec and (
+        not isinstance(rec["conflicts"], list)
+        or any(
+            not isinstance(item, dict)
+            or set(item) != {"field", "value", "source", "date"}
+            or not all(isinstance(item.get(k), str) for k in ("field", "source", "date"))
+            for item in rec["conflicts"]
+        )
+    ):
+        raise ValueError("FIELD_NOT_ALLOWED")
     for name, value in rec.items():
         if name in _COMMON:
             continue
@@ -122,8 +146,9 @@ def check_link(link, records):
 
 # ------------------------------------------------------------------------------------------------ the rows
 class _Build:
-    def __init__(self, v7, label, day, notes):
+    def __init__(self, v7, label, day, notes, pages=()):
         self.v7, self.label, self.day, self.notes = v7, label, day, notes
+        self.pages = dict(pages)  # {page id: (workspace, title)} of the source list: the only pages a link may name
         self.records, self.links = {}, {}
 
     def node(self, kind, ws, key, **fields):
@@ -133,10 +158,10 @@ class _Build:
         self.records[rid] = {**self.records.get(rid, {}), **rec}
         return rid
 
-    def link(self, kind, src, dst, basis="confirmed"):
+    def link(self, kind, src, dst, basis="confirmed", version=None):
         ws = src.split("/", 1)[0]
         link = {"type": kind, "src": src, "dst": dst, "ws": ws, "true_from": "unknown", "true_until": "unknown",
-                "seen_on": self.day, "source": self.label, "source_version": self.day, "basis": basis,
+                "seen_on": self.day, "source": self.label, "source_version": version or self.day, "basis": basis,
                 "confidence": "high" if basis == "confirmed" else "medium", "suppressed": False}  # fmt: skip
         self.links[self.v7.gw.link_id(link)] = link
 
@@ -210,13 +235,30 @@ def _jira(rows, build, rules=()):
 
 
 def _decisions(rows, build, _rules=()):
-    """TGP when anything of the row names TGP, else Bytalos. A row with a money amount never enters the graph."""
+    """TGP when anything of the row names TGP, else Bytalos. A row with a money amount never enters the graph. Links only
+    where the row itself holds one: to a page of the source list, and to the row that superseded it. None for TGP."""
+    ids = {}
     for r in rows:
         if _MONEY.search(f"{r.get('title')} {r.get('all')}") or not r.get("id"):
             continue
         ws = sources.workspace(None, r.get("title"), r.get("all"), default="Bytalos")
-        build.node("Decision", ws, build.v7.id_key("decision", r["id"]), name=_text(r.get("title")),
-                   decided=_day(r.get("day")), status=_text(r.get("status"), 40))  # fmt: skip
+        ids[r["id"].replace("-", "")] = rid = build.node(
+            "Decision", ws, build.v7.id_key("decision", r["id"]), name=_text(r.get("title")),
+            decided=_day(r.get("day")), status=_text(r.get("status"), 40))  # fmt: skip
+        for page in dict.fromkeys(r.get("cites") or ()) if ws != "TGP" else ():
+            listed, title = build.pages.get(page, (None, None))
+            if listed == ws:  # V8's own copy of the page, under the ref that opens it
+                build.link("DOCUMENTED_IN", rid, build.node("Page", ws, build.v7.id_key("page", page), name=title, source=f"notion:{page}"))
+            else:
+                build.notes["cited_page_not_listed"] += 1
+    for r in rows:
+        old, new = ids.get(str(r.get("id")).replace("-", "")), r.get("superseded_by") or ()
+        if old and new and str(r.get("status")).strip().lower() == "superseded" and not old.startswith("TGP/"):
+            other = ids.get(new[0]) if len(new) == 1 else None  # two rows named: which one replaced it is not said
+            if other and other != old and other.split("/")[0] == old.split("/")[0]:
+                build.link("REPLACES", other, old)
+            else:
+                build.notes["superseded_by_no_row_here"] += 1
 
 
 def _meetings(rows, build, _rules=()):
@@ -249,6 +291,17 @@ def _prop(p):
     if kind == "people":
         return [o.get("name", "") for o in value or ()]
     return (value or {}).get("start", "") if kind == "date" else str(value) if kind in ("number", "url") else ""
+
+
+def _mentions(p):
+    """[(where in the text, page id without dashes)] of the pages a text cell links to; a linked database is none."""
+    out, at = [], 0
+    for part in p.get("rich_text") or ():
+        mention = part.get("mention") or {}
+        if mention.get("type") == "page":
+            out.append((at, mention["page"]["id"].replace("-", "")))
+        at += len(part.get("plain_text", ""))
+    return out
 
 
 def _words(value):
@@ -308,7 +361,8 @@ def _database(readers, source_id):
     for page in _pages(readers, source_id):
         props = {n: _prop(p) for n, p in page["properties"].items()}
         title = next((props[n] for n, p in page["properties"].items() if p.get("type") == "title"), "")
-        out.append({"id": page["id"], "props": props, "title": title})
+        mentions = {n: _mentions(p) for n, p in page["properties"].items()}
+        out.append({"id": page["id"], "props": props, "title": title, "mentions": mentions})
     return out
 
 
@@ -367,7 +421,10 @@ def _read(name, ref, readers):
                      markets=p.get("Markets", ""))  # fmt: skip
         elif name == "decisions":
             r.update(day=p.get("Decision Date", ""), category=p.get("Category", ""), status=p.get("Status", ""),
-                     text=" ".join(flat(p.get(c, "")) for c in ("Decision", "Rationale", "Implications")))  # fmt: skip
+                     text=" ".join(flat(p.get(c, "")) for c in ("Decision", "Rationale", "Implications")),
+                     cites=[i for _, i in r["mentions"].get("Evidence / Links", ())])  # fmt: skip
+            said = [(_SUPERSEDED.search(flat(p[c])), found) for c, found in r["mentions"].items() if found]
+            r["superseded_by"] = sorted({i for at, found in said if at for where, i in found if where >= at.end()})
         else:
             r.update(
                 day=p.get("Meeting date", ""), ws=p.get("Filed to") or p.get("File as", ""), status=p.get("Status", "")
@@ -394,13 +451,16 @@ def _checked(records, notes):
     return out
 
 
-def _collect(readers, v7, day, listing, extra=None):
+def _collect(readers, v7, day, listing, extra=None, labels=None):
     """-> (done, failed, notes, uses): done {source: (records, links)}, failed {source: code}, notes counts by name, uses
     {ref: use} of the source list. `listing` is sources.read(readers), read once by the caller. `extra` is career.py's
-    (records, links, failed), every row carrying its ref as `source`. A source that builds no rows is failed."""
+    (records, links, failed), every row carrying its ref as `source`. A source that builds no rows is failed.
+    `labels`, when given, is filled with {ref: the source name of its rows} for the tables that career.py reads."""
     table, rules = listing
     notes, done, failed = Counter(), {}, {}
     uses = {r["ref"].strip("` "): r["use"].strip().lower() for r in table}
+    pages = {ref.split(":", 1)[1].replace("-", ""): (r["workspace"].strip(), _text(r["what"]))
+             for r in table if (ref := r["ref"].strip("` ")).startswith("notion:") and uses[ref] in ("load", "text")}  # fmt: skip
     for ref, use in uses.items():
         if not ref.startswith(("jira:", "notiondb:")) or use not in ("load", "meta"):
             continue
@@ -411,8 +471,10 @@ def _collect(readers, v7, day, listing, extra=None):
                 failed[label] = "UNKNOWN_REF"
                 continue
             if name in CAREER:
+                if labels is not None:
+                    labels[ref] = CAREER[name]
                 continue  # career.py reads it
-            build = _Build(v7, label, day, notes)
+            build = _Build(v7, label, day, notes, pages)
             BUILDERS[name](_read(name, ref, readers), build, rules)
             records, links = _checked(build.records, notes), build.links
             if use == "meta":  # title, day and workspace only
@@ -448,15 +510,26 @@ def _collect(readers, v7, day, listing, extra=None):
 
 
 def _merge(done, held=None, notes=None):
-    """Earlier rows of a failed source go first and a fresh row with the same id replaces them. A link that is not
-    allowed, or has an end that is not here, is left out and counted; it never stops the load."""
+    """Keep held rows when a source failed; merge matching ids by owner/date with the later reader as fallback.
+    A link that is not allowed, or has an end that is not here, is left out and counted; it never stops the load."""
     notes = Counter() if notes is None else notes
-    records, links, fresh = dict((held or ({}, {}))[0]), dict((held or ({}, {}))[1]), set()
+    held_records, held_links = (held or ({}, {}))
+    replace_ids = set()
+    for source, (recs, _) in done.items():
+        for rid, rec in recs.items():
+            old = held_records.get(rid)
+            if old and old.get("source") == source and not set(rec) <= set(_COMMON):
+                if not ("claimed" in old and "claimed" not in rec):
+                    replace_ids.add(rid)
+    records = {rid: rec for rid, rec in held_records.items() if rid not in replace_ids}
+    links, fresh = dict(held_links), set()
     for recs, lks in done.values():
         for rid, rec in recs.items():
+            if rid in records and set(rec) <= set(_COMMON):
+                continue  # the bare end of a link (commitments.py): it never takes the place or the source of a full row
             if rid not in fresh and "claimed" in records.get(rid, {}) and "claimed" not in rec:
                 continue  # his skills table could not be read: another source of the same skill does not undo his claim
-            records[rid] = {**records[rid], **rec} if rid in fresh else rec
+            records[rid] = merge_versions(records[rid], rec) if rid in records else rec
             fresh.add(rid)
         links.update(lks)
     good = {}
@@ -482,7 +555,12 @@ def _area(drv, v7):
     """What the area holds, hidden rows too: ({id: record}, {id: link})."""
     gw, nodes, links = v7.gw, {}, {}
     for row in drv._run(gw.READ_AREA_NODES, {"ns": AREA_V8}):
-        nodes[row["p"]["id"]] = {k: v for k, v in row["p"].items() if k not in ("ns", "id")}
+        props = {k: v for k, v in row["p"].items() if k not in ("ns", "id")}
+        if "conflicts" in props:
+            props["conflicts"] = decode_conflicts(props["conflicts"])
+            if not props["conflicts"]:
+                props.pop("conflicts")
+        nodes[row["p"]["id"]] = props
     for row in drv._run(gw.READ_AREA_LINKS, {"ns": AREA_V8}):
         rest = {k: v for k, v in row["p"].items() if k not in ("ns", "id")}
         links[row["p"]["id"]] = {"type": row["t"], "src": row["src"], "dst": row["dst"], **rest}
@@ -496,7 +574,17 @@ def _write(drv, v7, ns, nodes, links):
     gw = v7.gw
     drv._run(gw.LOAD_BUMP, {"ns": ns})
     for kind, text in gw.NODE_WRITE.items():
-        batch = [{"id": i, "p": n} for i, n in nodes.items() if n["kind"] == kind]
+        batch = []
+        for ident, node in nodes.items():
+            if node["kind"] != kind:
+                continue
+            props = {**node}
+            if "conflicts" in props:
+                if props["conflicts"]:
+                    props["conflicts"] = encode_conflicts(props["conflicts"])
+                else:
+                    props.pop("conflicts")
+            batch.append({"id": ident, "p": props})
         for at in range(0, len(batch), 500):
             drv._run(text, {"ns": ns, "rows": batch[at : at + 500]})
     for kind, text in gw.LINK_WRITE.items():
@@ -513,13 +601,14 @@ def load(driver, collected, v7):
     holds is hidden. -> counts: records, links, written, hidden, held, failed, notes."""
     done, failed, notes, uses = collected
     have_nodes, have_links = _area(driver, v7)
-    now = Counter(n["source"] for n in have_nodes.values() if not n.get("suppressed"))
+    # a page is no source's own row: it is the end of a decision's link, and stays as long as that link does
+    now = Counter(n["source"] for n in have_nodes.values() if not n.get("suppressed") and n["kind"] != "Page")
     keep = set(failed)
     career = lambda label: label.startswith(("notion:", "drive:"))
     broken = any(career(ref) for ref in failed)  # pages below a page that failed are not known, so nothing of career is hidden
     for label, was in now.items():
         if label in done:
-            if len(done[label][0]) * 2 < was:
+            if len(done[label][0]) * 2 < was and label != FOLLOWUPS:  # promises may all be kept in one day
                 failed[label] = "EMPTY_SOURCE"
                 keep.add(label)
         elif label not in keep and career(label) and uses.get(label, "load") == "load":
@@ -529,11 +618,15 @@ def load(driver, collected, v7):
             elif broken:
                 keep.add(label)
                 notes["career_not_tried"] += 1
+    held_links = {i: e for i, e in have_links.items()
+                  if (e["source"] in keep or (broken and career(e["source"]))) and not e.get("suppressed")}  # fmt: skip
+    out = {ref.replace("-", "") for ref, use in uses.items() if use == "out"}
+    cited = {e["dst"] for e in held_links.values() if e["type"] == "DOCUMENTED_IN"}
     held = (
-        {i: n for i, n in have_nodes.items() if n["source"] in keep and not n.get("suppressed")},
-        {i: e for i, e in have_links.items()
-         if (e["source"] in keep or (broken and career(e["source"]))) and not e.get("suppressed")},
-    )
+        {i: n for i, n in have_nodes.items() if not n.get("suppressed")
+         and (n["source"] in keep or (i in cited and n["kind"] == "Page" and n["source"] not in out))},
+        held_links,
+    )  # fmt: skip
     records, links = _merge(done, held, notes)
     want_nodes = {i: {**n, "suppressed": False} for i, n in records.items()}
     want_links = {i: {**e, "suppressed": False} for i, e in links.items()}
@@ -559,18 +652,24 @@ def load(driver, collected, v7):
 
 
 def _store(login, v7):
-    """A driver that sends only the fixed statements of the load and the two database totals."""
+    """A driver that sends only the fixed statements of the load and the two database totals. A read whose answer was cut off
+    on its way is asked once more: V7's driver lets that error through. A write is never repeated."""
     from lifeos.platform.graph.graph_aura import HttpDriver
 
     gw = v7.gw
+    reads = frozenset({gw.READ_AREA_NODES, gw.READ_AREA_LINKS, *v7.totals})
 
     class Store(HttpDriver):
         def __init__(self, uri, user, password):
             super().__init__(uri, user, password, read_only=False)
-            self._allowed = frozenset({gw.LOAD_BUMP, gw.READ_AREA_NODES, gw.READ_AREA_LINKS, *v7.totals,
-                                       *gw.NODE_WRITE.values(), *gw.LINK_WRITE.values()})  # fmt: skip
+            self._allowed = reads | {gw.LOAD_BUMP, *gw.NODE_WRITE.values(), *gw.LINK_WRITE.values()}
 
         def _run(self, text, params):
+            try:
+                return super()._run(text, params).data()
+            except http.client.IncompleteRead:
+                if text not in reads:
+                    raise
             return super()._run(text, params).data()
 
     return Store(*login)
@@ -594,24 +693,55 @@ def _people(collected, readers, table, driver, v7):
         failed[people.SOURCE] = "SOURCE_UNAVAILABLE"
 
 
+def _commitments(collected, table, driver, v7, day):
+    """Who owes whom, from the follow-up store: one more source, switched by its row in the source list. A failure of any
+    kind keeps the rows last loaded for it."""
+    from brain import commitments
+
+    done, failed, notes, _ = collected
+    if not commitments.listed(table):
+        return
+    try:
+        build = _Build(v7, FOLLOWUPS, day, notes)
+        commitments.build(build, driver)
+        done[FOLLOWUPS] = (_checked(build.records, notes), build.links)
+    except (Exception, SystemExit) as error:  # noqa: BLE001 - V7's login loader ends with SystemExit
+        notes["followups:" + commitments.reason(error)] += 1
+        failed[FOLLOWUPS] = "SOURCE_UNAVAILABLE"
+
+
 def refresh(readers, career, login=None, day=None, v7=None):
     """The refresh job's call. Reads the source list once, gives its rows to career.rows(readers, rows) and builds the rows
     of this file; written when `login` = (uri, user, password) is given.
-    -> counts per source, kind and workspace, and the load's own counts when written. Nothing else leaves it."""
+    -> counts per source, kind and workspace, and the load's own counts when written. Only the state of each row of the
+    source list leaves it too: when written by the service, for the gateway (states.py)."""
+    from brain import people
+
     v7 = v7 or _v7()
-    listing = sources.read(readers)
-    collected = _collect(readers, v7, day or readers.today(), listing, career.rows(readers, listing[0]))
+    listing, day = sources.read(readers), day or readers.today()
+    labels, tops = {}, {}
+    collected = _collect(readers, v7, day, listing, career.rows(readers, listing[0], tops), labels)
     driver = _store(login, v7) if login else None
     _people(collected, readers, listing[0], driver, v7)
-    done, failed, notes, _ = collected
+    _commitments(collected, listing[0], driver, v7, day)
+    done, failed, notes, uses = collected
     counts = {"sources": {k: [len(r), len(e)] for k, (r, e) in done.items()}}
     if driver:
         counts["load"] = load(driver, collected, v7)
+        labels = {ref: people.SOURCE if use == "people" else _label(ref) for ref, use in uses.items()} | labels
+        found = states.of_refresh(uses, done, failed, labels, tops)
+        counts["states"] = dict(Counter(state for state, _ in found.values()))
+        if folder := os.environ.get("STATE_DIRECTORY", "").split(":")[0]:
+            try:
+                states.write(found, folder)
+            except OSError:  # the load itself is done; the gateway then says how old the last result is
+                notes["states_not_written"] += 1
     records, links = _merge(done, None, notes)
     claimed = {i for i, r in records.items() if r.get("claimed") == "yes"}
     shown = {e["dst"] for e in links.values() if e["type"] == "DEMONSTRATES"}
     counts["claimed skills"] = {"all": len(claimed), "no experience": len(claimed - shown)}
     counts["people"] = {f: sum(f in r for r in records.values() if r["kind"] == "Person") for f in FIELDS["Person"]}
+    counts["links"] = dict(sorted(Counter(f"{e['ws']} {e['type']} {e['basis']}" for e in links.values()).items()))
     for key, name in (("kind", "kinds"), ("ws", "workspaces")):
         counts[name] = {
             k: sum(r[key] == k for r in records.values()) for k in sorted({r[key] for r in records.values()})

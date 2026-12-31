@@ -1,4 +1,6 @@
 import hashlib
+import http.client
+import json
 import os
 import types
 import unittest
@@ -117,8 +119,8 @@ class Fake:
             record_id=lambda n: f"{n['ws']}/{n['kind']}:{n['key']}",
             link_id=lambda e: f"{e['ws']}/{e['type']}|{e['src']}|{e['dst']}|{e['true_from']}|{e['source']}",
             LOAD_BUMP="bump", READ_AREA_NODES="rn", READ_AREA_LINKS="rl",
-            NODE_WRITE={k: "w:" + k for k in ("Company", "Industry", "Project", "Task", "Commitment", "Decision", "Meeting", "Person", "Skill")},
-            LINK_WRITE={k: "l:" + k for k in ("IN_INDUSTRY", "PART_OF", "BLOCKS", "ATTENDED")},
+            NODE_WRITE={k: "w:" + k for k in ("Company", "Industry", "Project", "Task", "Commitment", "Decision", "Meeting", "Person", "Skill", "Page")},
+            LINK_WRITE={k: "l:" + k for k in ("IN_INDUSTRY", "PART_OF", "BLOCKS", "ATTENDED", "DOCUMENTED_IN", "REPLACES", "OWES")},
             LINK_FIELDS=("ws", "true_from", "true_until", "seen_on", "source", "source_version", "basis", "confidence", "suppressed"),
         )  # fmt: skip
         self.totals = ("tn", "tl")
@@ -259,7 +261,7 @@ class LoadTest(unittest.TestCase):
 
     def test_refresh_counts_and_career_rows(self):
         v7 = Fake()
-        career = types.SimpleNamespace(rows=lambda readers, table: ([], [], ["drive:cv"]))
+        career = types.SimpleNamespace(rows=lambda readers, table, tops=None: ([], [], ["drive:cv"]))
         counts = load.refresh(Readers(), career, v7=v7)
         self.assertEqual(counts["people"], {"job_title": 0, "connected_on": 0})  # the list names no export
         self.assertEqual(counts["failed"], {"drive:cv": "SOURCE_UNAVAILABLE", "notiondb:z": "UNKNOWN_REF"})
@@ -343,6 +345,108 @@ class LoadTest(unittest.TestCase):
         done, _, notes, _ = collect(Readers(rules=[]), v7)
         self.assertEqual(notes["own_rule_missing"], 1)
         self.assertEqual({r["ws"] for r in done["jira:BAD"][0].values() if r["kind"] == "Project"}, {"TGP"})
+
+    def test_fresh_same_source_replaces_held_row_including_removed_fields(self):
+        rid = "Personal/Task:fixture"
+        old = {"kind": "Task", "ws": "Personal", "key": "fixture", "source": "jira:project LOS8",
+               "source_version": "2026-12-20", "name": "Old", "status": "Blocked", "due": "2026-12-21"}
+        fresh = {"kind": "Task", "ws": "Personal", "key": "fixture", "source": "jira:project LOS8",
+                 "source_version": "2026-12-31", "name": "Current"}
+        records, _ = load._merge({"jira:project LOS8": ({rid: fresh}, {})}, ({rid: old}, {}))
+        self.assertEqual(records[rid], fresh)
+
+    def test_same_source_held_replacement_is_independent_of_two_source_order(self):
+        rid = "Personal/Task:fixture"
+        held = {"kind": "Task", "ws": "Personal", "key": "fixture", "source": "jira:project LOS8",
+                "source_version": "2026-12-20", "name": "Old title", "status": "Blocked", "due": "2026-12-21"}
+        jira = {"kind": "Task", "ws": "Personal", "key": "fixture", "source": "jira:project LOS8",
+                "source_version": "2026-12-31", "status": "To Do"}
+        todoist = {**jira, "source": "todoist:personal", "source_version": "2026-12-30", "name": "Fresh title",
+                   "status": "Done"}
+        for order in ((todoist, jira), (jira, todoist)):
+            done = {row["source"]: ({rid: row}, {}) for row in order}
+            records, _ = load._merge(done, ({rid: held}, {}))
+            self.assertEqual((records[rid].get("due"), records[rid]["name"]), (None, "Fresh title"))
+            self.assertEqual([conflict["field"] for conflict in records[rid]["conflicts"]], ["status"])
+
+    def test_conflicts_are_stored_as_json_strings_read_back_and_removed_when_resolved(self):
+        rid = "Personal/Task:fixture"
+        jira = {"kind": "Task", "ws": "Personal", "key": "fixture", "source": "jira:project LOS8",
+                "source_version": "2026-12-20", "status": "To Do"}
+        todoist = {**jira, "source": "todoist:personal", "source_version": "2026-12-29", "status": "Done"}
+        wanted = [{"field": "status", "value": "Done", "source": "todoist:personal", "date": "2026-12-29"}]
+        collected = ({"jira:project LOS8": ({rid: jira}, {}), "todoist:personal": ({rid: todoist}, {})}, {}, {}, {})
+        v7 = Fake()
+
+        first = load.load(v7, collected, v7)
+        stored = v7.n[rid]["conflicts"]
+        self.assertEqual(len(stored), 1)
+        self.assertIsInstance(stored[0], str)
+        self.assertEqual(list(json.loads(stored[0])), ["field", "value", "source", "date"])
+        self.assertEqual(load._area(v7, v7)[0][rid]["conflicts"], wanted)
+        writes = sum(text_.startswith("w:") for text_, _ in v7.log)
+        self.assertGreater(first["written"], 0)
+
+        again = load.load(v7, collected, v7)
+        self.assertEqual((again["written"], sum(text_.startswith("w:") for text_, _ in v7.log)), (0, writes))
+
+        withdrawn = ({"jira:project LOS8": ({rid: jira}, {})}, {}, {}, {})
+        load.load(v7, withdrawn, v7)
+        self.assertNotIn("conflicts", v7.n[rid])
+
+        load.load(v7, collected, v7)
+        resolved = {**todoist, "status": "To Do"}
+        clean = ({"jira:project LOS8": ({rid: jira}, {}), "todoist:personal": ({rid: resolved}, {})}, {}, {}, {})
+        load.load(v7, clean, v7)
+        self.assertNotIn("conflicts", v7.n[rid])
+
+        suppressed = {**todoist, "suppressed": True}
+        merged = load.merge_versions(jira, suppressed)
+        self.assertNotIn("conflicts", merged)
+        self.assertEqual(merged["status"], "To Do")
+
+    def test_owner_wins_in_either_reader_order_and_keeps_the_other_value(self):
+        rid = "Personal/Task:fixture"
+        jira = {"kind": "Task", "ws": "Personal", "key": "fixture", "source": "jira:project LOS8",
+                "source_version": "2026-12-20", "status": "To Do", "due": "2027-01-12"}
+        todoist = {**jira, "source": "todoist:personal", "source_version": "2026-12-29", "status": "Done",
+                   "due": "2026-12-30"}
+        for sources in ((todoist, jira), (jira, todoist)):
+            done = {row["source"]: ({rid: row}, {}) for row in sources}
+            records, _ = load._merge(done)
+            self.assertEqual((records[rid]["source"], records[rid]["source_version"], records[rid]["status"]),
+                             ("jira:project LOS8", "2026-12-20", "To Do"))
+            self.assertEqual(
+                records[rid]["conflicts"],
+                [
+                    {"field": "status", "value": "Done", "source": "todoist:personal", "date": "2026-12-29"},
+                    {"field": "due", "value": "2026-12-30", "source": "todoist:personal", "date": "2026-12-29"},
+                ],
+            )
+
+    def test_a_read_whose_answer_was_cut_off_is_asked_once_more_and_a_write_never(self):
+        v7, cut, asked = Fake(), http.client.IncompleteRead(b"x"), []
+
+        class Driver:
+            def __init__(self, *_, **__):
+                pass
+
+            def _run(self, text, params):
+                asked.append(text)
+                if (answer := answers.pop(0)) is cut:
+                    raise cut
+                return types.SimpleNamespace(data=lambda: answer)
+
+        names = {"lifeos": None, "lifeos.platform": None, "lifeos.platform.graph": None, "lifeos.platform.graph.graph_aura": types.SimpleNamespace(HttpDriver=Driver)}
+        with mock.patch.dict("sys.modules", {n: m or types.ModuleType(n) for n, m in names.items()}):
+            store = load._store(("uri", "user", "password"), v7)
+        answers = [cut, [1]]
+        self.assertEqual(store._run("rn", {}), [1])
+        for text, tries in (("rn", 2), ("w:Company", 1), ("bump", 1)):
+            answers, asked[:] = [cut, cut, [1]], []
+            with self.assertRaises(http.client.IncompleteRead):
+                store._run(text, {})
+            self.assertEqual(asked, [text] * tries)
 
 
 if __name__ == "__main__":

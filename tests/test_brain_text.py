@@ -249,6 +249,15 @@ class Text(unittest.TestCase):
             text._KEPT.clear()
             self.assertEqual(ask("bea"), whole)
             self.assertIsNone(text._KEPT["v8"][1])
+        with sqlite3.connect(":memory:") as db:
+            db.execute("CREATE TABLE passage (id INTEGER, vector BLOB)")
+            db.executemany("INSERT INTO passage VALUES (?, ?)", rows[:8])
+            for most, held in ((8, 8), (7, 0)):  # just at the limit, and one row over it: never more made than may be held
+                with mock.patch.multiple(text, PART=5, ROWS=most), mock.patch.object(text, "_Pile", side_effect=text._Pile) as made:
+                    piles = text._piles("limit", most, db, "SELECT id, vector FROM passage")
+                    self.assertLessEqual(sum(len(c.args[0]) for c in made.call_args_list), most)
+                    self.assertEqual(sum(len(p.rows) for p in text._KEPT["limit"][1] or []), held)
+                    self.assertEqual(sum(len(p.rows) for p in piles), 8)
         text._KEPT.clear()
         with sqlite3.connect(f"{self.host.folder}/text.sqlite") as db:
             db.execute("DELETE FROM passage WHERE ref LIKE 'drive:%'")

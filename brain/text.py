@@ -172,12 +172,12 @@ def _piles(name, stamp, db, sql, keep=True):
     one search at a time. So what is in memory has a limit however large an index grows."""
 
     def make():
-        held, count = [], 0
-        for pile in _read(db, sql):
-            held.append(pile)
-            count += len(pile.rows)
-            if count > ROWS:
+        held, left, rows = [], ROWS, db.execute(sql)
+        while part := rows.fetchmany(min(PART, left + 1)):  # one row over the limit tells, before it is made into a _Pile
+            left -= len(part)
+            if left < 0:
                 return None
+            held.append(_Pile(part))
         return held
 
     def again():

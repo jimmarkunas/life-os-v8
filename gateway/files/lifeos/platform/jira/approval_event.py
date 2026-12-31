@@ -67,8 +67,16 @@ def _has_ticket(content, ticket):
     return bool(re.search(rf"(?<![A-Z0-9-]){re.escape(ticket)}(?![A-Z0-9-])", content, re.IGNORECASE))
 
 
+def _only_ticket(content, ticket):
+    """An approval must name exactly one Jira-like ticket key, and it must be this ticket."""
+    keys = re.findall(r"(?<![A-Z0-9-])[A-Z][A-Z0-9]+-\d+(?![A-Z0-9-])", content, re.IGNORECASE)
+    return len(keys) == 1 and keys[0].casefold() == ticket.casefold()
+
+
 def _yes(content, ticket):
-    return (_has_ticket(content, ticket) and re.match(r"^[ \t]*yes\b", content, re.IGNORECASE)
+    quoted_or_reported = re.search(r"['\"“”‘’]|\b(?:quote[sd]?|reported|forwarded)\b", content, re.IGNORECASE)
+    return (_only_ticket(content, ticket) and not quoted_or_reported
+            and re.match(r"^[ \t]*yes\b", content, re.IGNORECASE)
             and not re.search(r"\b(?:no|not|never|withdraw\w*)\b", content, re.IGNORECASE))
 
 

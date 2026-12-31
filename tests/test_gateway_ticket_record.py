@@ -90,6 +90,34 @@ def load_ops():
     return ops
 
 
+def approval_result(content, ticket_key, public_key, events):
+    ticket, ops = load(), load_ops()
+    event = signed_event(content)
+
+    class Relay:
+        def _query(self, _community, query):
+            return [row for row in events if "ids" not in query or row["id"] in query["ids"]]
+
+    description = {"type": "doc", "content": [{"type": "paragraph", "content": [text(f"Approval event: {event['id']}")]}]}
+
+    def opener(_request, **_kwargs):
+        return io.BytesIO(json.dumps({"key": ticket_key, "fields": {
+            "status": {"name": "Agent Go"}, "subtasks": [], "description": description}}).encode())
+
+    read = ticket.reader("https://jira.invalid", "synthetic", "synthetic", opener)
+    frozen = {"name": "jira_ticket", "kind": "read", "summary": "frozen", "parameters": {
+        "ticket": {"type": "str", "required": False}, "proposed": {"type": "str", "required": False},
+        "workspace": {"type": "str", "required": False}}}
+    overlay = json.loads(ops.ADDED.read_text())["operations"]
+
+    def handler(relay, _community, arguments):
+        return ticket.run("jira_ticket", arguments, {"read": read, "relay": relay, "approval_public_key": public_key})
+
+    registry = ops.bind_read({"jira_ticket": ("frozen", {}, handler)}, {"operations": [frozen, *overlay]})
+    args = {"ticket": ticket_key}
+    return registry["jira_ticket"][2](Relay(), "buzz-production", args)["approval_verified"]
+
+
 def text(words):
     return {"type": "text", "text": words}
 
@@ -107,6 +135,16 @@ def boxes(*lines, state="TODO"):
 
 
 class TicketRecord(unittest.TestCase):
+    def test_quote_marked_yes_does_not_prove_approval(self):
+        event = signed_event("Yes for LOS8-41 — quoted from the earlier message")
+        self.assertEqual(approval_result(event["content"], "LOS8-41", event["pubkey"], [event]),
+                         {"proven": False, "reason": "other_ticket"})
+
+    def test_one_signed_event_naming_two_tickets_proves_neither(self):
+        event = signed_event("Yes for LOS8-41 and LOS8-46")
+        self.assertEqual(approval_result(event["content"], "LOS8-41", event["pubkey"], [event]),
+                         {"proven": False, "reason": "other_ticket"})
+
     def test_buzz_read_reports_each_approval_event_reason_with_made_up_signers(self):
         ticket, ops = load(), load_ops()
         self.assertTrue(ticket.wants_relay)

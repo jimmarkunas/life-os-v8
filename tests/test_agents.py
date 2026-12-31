@@ -838,6 +838,33 @@ class Connector(unittest.TestCase):
             self.assertEqual(agents.gateway("v1 reset LOS8-1 reset-2 jim_asked", ""), ("refused no_app_cc1", 3))
         resume.assert_called_once_with("one", "/")  # no folder recorded: the home folder is used
 
+    def test_the_chat_finder_answers_no_chat_text_and_changes_the_screen_only_when_jim_asked(self):
+        one, two = ("local_" + digit * 8 + "-1111-1111-1111-" + digit * 12 for digit in "12")
+        home, said = agents.STATE / "home", "a private sentence about marmalade"
+        for chat, title, more in ((one, "Made-up plan", {}), (two, "Other", {"isArchived": True})):
+            agents.write(agents.APP_FILES / "x" / "y" / f"{chat}.json", {"sessionId": chat, "cliSessionId": chat[6:], "title": title, "cwd": "/x/made-up-folder",
+                                                                          "lastActivityAt": 1798700000000, "lastFocusedAt": 5, **more})
+        (home / "projects" / "p").mkdir(parents=True)
+        (home / "projects" / "p" / f"{two[6:]}.jsonl").write_text(json.dumps({"type": "user", "text": said}, separators=(",", ":")))
+        (home / "Developer" / "repo").mkdir(parents=True)
+        with mock.patch.object(agents, "CLAUDE", home), mock.patch.object(agents.Path, "home", return_value=home), mock.patch.object(agents.time, "sleep"):
+            found = lambda words: json.loads(agents.gateway("v1 chats", words)[0])  # noqa: E731
+            self.assertEqual([row["id"] for row in found("made-up PLAN")["chats"]], [one])
+            self.assertEqual(found("made-up-folder")["total"], 2)
+            answer = agents.gateway("v1 chats", "Marmalade")[0]
+            self.assertEqual([(row["id"], row["archived"]) for row in json.loads(answer)["chats"]], [(two, True)])
+            self.assertNotIn("marmalade", answer.lower())
+            self.queue.reset_mock()
+            for command, text, why in ((f"show {one}", "", "jim_asked_missing"), ("new", "repo\nhi", "jim_asked_missing"), (f"show {one[:-1]}9 jim_asked", "", "unknown_chat"),
+                                       ("show ../../x jim_asked", "", "unknown_chat"), ("new jim_asked", "../..\nhi", "unknown_folder"),
+                                       ("new jim_asked", "/etc\nhi", "unknown_folder"), ("new jim_asked", "\nhi", "unknown_folder"), ("new jim_asked", "repo\n", "bad_text")):
+                self.assertEqual(agents.gateway("v1 " + command, text)[0], f"refused {why}", command)
+            self.queue.assert_not_called()  # nothing was opened
+            self.assertEqual(agents.gateway(f"show {one} jim_asked", ""), (f"not_confirmed {one}", 0))  # opened, but the app shows no newer focus
+            self.assertEqual(agents.gateway(f"show {two} jim_asked", ""), (f"archived {two}", 0))
+            self.assertEqual(agents.gateway("new jim_asked", "~/Developer/repo\na & b"), ("waiting_for_jim", 0))
+            self.assertTrue(self.queue.call_args[0][0][1].endswith("%2FDeveloper%2Frepo&q=a%20%26%20b"))
+
     def test_buzz_gets_its_answer_with_each_file_and_the_process_list_read_once(self):
         """Dec 28: `status` took 48 seconds on the Mac, because every agent's line read every task, chat and process again."""
         for n in range(1, 7):

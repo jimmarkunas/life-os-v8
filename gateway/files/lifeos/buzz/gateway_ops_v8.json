@@ -18,6 +18,51 @@
      "required": true
     }
    }
+  },
+  {
+   "name": "app_chats",
+   "kind": "read",
+   "summary": "Find Code chats in the Claude Mac app. words: any of agent name, title, folder, ticket key and date (YYYY-MM-DD); all must match, archived chats too. Newest first, 20 at most, with the total. When nothing matches, the chats' own transcripts are searched; no chat text is returned. Titles are private: show them only to Jim.",
+   "parameters": {
+    "words": {
+     "type": "str",
+     "required": false
+    }
+   }
+  },
+  {
+   "name": "app_chat_show",
+   "kind": "read",
+   "summary": "Bring one Code chat on Jim's screen. id: the local_ id from app_chats. jim_asked: Jim's own words, quoted. state is shown (proven), not_confirmed or archived.",
+   "parameters": {
+    "id": {
+     "type": "str",
+     "required": true
+    },
+    "jim_asked": {
+     "type": "str",
+     "required": true
+    }
+   }
+  },
+  {
+   "name": "app_chat_new",
+   "kind": "read",
+   "summary": "Fill in a new Code chat in the Claude Mac app. folder: one under ~/Developer. text: the first message. jim_asked: Jim's own words, quoted. Jim confirms the folder and presses Enter, so state is waiting_for_jim.",
+   "parameters": {
+    "folder": {
+     "type": "str",
+     "required": true
+    },
+    "text": {
+     "type": "str",
+     "required": true
+    },
+    "jim_asked": {
+     "type": "str",
+     "required": true
+    }
+   }
   }
  ]
 }

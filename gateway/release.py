@@ -9,7 +9,7 @@ gateway/files/, which replaces the frozen file of the same path. The rest is the
 again: base.txt names its commit and the sha256 of each file, and nothing else is accepted. To move a part of the gateway
 to V8, write it below gateway/files/ and take its line out of base.txt.
 
-The rows of goals_save.grants.json (switched on with Jim's yes) are added to the two access files of every release, so that no release drops them."""
+The rows of the files in GRANTS (switched on with Jim's yes) are added to the two access files of every release, so that no release drops them."""
 
 import ast
 import hashlib
@@ -25,7 +25,7 @@ import urllib.request
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 FROZEN = "https://raw.githubusercontent.com/jimmarkunas/life-os-v7"  # public
 OWN = "gateway/files/"
-GRANTS = "gateway/goals_save.grants.json"
+GRANTS = ("gateway/goals_save.grants.json", "gateway/app_chats.grants.json")
 ACCESS = {"lifeos/platform/mcp_access.json": ("tool_purpose", "grants"), "lifeos/platform/capability_catalog.json": ("capabilities",)}
 _PATH = re.compile(r"(?!.*\.\.)[A-Za-z0-9_][A-Za-z0-9_./-]*")
 
@@ -87,11 +87,11 @@ def unmet(files):
 
 
 def granted(commit, whole):
-    """The release with the rows of GRANTS in its access files. A commit without the file stops it."""
-    rows = json.loads(git("show", f"{commit}:{GRANTS}"))
+    """The release with the rows of GRANTS in its access files. A commit without one of the files stops it."""
+    kept = [json.loads(git("show", f"{commit}:{name}")) for name in GRANTS]
     for path, parts in ACCESS.items():
         document = json.loads(whole[path])
-        for part in parts:
+        for rows, part in ((rows, part) for rows in kept for part in parts):
             if isinstance(rows[part], dict):
                 document[part].update(rows[part])
             else:

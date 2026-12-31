@@ -1,0 +1,90 @@
+{
+ "note": "The chat finder (LOS8-24), for the claude-chat client only. release.py adds these rows to every release, like goals_save.grants.json. To switch an operation off, set revoked to true.",
+ "tool_purpose": {
+  "app_chats": "app-chats",
+  "app_chat_show": "app-chats",
+  "app_chat_new": "app-chats"
+ },
+ "grants": [
+  {
+   "id": "g-claude-chat-personal-app_chats",
+   "principal": "claude-chat",
+   "tenant": "personal",
+   "account": "buzz",
+   "tool": "app_chats",
+   "purpose": "app-chats",
+   "actions": [
+    "read"
+   ],
+   "credential_ref": "buzz-scoped-member-key",
+   "expires": "2027-12-31",
+   "revoked": false
+  },
+  {
+   "id": "g-claude-chat-personal-app_chat_show",
+   "principal": "claude-chat",
+   "tenant": "personal",
+   "account": "buzz",
+   "tool": "app_chat_show",
+   "purpose": "app-chats",
+   "actions": [
+    "write"
+   ],
+   "credential_ref": "buzz-scoped-member-key",
+   "expires": "2027-12-31",
+   "revoked": false
+  },
+  {
+   "id": "g-claude-chat-personal-app_chat_new",
+   "principal": "claude-chat",
+   "tenant": "personal",
+   "account": "buzz",
+   "tool": "app_chat_new",
+   "purpose": "app-chats",
+   "actions": [
+    "write"
+   ],
+   "credential_ref": "buzz-scoped-member-key",
+   "expires": "2027-12-31",
+   "revoked": false
+  }
+ ],
+ "capabilities": [
+  {
+   "principal": "claude-chat",
+   "tool": "app_chats",
+   "action": "read",
+   "provider": "buzz",
+   "account_alias": null,
+   "host": "oracle-edge",
+   "source": "lifeos/platform/app_chats.py",
+   "as_of": "2026-12-31",
+   "max_age_days": 365,
+   "status": "working"
+  },
+  {
+   "principal": "claude-chat",
+   "tool": "app_chat_show",
+   "action": "write",
+   "provider": "buzz",
+   "account_alias": null,
+   "host": "oracle-edge",
+   "source": "lifeos/platform/app_chats.py",
+   "as_of": "2026-12-31",
+   "max_age_days": 365,
+   "status": "working"
+  },
+  {
+   "principal": "claude-chat",
+   "tool": "app_chat_new",
+   "action": "write",
+   "provider": "buzz",
+   "account_alias": null,
+   "host": "oracle-edge",
+   "source": "lifeos/platform/app_chats.py",
+   "as_of": "2026-12-31",
+   "max_age_days": 365,
+   "status": "working"
+  }
+ ]
+}

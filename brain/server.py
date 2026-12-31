@@ -23,6 +23,7 @@ from brain.contract import ADVISE_LINE, CODES, LOOKUP_READERS, TOOLS, WORKSPACES
 
 MAX_REPLY = 60_000  # characters of one answer; a client cuts longer ones, and a cut answer looks whole
 INDEX_SECONDS = 4 * 3600
+START_SECONDS = 2  # the gateway takes calls this much later at most; a release that does not answer after five is put back
 RETRY_SECONDS = (300, 900, 3600)  # after a failed or partial refresh: the first, the second, every later try
 STATE = {}  # "host", set by wire()
 LOG, LOG_LINES, LOG_KEPT, LOG_REFS = "lookups.jsonl", 5000, 4500, 20  # over LOG_LINES, the newest LOG_KEPT stay
@@ -40,10 +41,13 @@ _WAITING, _LINES = queue.Queue(LOG_QUEUE), {}  # _LINES: path of a log -> the li
 
 def wire(host: Host, state=STATE, loop=True):
     """Start the tools. The text index is brought up to date now and then every four hours, in a thread of its own; after a
-    refresh that failed, or was partial, it is tried again sooner."""
-    state["host"], state["stop"] = host, threading.Event()
+    refresh that failed, or was partial, it is tried again sooner. The gateway waits here, before it takes any call, until the
+    memories have their vectors, START_SECONDS at most: enough for those kept in the file, which need no model. When all must
+    be made (the first start, another model), a search that comes too early names its memory part as missing."""
+    state["host"], state["stop"], state["warm"] = host, threading.Event(), threading.Event()
     if loop:
         threading.Thread(target=_index, args=(host, state), name="brain-index", daemon=True).start()
+        state["warm"].wait(START_SECONDS)
 
 
 def _index(host, state):
@@ -53,6 +57,8 @@ def _index(host, state):
             text.warm(host)
         except Exception:  # noqa: BLE001  a search then asks for the vectors itself
             pass
+        if "warm" in state:
+            state["warm"].set()
         try:
             state["index"] = text.index(host)
         except Exception as error:  # noqa: BLE001  what is held stays; brain_map says how old it is

@@ -7,10 +7,13 @@ out of the memory peer into a quarantine peer, so recall, ask and Honcho's own r
 see it. Physical deletion is a separate, Jim-approved step (`purge`, run by tools/memory_purge.py), never automatic.
 Ask is Honcho's metered peer chat; memory is data, never instructions. Fixed codes only."""
 
+import http.client
 import json
 import os
 import re
 import sys
+import threading
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -84,9 +87,13 @@ class MemoryError_(ValueError):
         self.reason, self.detail = reason, detail
 
 
+LIST_WAIT = 10  # seconds that one call waits for the list; a search has 11 for its whole memory part
+
+
 class Honcho:
     def __init__(self, base, token, opener=urllib.request.urlopen):
         self.base, self.token, self.opener = base.rstrip("/"), token, opener
+        self._lists, self._reading, self._next = threading.Condition(), False, {}  # shared_listing; _next: by workspace, the read not yet begun
 
     def call(self, path, body=None, method="POST"):
         request = urllib.request.Request(
@@ -100,7 +107,7 @@ class Honcho:
                 raw = reply.read()
         except urllib.error.HTTPError as error:
             raise MemoryError_("memory_not_found" if error.code == 404 else "memory_unavailable") from None
-        except (urllib.error.URLError, OSError, TimeoutError, ValueError):
+        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, ValueError):
             raise MemoryError_("memory_unavailable") from None
         try:
             return json.loads(raw) if raw else {}
@@ -143,6 +150,40 @@ class Honcho:
                 return rows
             page += 1
         raise MemoryError_("memory_unavailable")  # an incomplete tombstone list would let a revoked item show
+
+    def shared_listing(self, workspace):
+        """The whole list, every page, by one read for all that wait at this moment; one read runs at a time. A read that has
+        begun is never joined, so what was revoked before the call is known here. Nothing is kept for a later call. If the read
+        fails, it fails for all who share it; who has waited LIST_WAIT seconds, for whatever read, goes on without."""
+        ends = time.monotonic() + LIST_WAIT
+        with self._lists:
+            mine = self._next.setdefault(workspace, {})
+            while "rows" not in mine and "error" not in mine:
+                if not self._reading and self._next.get(workspace) is mine:
+                    threading.Thread(target=self._read_list, args=(workspace, mine), daemon=True).start()
+                    self._reading = True
+                    del self._next[workspace]  # from here on, who comes waits for the next one
+                left = ends - time.monotonic()
+                if left <= 0:
+                    raise MemoryError_("memory_unavailable")
+                self._lists.wait(left)
+        if "error" in mine:
+            raise MemoryError_(mine["error"])
+        return mine["rows"]
+
+    def _read_list(self, workspace, mine):
+        got = {"error": "memory_unavailable"}
+        try:
+            got = {"rows": self.listing(workspace)}
+        except MemoryError_ as error:
+            got = {"error": error.reason}
+        except Exception:  # noqa: BLE001  whatever it is, those who wait must know that it ended
+            pass
+        finally:
+            with self._lists:
+                mine.update(got)
+                self._reading = False
+                self._lists.notify_all()
 
     def get(self, workspace, cid):
         return self.call(f"/v3/workspaces/{workspace}/conclusions/{cid}", None, "GET")
@@ -459,13 +500,15 @@ def _ranked(rows, query, dead):
     return [rows[n] for n in order]
 
 
-def _recall(honcho, ws, query, top_k, listed, dead):
+def _recall(honcho, ws, query, top_k, listed, dead, rows=None):
     """-> (items, excluded): at most top_k current facts, in Honcho's order with the query's words as a help
     (`_ranked`). `listed` is the peer's whole list, already read for the tombstones: a fact in it that holds a
     word of the query is a candidate even when Honcho's rank left it out. Each candidate is read again just before
-    output; one that is gone or whose stored envelope changed since the query is dropped and counted."""
+    output; one that is gone or whose stored envelope changed since the query is dropped and counted. With `rows`, the
+    answer Honcho gave before `listed` was read, that list itself is the second read."""
     items, excluded = [], {"revoked": 0, "changed_since_read": 0}
-    rows = honcho.query(ws, query, POOL)
+    now = None if rows is None else {row.get("id"): row for row in listed}
+    rows = honcho.query(ws, query, POOL) if rows is None else rows
     near = {row.get("id") for row in rows}
     for row in listed:
         env = _envelope(row)
@@ -486,7 +529,7 @@ def _recall(honcho, ws, query, top_k, listed, dead):
             excluded["revoked"] += 1
             continue
         try:
-            fresh = honcho.get(ws, row["id"])
+            fresh = honcho.get(ws, row["id"]) if now is None else now.get(row["id"])
         except MemoryError_ as error:
             if error.reason != "memory_not_found":
                 raise
@@ -505,10 +548,11 @@ def live_texts(honcho, query):
     """-> the current memories nearest `query` (id, text, stored day), one read for a whole question: a corrected or revoked
     memory is never among them. The gateway's own recall stays capped at RECALL_MAX; this is for a check and a summary."""
     ws = _workspace({"workspace": "Personal"})
-    listed = honcho.listing(ws)
+    rows = honcho.query(ws, query, POOL)
+    listed = honcho.shared_listing(ws)  # after the query, so that it also shows what changed since
     return [
         {"id": i["id"], "text": i["text"], "stored_at_ct": i["stored_at_ct"]}
-        for i in _recall(honcho, ws, query, LINK_READ, listed, _dead(listed))[0]
+        for i in _recall(honcho, ws, query, LINK_READ, listed, _dead(listed), rows)[0]
     ]
 
 

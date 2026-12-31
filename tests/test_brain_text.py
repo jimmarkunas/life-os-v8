@@ -338,6 +338,53 @@ class Text(unittest.TestCase):
                 self.assertTrue(whole or memories is own)  # texts of 50 memories do not fit one call: what is missing is named
             self.assertEqual(sum(n for query, n in calls if query), 10)
 
+    def test_a_memory_store_that_hangs_ends_at_the_deadline_of_the_search_and_is_named(self):
+        hang = threading.Event()
+        self.addCleanup(hang.set)
+        self.host.memory = lambda caller, question: hang.wait(5) and []
+        began = time.monotonic()
+        with mock.patch.object(text, "END", 0.3):
+            got = text.brain_search(self.host, "pat", "kite")
+        self.assertLess(time.monotonic() - began, 1)
+        self.assertEqual((got["status"], got["could_not_read"]), ("partial", ["memory"]))
+
+    def test_right_after_a_start_the_memories_are_there_or_named_and_the_wait_is_short(self):
+        embed, model, calls = self.host.embed, ["one"], []
+        words = [f"Kite memory {n}" for n in range(25)]
+        self.host.memories, self.host.embed_model = lambda: words, lambda: model[0]
+        self.host.memory = lambda caller, question: [{"text": t, "source": "memory", "day": ""} for t in words[:5]]
+        self.host.embed_questions = lambda texts: [embed(t, True) for t in texts]
+
+        def memories(texts):
+            calls.append(len(texts))
+            if model[0] == "hangs":  # the client gives up by itself
+                time.sleep(0.4)
+                raise OSError
+            time.sleep(0.05)
+            return [embed(t, False) for t in texts]
+
+        def start():
+            text._VECTORS.clear()
+            text._MADE_BY[0], state = "", {}
+            began = time.monotonic()
+            with mock.patch.object(text, "index", return_value={"status": "ok"}), mock.patch.object(text, "_recent"):
+                server.wire(self.host, state)
+                took = time.monotonic() - began
+                self.addCleanup(state["stop"].set)
+                with mock.patch.multiple(text, CALL=0.5, END=1.5):
+                    return took, server.run("brain_search", {"_client": "pat", "question": "kite"}, state)
+
+        self.host.embed_memories = memories
+        for made in ([10, 10, 5], []):  # the first start makes them, ten in a call; the next finds them in the file
+            calls.clear()
+            took, got = start()
+            self.assertEqual((calls, got["could_not_read"], sum(p["source"] == "memory" for p in got["passages"])), (made, [], 5))
+        model[0] = "hangs"
+        with mock.patch.object(server, "START_SECONDS", 0.3):
+            took, got = start()
+        self.assertLess(took, 1)
+        self.assertEqual((got["status"], got["could_not_read"]), ("partial", ["memory"]))
+
     def test_a_model_that_hangs_costs_its_own_call_only_and_what_is_missing_is_named(self):
         text._VECTORS.clear()
         embed, hang = self.host.embed, threading.Event()

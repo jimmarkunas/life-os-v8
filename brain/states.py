@@ -93,10 +93,10 @@ def _time(value):
 
 def _shown(entry, now):
     """The fields of one row, from what was kept of its last read; what is missing, damaged or old is unknown."""
-    entry = entry or {}
+    entry = {"at": None, "good": None} if entry is None else entry
     at, good, said = _time(entry.get("at")), _time(entry.get("good")), entry.get("state")
     never = entry.get("good", "") is None  # only null says so; left out, or any other value that is no time, is damage
-    if entry.get("at") is None:
+    if entry.get("at", "") is None:
         state, reason, at, good = "unknown", "no_result_yet", None, None
     elif said not in (*STATES, "unknown") or not at or at > now or (good != at if said in GOOD else not never and not (good and good <= at)):
         state, reason, at, good = "unknown", "result_is_damaged", None, None  # no date of it can be trusted either

@@ -60,6 +60,27 @@ class ImpactTests(unittest.TestCase):
         self.assertEqual([f for f, _ in out["first"]], ["deploy/run.sh"])
         self.assertEqual([f for f, _ in out["tests"]], ["tests/test_ship.py"])
 
+    def test_stage_names_registries_and_hand_overs(self):
+        files = {
+            "app/__init__.py": "",
+            "app/run.py": 'STAGES = {"week-view": lazy("app.jobs.week_view"), "other": lazy("app.jobs.other")}\n',
+            "app/jobs/week_view.py": "def run(): pass\n",
+            "app/jobs/other.py": "def run(): pass\n",
+            "app/jobs/config.txt": "settings",
+            "app/pack.py": "def wire(readers): pass\n",
+            "app/server.py": "from app import pack\nfrom app.jobs import week_view\npack.wire({'w': lambda: week_view.run()})\n",
+            "app/ops.json": '{"name": "week_view"}',
+            "app/catalog.json": '{"source": "app/jobs/week_view.py", "tool": "week_view"}',
+            "app/jobs.json": '{"source": "weekly.yml"}',
+            ".github/workflows/weekly.yml": "run: python -m app.run week-view --live\n",
+            ".github/workflows/else.yml": "run: python -m app.run other\n",
+        }
+        root = build(files)
+        listed = [f for f, _ in impact(root, ["app/jobs/week_view.py"])["first"]]
+        self.assertEqual(listed, [".github/workflows/weekly.yml", "app/ops.json", "app/server.py", "app/pack.py"])
+        listed = [f for f, _ in impact(root, [".github/workflows/weekly.yml"])["first"]]
+        self.assertEqual(listed, ["app/jobs.json", "app/jobs/week_view.py", "app/jobs/config.txt"])
+
     def test_runs_on_this_repository(self):
         done = subprocess.run(
             [sys.executable, "scripts/impact.py", ".", "brain/graph.py"], check=False, cwd=ROOT, capture_output=True, text=True

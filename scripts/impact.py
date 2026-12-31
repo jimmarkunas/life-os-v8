@@ -2,10 +2,11 @@
 
   python3 scripts/impact.py <repository folder> <file> [<file> ...]
 
-Change or check now: the files that import it and the files that run or ship it (workflows, deploy files, release lists),
-at most 10, files named together on the command line first. Tests to run: at most 5, tests that import it directly first.
-Each line gives its reason; each list says how many more were left out. A registry or a document is never named for a
-mere mention, and a test is never named for a long chain of imports before the near ones."""
+Change or check now: the files that import it, the files that run or ship it (workflows, deploy files, release lists, a
+stage name of a dispatcher), what a named workflow or script runs, the JSON registries that list it by name, and a module
+it is handed to at run time. At most 10, files named together on the command line first. Tests to run: at most 5, tests
+that import it directly first. Each line gives its reason; each list says how many more were left out. A registry or a
+document is never named for a mere mention, and a test is never named for a long chain of imports before the near ones."""
 
 import argparse
 import ast
@@ -18,6 +19,9 @@ SKIP = {".git", ".claude", ".worktrees", "node_modules", "venv", ".venv", "__pyc
 SHIP_DIRS = (".github/", "deploy/", "gateway/")  # where a file is run or shipped from
 SHIP_SUFFIX = {".yml", ".yaml", ".sh", ".service", ".timer", ".txt", ".toml", ".cfg"}
 SHIP_NAMES = {"Dockerfile", "Makefile"}
+RUN_SUFFIX = (".yml", ".yaml", ".sh", ".service")
+STAGE = re.compile(r'"([\w-]+)"\s*:\s*lazy\(\s*"([\w.]+)"')  # a dispatcher's table: stage name -> module
+RUNS = re.compile(r"\bpython[\d.]*(?:[ \t]+-[A-Za-z]+)*[ \t]+-m[ \t]+([\w.]+)(?:[ \t]+([\w-]+))?")
 
 
 def _files(root):
@@ -57,6 +61,12 @@ class Repo:
             for i in range(1, len(parts) - 1):
                 self.tails.setdefault(".".join(parts[i:]), []).append(f)
         self._uses = {}
+        self._aliases = {}  # file -> {local name: the module file it stands for}
+        self.stages = {}  # (dispatcher module, stage name) -> the module file it runs
+        for f in self.py:
+            for stage, module in STAGE.findall(_read(root, f)):
+                if module in self.by_key:
+                    self.stages[_key(f), stage] = self.by_key[module]
 
     def resolve(self, name, frm):
         """The file a dotted import name means when written in `frm`, or None."""
@@ -80,7 +90,7 @@ class Repo:
         pkg = _key(frm).split(".")
         if not frm.endswith("__init__.py"):
             pkg = pkg[:-1]
-        aliases = {}  # an alias bound by `import a.b as x` or `from a import b` -> the file, to count x.name uses
+        aliases = self._aliases[frm] = {}  # an alias bound by `import a.b as x` or `from a import b` -> the file, to count x.name uses
         for node in ast.walk(tree) if tree else ():
             if isinstance(node, ast.Import):
                 for a in node.names:
@@ -123,6 +133,7 @@ class Repo:
     def shippers(self, target):
         """Files of the workflow, deploy and release folders that name the file, its module or `python -m <module>`."""
         needles = {target, _key(target)} if target.endswith(".py") else {target}
+        needles |= {f"{runner} {stage}" for (runner, stage), f in self.stages.items() if f == target}
         out = []
         for f in self.files:
             name = f.rsplit("/", 1)[-1]
@@ -132,6 +143,51 @@ class Repo:
                 text = _read(self.root, f)
                 if any(re.search(r"(?<![\w./-])" + re.escape(n) + r"(?![\w/-])", text) for n in needles if n):
                     out.append(f)
+        return out
+
+    def runs(self, target):
+        """The modules a workflow or script runs, through a stage name too, and the settings notes beside them."""
+        if not (target.startswith(SHIP_DIRS) and target.endswith(RUN_SUFFIX)):
+            return {}
+        out = {}
+        for module, word in RUNS.findall(_read(self.root, target)):
+            f = self.stages.get((module, word)) or self.resolve(module, target)
+            if f:
+                out[f] = (2, 0)
+        for f in list(out):
+            notes = (f.rsplit("/", 1)[0] + "/config.txt") if "/" in f else "config.txt"
+            if notes in self.files:
+                out[notes] = (2, 1)
+        return out
+
+    def registries(self, target):
+        """JSON files that list the target: a module as an operation of its own name, a workflow by its file name."""
+        name = target.rsplit("/", 1)[-1]
+        if target.endswith(".py") and "_" in name[:-3]:  # a one-word name is too common to mean this module
+            entry = re.compile(rf'"name"\s*:\s*"{re.escape(name[:-3])}"|"{re.escape(name[:-3])}"\s*:\s*"')
+        elif target.startswith(".github/workflows/"):
+            entry = re.compile(rf'"{re.escape(name)}(?:::[\w-]+)?"')
+        else:
+            return []
+        return [
+            f
+            for f in self.files
+            if f.endswith(".json") and not f.startswith(("docs/", "tests/")) and entry.search(_read(self.root, f))
+        ]
+
+    def handed_to(self, target, frm):
+        """Modules that `frm` calls with something of `target` in the arguments: they use it without importing it."""
+        aliases = self._aliases.get(frm, {})
+        mine = {a for a, f in aliases.items() if f == target}
+        if not mine:
+            return []
+        out = []
+        for node in ast.walk(ast.parse(_read(self.root, frm))):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+                module = aliases.get(node.func.value.id)
+                args = [*node.args, *(k.value for k in node.keywords)]
+                if module and module != target and any(isinstance(n, ast.Name) and n.id in mine for a in args for n in ast.walk(a)):
+                    out.append(module)
         return out
 
 
@@ -148,9 +204,21 @@ def impact(root, targets):
     for t in targets:
         for f, n in repo.importers(t).items():
             direct.setdefault(f, []).append((t, n))
+        short = t.rsplit("/", 1)[-1]
         for f in repo.shippers(t):
             if f not in first:
-                first[f] = ((2, 0), "runs or ships " + t.rsplit("/", 1)[-1])
+                first[f] = ((2, 0), "runs or ships " + short)
+        for f, rank in repo.runs(t).items():
+            if f not in first:
+                first[f] = (rank, ("run by " if f.endswith(".py") else "settings notes of code run by ") + short)
+        for f in repo.registries(t):
+            if f not in first:
+                first[f] = ((2, 0), "registry that lists " + short)
+        if t.endswith(".py"):
+            for by in [f for f, hits in direct.items() if any(h == t for h, _ in hits) and not _is_test(f)]:
+                for f in repo.handed_to(t, by):
+                    if f not in first:
+                        first[f] = ((3, 0, 0), f"is handed {short} by {by.rsplit('/', 1)[-1]}")
     many = len(targets) > 1
     for f, hits in direct.items():
         if f in together:

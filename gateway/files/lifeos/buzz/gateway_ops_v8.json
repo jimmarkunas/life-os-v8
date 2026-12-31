@@ -63,6 +63,12 @@
      "required": true
     }
    }
+  },
+  {
+   "name": "daily_briefing",
+   "kind": "read",
+   "summary": "Today's briefing alone, for the command center: at most three sourced things worth raising, and the sources that could not be read.",
+   "parameters": {}
   }
  ]
 }

@@ -116,6 +116,13 @@ def granted(commit, whole):
                 document[part].update(rows[part])
             else:
                 document[part] += rows[part]
+        for login in (rows["login"] for rows in kept if "login" in rows):  # a login of its own, with the sha256 of its credential
+            if "principals" in document:
+                document["principals"].append({"id": login["client"]["id"], "kind": "agent", "workspace": "personal"})
+            else:
+                document["clients"].append(login["client"])
+                document["credentials"].append(login["credential"])
+                document["policy"]["agents"][login["client"]["policy_key"]] = login["policy"]
         whole[path] = (json.dumps(document, indent=2) + "\n").encode()
     return whole
 

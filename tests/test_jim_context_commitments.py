@@ -1,6 +1,7 @@
 """Small synthetic contract checks for sourced commitments."""
 
 import ast
+import hashlib
 import re
 import unittest
 from datetime import date, datetime, timezone
@@ -23,6 +24,7 @@ def load():
         "_visible_source",
         "_commitment_answer",
         "_with_overdue_signal",
+        "_briefing_input",
     }
     values = {"LABELS", "DIRECTIONS", "LISTS", "NOTE", "_NAME", "_OWES", "_STEP_OWNER", "_NOBODY", "PARTY_NOTE"}
     body = [
@@ -33,6 +35,7 @@ def load():
     ]
     scope = {
         "date": date,
+        "hashlib": hashlib,
         "re": re,
         "parse_qsl": parse_qsl,
         "unquote": unquote,
@@ -44,6 +47,7 @@ def load():
         "JIRA_OWED_SHOWN": 30,
         "MERGED_OWED_SHOWN": 100,
         "TITLE_CHARS": 120,
+        "graph_proactive": SimpleNamespace(late_signals=lambda rows, seen, today: rows),
         "_held_back": lambda text: "secret" in str(text),
         "_ct": str,
         "_unknown": lambda source: {"status": "unknown", "source": source},
@@ -252,6 +256,16 @@ class CommitmentView(unittest.TestCase):
     def test_overdue_also_reaches_signals(self):
         overdue = {"count": 1, "items": [{"kind": "task", "due": "2026-12-30"}]}
         self.assertEqual(JIM._with_overdue_signal({"status": "ok", "items": []}, overdue)["overdue"], overdue)
+
+    def test_a_down_source_is_named_and_its_thread_waits(self):
+        thread = lambda ident, ref: {"thread_id": ident, "due": "2026-12-20", "kind": "promise", "source_refs": [ref]}  # fmt: skip
+        threads = source("Followup", owed_by_jim=[thread("a", "https://app.todoist.com/app/task/x-t1"), thread("b", "https://mail.example/b")], owed_to_jim=[])  # fmt: skip
+        down = {"status": "unknown", "source": "Todoist (labels)"}
+        late = JIM._commitment_answer(down, threads, None, TODAY)["late"]
+        rows, named = JIM._briefing_input(late, {"Todoist": down, "Followup threads": threads, "Jira": None}, TODAY)
+        self.assertEqual(([row["thread_id"] for row in rows if not row["waits"]], named), (["b"], ["Todoist (labels)"]))
+        ticket = {"kind": "ticket", "item": {}}
+        self.assertTrue(JIM._briefing_input([ticket], {"Followup threads": down}, TODAY)[0][0]["waits"])
 
 
 if __name__ == "__main__":

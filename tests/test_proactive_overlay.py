@@ -46,6 +46,7 @@ workspace.UNKNOWN = "unknown"
 workspace.NS_REAL = "real"
 workspace_read = types.ModuleType("lifeos.platform.graph.graph_workspace_read")
 workspace_read.TARGETS = {"notion:target-companies", "drive:target-companies"}
+workspace_read.Reader = object
 for child in (graph_index, graph_life_key, workspace, workspace_read):
     setattr(graph_package, child.__name__.rsplit(".", 1)[1], child)
     sys.modules[child.__name__] = child
@@ -151,6 +152,94 @@ class ProactiveOverlay(unittest.TestCase):
         beyond_reverse_map["key"] = "risk:Personal/Task:" + graph_life_key.id_key("task", "JFM-6001")
         large_ticket = [{"key": "JFM-6001", "due": "2027-01-02"}]
         self.assertEqual(proactive.pick([beyond_reverse_map], TODAY, large_ticket), [])
+
+    def late(self, ident, due, direction="owed_by_jim", **item):
+        kind = "ticket" if direction == "own_work" else "task"
+        row = {"direction": direction, "kind": kind, "due": due, "date_source": ["Todoist"], "date_basis": "source",
+               "key": None, "task_id": ident, "thread_id": None, "item": {"text": ident, "due": due, **item}}  # fmt: skip
+        return proactive.late_signals([row], {"Todoist": "Dec 29, 2026"}, TODAY)[0]
+
+    def briefing(self, found, late=(), answers=(), down=(), graph=True):
+        def rows(_run):
+            if not graph:
+                raise OSError
+            return found
+
+        def answered():
+            if answers is None:
+                raise OSError
+            return {m.group(1).lower() for a in answers if (m := proactive.FEEDBACK.match(a))}
+
+        reader = types.SimpleNamespace(_scope=lambda: None, cached=lambda _key, read: rows(read), may=lambda _op: True)
+        workspace_read.Reader = lambda *_args, **_more: reader
+        return proactive.for_caller(None, answered, "client", TODAY, access=None, late=list(late), down=down)
+
+    def test_an_answer_holds_until_the_evidence_or_the_snooze_date_changes(self):
+        item = self.late("t1", "2026-12-20")
+        name = proactive.code(item)
+        for line, shown in (
+            (f"Dismissed briefing signal {name}", 0),
+            (f"[decision] Wrong briefing signal {name}", 0),
+            (f"Known briefing signal {name}", 0),
+            (f"Snoozed briefing signal {name} until 2026-12-30", 0),
+            (f"Snoozed briefing signal {name} until 2026-12-29", 1),
+            (f"Snoozed briefing signal {name}", 1),
+        ):
+            self.assertEqual(len(self.briefing([], [item], [line])["items"]), shown, line)
+
+    def test_a_material_change_brings_an_answered_item_back(self):
+        pat = {"name": "Pat", "basis": "source"}
+        answer = [f"Dismissed briefing signal {proactive.code(self.late('t1', '2026-12-20', party=pat))}"]
+        same = self.late("t1", "2026-12-20", party=pat)
+        self.assertEqual(self.briefing([], [same], answer)["items"], [])
+        for changed in (
+            self.late("t1", "2026-12-22", party=pat),
+            self.late("t1", "2026-12-20", "owed_to_jim", party=pat),
+            self.late("t1", "2026-12-20", party={"name": "Sam", "basis": "source"}),
+            self.late("t1", "2026-12-20", party=pat, text="another promise"),
+            self.late("t1", "2026-12-20", party=pat, text=None, words_revision="b"),
+        ):
+            self.assertEqual(len(self.briefing([], [changed], answer)["items"]), 1)
+
+    def test_only_the_same_record_is_a_duplicate(self):
+        row = {"direction": "owed_by_jim", "kind": "promise", "due": "2026-12-20", "date_source": ["Followup threads"],
+               "date_basis": "source", "key": None, "task_id": None, "thread_id": "a" * 40, "item": {"due": "2026-12-20"}}  # fmt: skip
+        item = proactive.late_signals([row], {}, TODAY)[0]
+        stored = lambda ident: {**signal(f"promise:{WS}/Commitment:{ident}", source="followup:threads", repeats=True),
+                                "kind": "promise", "due": "2026-12-20", "facts": ["due 2026-12-20", "by_jim"]}  # fmt: skip
+        self.assertEqual(len(self.briefing([stored("a" * 16)], [item])["items"]), 1)
+        self.assertEqual(len(self.briefing([stored("b" * 16)], [item])["items"]), 2)
+        self.assertEqual(self.briefing([stored("b" * 16)], [], down=["Followup threads (followup_threads)"])["items"], [])
+        waiting = proactive.late_signals([{**row, "waits": True}], {}, TODAY)
+        self.assertEqual(self.briefing([stored("a" * 16)], waiting)["items"], [])
+
+    def test_an_answered_item_does_not_return_through_the_graph_or_a_source_that_is_down(self):
+        item = self.late("t1", "2026-12-20")
+        twin = signal(f"risk:{WS}/Task:todoist-t1", repeats=True)
+        answer = [f"Dismissed briefing signal {proactive.code(item)}"]
+        self.assertEqual(self.briefing([twin], [item], answer)["items"], [])
+        earlier_thread = {"due": "2026-12-18", "item": {"text": "t1", "due": "2026-12-20"}}
+        row = {"direction": "owed_by_jim", "kind": "task", "date_source": ["Followup threads"], "date_basis": "guess",
+               "key": None, "task_id": "t1", "thread_id": "th", **earlier_thread}  # fmt: skip
+        self.assertEqual(proactive.code(proactive.late_signals([row], {}, TODAY)[0]), proactive.code(item))
+
+    def test_the_briefing_login_reads_personal_and_no_memory_text(self):
+        reader = proactive._Briefing()
+        self.assertEqual(reader._scope()[1], ("Personal",))
+        self.assertEqual([reader.may(tool) for tool in ("memory_recall", "graph_search", "jim_context")], [True, False, False])
+
+    def test_at_most_three_with_one_own_ticket_and_every_down_source_named(self):
+        late = [self.late(f"t{n}", f"2026-12-2{n}") for n in range(4)]
+        own = [self.late(f"own{n}", "2026-12-28", "own_work") for n in range(2)]
+        self.assertEqual(len(self.briefing([signal("neglected:a")], late + own)["items"]), 3)
+        self.assertEqual(len(self.briefing([], own)["items"]), 1)
+        got = self.briefing([], late[:1], down=["Todoist"], graph=False)
+        self.assertEqual((got["status"], got["not_checked"], len(got["items"])), ("partial", [proactive.GRAPH, "Todoist"], 1))
+        self.assertIn("Not checked", got["text"])
+        self.assertIn(got["items"][0]["code"], got["text"])
+        self.assertEqual(self.briefing([])["text"], "Nothing new: every source was read.")
+        unread = self.briefing([signal("neglected:a")], answers=None)
+        self.assertEqual((unread["status"], "items" in unread), ("unknown", False))
 
 
 if __name__ == "__main__":

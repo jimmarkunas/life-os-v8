@@ -14,6 +14,7 @@ nested deeper than NEST; a Jira table or media is flattened to its text."""
 
 import datetime
 import hashlib
+import heapq
 import itertools
 import json
 import math
@@ -21,10 +22,13 @@ import operator
 import os
 import re
 import sqlite3
+import struct
+import threading
 import time
 import types
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 
 from brain import graph, load, sources
 from brain.contract import WORKSPACES, Refused
@@ -35,6 +39,11 @@ PIECE, DEPTH, NEST, SHORT, DAYS, PAGES = 2000, 3, 8, 192, 92, 100
 SPLIT, NAV, SECTIONS, LEVELS = "reconstruction/v1", "Source navigation:", 64, 3  # a split page: its block, its pointer line
 FAILED = 20  # rows that brain_map names, of those the last pass could not read
 RECENT, PROVED = 7, 40  # days that brain_read "recent" covers; entries it reads live, newest first
+# seconds after its start at which a search has its question's vector, and those of its memories, or goes on without; seconds of
+# one model call; memory vectors held; passages read into one _Pile; passages held of each index, about 1 KB each
+TURN, END, CALL, VECTORS, PART, ROWS = 8.0, 11.0, 4.0, 1000, 5000, 20000
+_MODEL, _BUSY, _ASKING, _VECTORS = threading.Condition(), [False], [0], OrderedDict()  # _VECTORS: hash of a memory's text -> its vector
+_KEPT, _KEEP, _PASS = {}, threading.Lock(), threading.Lock()  # name -> (the state of its file, what was made of it)
 CHECKED = "A reviewed Career Evidence record exists for this employer. Open it, and take its facts over this passage."
 # a list row's What that names a career document, unless it also names what never gets the mark ("CV review")
 _CAREER = re.compile(r"\b(?:resume|cv|candidate experience|career (?:highlights|history|evidence))\b|^portfolio(?:,|$)", re.IGNORECASE)
@@ -55,7 +64,6 @@ _NUMBER = re.compile(
 _LINK = re.compile(r"(https?://\S+)")  # the digits of a web address are no account number
 _DAY = re.compile(r"^(?:\d{4}-\d{2}-\d{2}|today(?:[+-]\d{1,3})?)$")
 _TICKET, _PROJECT = re.compile(r"^[A-Z][A-Z0-9]+-\d+$"), re.compile(r"^[A-Z][A-Z0-9]+$")
-_V7 = {}  # (workspace, path, file and -wal times and sizes) -> ({id: parent id}, [(passage id, page, vector)])
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS listed (ref TEXT PRIMARY KEY, ws TEXT, use TEXT, what TEXT);
 CREATE TABLE IF NOT EXISTS doc (ref TEXT PRIMARY KEY, src TEXT, ws TEXT, title TEXT, edited TEXT, kids TEXT, given TEXT);
@@ -105,12 +113,79 @@ def _ranker(query):
     return score
 
 
-def _best(rows, query, n, at):
-    """The rows nearest the question, best first; `at` is the index of each row's vector. The first numbers say most (the
-    model is made so): they pick 4n, which are then compared whole."""
-    score = _ranker(query)
-    near = sorted(rows, key=lambda r: -score(r[at][:SHORT]))[: n * 4]
-    return sorted(((score(r[at]), r) for r in near), key=lambda x: -x[0])
+class _Pile:
+    """Rows (passage id, ...) whose vectors are compared with a question in one step. Of each vector only the first SHORT
+    numbers are held. They lie by column, each column one long integer with 32 bits a row, so that 192 multiplications in C
+    give the sum of every row at once."""
+
+    def __init__(self, rows):  # each row with its vector last
+        self.rows = [r[:-1] for r in rows]
+        short = [r[-1][:SHORT].ljust(SHORT, b"\x80") for r in rows]  # 128 is zero
+        flat, self.columns = b"".join(short), []
+        for j in range(SHORT):
+            slots = bytearray(4 * len(rows))
+            slots[::4] = flat[j::SHORT]
+            self.columns.append(int.from_bytes(slots, "little"))
+        self.sums = [sum(b) for b in short]
+        self.sizes = [math.sqrt(sum(map(operator.mul, b, b)) - 256 * t + 16384 * SHORT) or math.inf for b, t in zip(short, self.sums)]
+
+    def nearest(self, query, keep):
+        """-> (score, row) of the rows that `keep` lets through, nearest first by the first SHORT numbers."""
+        short = [*query[:SHORT], *[0.0] * (SHORT - len(query))]
+        most = max(map(abs, short)) or 1.0
+        weights = [round(x * 32767 / most) + 32768 for x in short]  # a sum stays under 2 ** 32
+        raw = sum(map(operator.mul, weights, self.columns)).to_bytes(4 * len(self.rows), "little")
+        base = 128 * sum(weights) - 32768 * 128 * SHORT
+        near = [(t[0] - 32768 * b - base) / size for t, b, size in zip(struct.iter_unpack("<I", raw), self.sums, self.sizes)]
+        return ((near[i], self.rows[i]) for i in sorted(range(len(near)), key=near.__getitem__, reverse=True) if keep(self.rows[i]))
+
+
+def _best(db, piles, query, n, keep):
+    """The rows nearest the question that `keep` lets through, best first. The first numbers say most (the model is made
+    so): they pick 4n, which are then compared whole."""
+    score, near = _ranker(query), (x for pile in piles for x in itertools.islice(pile.nearest(query, keep), n * 4))
+    near = heapq.nlargest(n * 4, near, key=lambda x: x[0])
+    whole = ((r, db.execute("SELECT vector FROM passage WHERE id = ?", r[:1]).fetchone()) for _, r in near)
+    return sorted(((score(v[0]), r) for r, v in whole if v and v[0]), key=lambda x: -x[0])
+
+
+def _kept(name, stamp, make, keep=True):
+    """What make() gave for this state of a file; the one before it goes first. Many callers at once: one makes it."""
+    with _KEEP:
+        if _KEPT.get(name, ("",))[0] != stamp:
+            _KEPT.pop(name, None)
+            made = make()
+            if not keep:
+                return made
+            _KEPT[name] = (stamp, made)
+        return _KEPT[name][1]
+
+
+def _read(db, sql):
+    rows = db.execute(sql)
+    while part := rows.fetchmany(PART):
+        yield _Pile(part)
+
+
+def _piles(name, stamp, db, sql, keep=True):
+    """The passages of one index as _Piles: held, or when they are more than ROWS read again part by part for each search,
+    one search at a time. So what is in memory has a limit however large an index grows."""
+
+    def make():
+        held, left, rows = [], ROWS, db.execute(sql)
+        while part := rows.fetchmany(min(PART, left + 1)):  # one row over the limit tells, before it is made into a _Pile
+            left -= len(part)
+            if left < 0:
+                return None
+            held.append(_Pile(part))
+        return held
+
+    def again():
+        with _PASS:
+            yield from _read(db, sql)
+
+    held = _kept(name, stamp, make, keep)
+    return again() if held is None else held
 
 
 def _norm(ref):
@@ -201,6 +276,18 @@ def _own(host):
     return closing(db)
 
 
+@contextmanager
+def _state(host):
+    """-> (the text index, its state, whether what is made of it may be kept). No writer can commit until this ends, so all
+    that is read here is of one state. A file written this very moment could change again under the same time: not kept."""
+    with _own(host) as db:
+        db.execute("BEGIN")
+        db.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        path = os.path.join(host.state_dir(), "text.sqlite")
+        held = os.stat(path)
+        yield db, (path, held.st_ino, held.st_mtime_ns, held.st_size), time.time() - held.st_mtime > 0.05
+
+
 def _v7db(host):
     return closing(sqlite3.connect(f"file:{host.sections()}?mode=ro", uri=True, timeout=5))
 
@@ -213,8 +300,8 @@ def _allowed(host, caller, workspace=None):
 
 
 class Timed:
-    """The host for one brain_read, that also keeps where its time went: `spent`, seconds by stage, one stage at a time, and
-    `requests`, the calls to Notion that V8 made. V7's client repeats and waits inside a call and does not say so here."""
+    """The host for one search or read, keeping seconds by stage and V8's Notion request count. V7's client repeats and waits
+    inside a call and does not say so here."""
 
     def __init__(self, host):
         self._host, self.requests, self.spent, self._at, self._since = host, 0, {}, None, 0.0
@@ -238,6 +325,56 @@ class Timed:
 def _stage(host, name):
     """From here the time counts for this stage (None: for none). -> the stage before."""
     return host.stage(name) if isinstance(host, Timed) else None
+
+
+def _meaning(host, text, query, until):
+    """-> the vector of a question, or the small vector of a memory, from the one local model, which answers in turn. Waits for
+    its turn and for the answer until `until`, questions first, and for the answer CALL seconds at most. A call that was given up
+    keeps its turn until it ends (the client has its own limit), so two never run at once, and a memory's vector that comes late
+    is still held. A memory whose text was seen before needs no call; only a hash of the text is held."""
+    key, box = None if query else hashlib.sha256(text.encode()).digest(), []
+    with _MODEL:
+        _ASKING[0] += query
+        try:
+            mine = _MODEL.wait_for(lambda: key in _VECTORS or not _BUSY[0] and (query or not _ASKING[0]), until - time.monotonic())
+        finally:
+            _ASKING[0] -= query
+            _MODEL.notify_all()
+        if key in _VECTORS:
+            _VECTORS.move_to_end(key)
+            return _VECTORS[key]
+        if not mine:
+            raise TimeoutError("turn")
+        _BUSY[0] = True
+
+    def call():
+        vector, error = None, None
+        try:
+            vector = host.embed(text, query) if query else _small(host.embed(text, query))
+        except BaseException as problem:  # noqa: BLE001 - raised again below, in the caller's thread
+            error = problem
+        with _MODEL:
+            if error is None and not query:
+                _VECTORS[key] = vector
+                while len(_VECTORS) > VECTORS:
+                    _VECTORS.popitem(last=False)
+            box.append((vector, error))
+            _BUSY[0] = False
+            _MODEL.notify_all()
+
+    try:
+        worker = threading.Thread(target=call, daemon=True)
+        worker.start()
+    except BaseException:
+        with _MODEL:
+            _BUSY[0] = False
+            _MODEL.notify_all()
+        raise
+    worker.join(max(0.0, min(CALL, until - time.monotonic())))
+    vector, error = box[0] if box else (None, TimeoutError("call"))
+    if error:
+        raise error
+    return vector
 
 
 # ---------------------------------------------------------------------------------------------- Notion reading
@@ -425,24 +562,27 @@ def _shut(listed, kids, parents=None, blocked=()):
 
 
 def _held(host):
-    with _own(host) as db:
+    with _state(host) as state:
+        return _held_in(*state)
+
+
+def _held_in(db, stamp, keep):
+    def make():
         listed = {r: (ws, use) for r, ws, use in db.execute("SELECT ref, ws, use FROM listed")}
         rows = db.execute("SELECT ref, ws, kids FROM doc").fetchall()
-        chains = _chains(db)
-    kids = {r: json.loads(k or "[]") for r, _, k in rows}
-    return types.SimpleNamespace(listed=listed, docs={r: ws for r, ws, _ in rows}, shut=_shut(listed, kids, blocked=_blocked(listed, *chains)))
+        kids = {r: json.loads(k or "[]") for r, _, k in rows}
+        return types.SimpleNamespace(listed=listed, docs={r: ws for r, ws, _ in rows}, shut=_shut(listed, kids, blocked=_blocked(listed, *_chains(db))))
+
+    return _kept("held", stamp, make, keep)
 
 
 def _v7_rows(host, db):
-    """-> ({id: parent id}, [(passage id, page, vector)], {ids V7 marks out}); the out marks are read live."""
+    """-> ({id: parent id}, the _Piles of (passage id, page), {ids V7 marks out}); the out marks are read live."""
     path = host.sections()
-    stamp = tuple(x for p in (path, path + "-wal") for x in ((os.stat(p).st_mtime_ns, os.stat(p).st_size) if os.path.exists(p) else (0, 0)))
-    if (V7_WS, path, stamp) not in _V7:
-        parents = _parents(db)
-        _V7.clear()
-        served = "SELECT id, page, vector FROM passage WHERE vector IS NOT NULL AND page IN (SELECT id FROM page)"
-        _V7[(V7_WS, path, stamp)] = (parents, db.execute(served).fetchall())
-    return (*_V7[(V7_WS, path, stamp)], {i for (i,) in db.execute("SELECT id FROM node WHERE out")})
+    stamp = (path, *(x for p in (path, path + "-wal") for x in ((os.stat(p).st_mtime_ns, os.stat(p).st_size) if os.path.exists(p) else (0, 0))))
+    served = "SELECT id, page, vector FROM passage WHERE vector IS NOT NULL AND page IN (SELECT id FROM page)"
+    parents, piles = _kept("v7 parents", stamp, lambda: _parents(db)), _piles("v7", stamp, db, served)
+    return parents, piles, {i for (i,) in db.execute("SELECT id FROM node WHERE out")}
 
 
 def _owner(parents, marked, page, held):
@@ -626,14 +766,13 @@ def failed_rows(host, caller, index):
 def _v7(host, query, allowed, n):
     held = _held(host)
     with _v7db(host) as db:
-        parents, rows, marked = _v7_rows(host, db)
-        shown = {}
-        rows = [r for r in rows if not _is_list(r[1]) and shown.setdefault(r[1], _owner(parents, marked, r[1], held))[0] == "v7"]
+        parents, piles, marked = _v7_rows(host, db)
         named = "SELECT p.page FROM words w JOIN passage p ON p.id = w.rowid WHERE words MATCH 'tgp'"  # as brain_read decides
         tgp = {page for (page,) in db.execute(named)}
-        rows = [r for r in rows if ("TGP" if r[1] in tgp else V7_WS) in allowed]  # before the best are picked
+        # who may see a row is asked before the best are picked
+        keep = lambda r: ("TGP" if r[1] in tgp else V7_WS) in allowed and not _is_list(r[1]) and _owner(parents, marked, r[1], held)[0] == "v7"
         found, seen = [], set()
-        for score, (ident, page, _) in _best(rows, query, n, 2):
+        for score, (ident, page) in _best(db, piles, query, n, keep):
             words = db.execute("SELECT title, heading FROM words WHERE rowid = ?", (ident,)).fetchone()
             if not words or (page, words[1]) in seen or len(found) >= n:
                 continue  # a row V7 is writing now is skipped
@@ -650,15 +789,15 @@ def _v7(host, query, allowed, n):
 
 
 def _v8(host, query, allowed, n, records):
-    shut = _held(host).shut
-    with _own(host) as db:
-        marks = ",".join("?" * len(allowed))
-        kind = "IN" if records else "NOT IN"  # records are tickets and table rows; the rest are whole documents
-        kept = "SELECT ref FROM doc WHERE src LIKE 'jira:%' OR src LIKE 'notiondb:%'"
-        picked = f"SELECT id, vector, ref FROM passage WHERE ws IN ({marks}) AND ref {kind} ({kept})"
-        rows = [r for r in db.execute(picked, sorted(allowed)) if r[2] not in shut and not _is_list(r[2].partition(":")[2])]
+    with _state(host) as (db, stamp, fresh):
+        shut = _held_in(db, stamp, fresh).shut
+        # records are tickets and table rows; the rest are whole documents
+        picked = """SELECT id, ref, ws, ref IN (SELECT ref FROM doc WHERE src LIKE 'jira:%' OR src LIKE 'notiondb:%'), vector
+                    FROM passage"""
+        piles = _piles("v8", stamp, db, picked, fresh)
+        keep = lambda r: r[2] in allowed and r[3] == records and r[1] not in shut and not _is_list(r[1].partition(":")[2])
         found, seen = [], set()
-        for score, (ident, _, _) in _best(rows, query, n, 1):
+        for score, (ident, *_) in _best(db, piles, query, n, keep):
             ref, ws, title, heading, edited, section, part = db.execute(
                 "SELECT ref, ws, title, heading, edited, section, part FROM passage WHERE id = ?", (ident,)
             ).fetchone()
@@ -671,14 +810,35 @@ def _v8(host, query, allowed, n, records):
     return found
 
 
-def _memory(host, caller, question, query, allowed, n):
+def _memory(host, caller, question, query, allowed, n, until):
+    """-> (passages, True when a memory is missing because the model did not answer). The memories are read live each time."""
     score = _ranker(query)
+    _stage(host, "memory list")
     held = [m for m in host.memory(caller, question) if sources.workspace(None, m["text"], default=V7_WS) in allowed]
-    return [
-        _passage(f"memory:{question}", "memory", sources.workspace(None, m["text"], default=V7_WS), m.get("source", ""), "", _window(_pieces(m["text"]) or [""], 0),
-                 m.get("day", ""), score(_small(host.embed(m["text"], False))))
-        for m in held[: min(n, 5)]
-    ]  # fmt: skip
+    _stage(host, "memory vectors")
+    found, partial = [], False
+    for m in held[: min(n, 5)]:
+        try:
+            vector = _meaning(host, m["text"], False, until)
+        except Exception:  # noqa: BLE001  return already scored live memories and mark the lane partial
+            partial = True
+            break
+        found.append(_passage(f"memory:{question}", "memory", sources.workspace(None, m["text"], default=V7_WS), m.get("source", ""), "",
+                              _window(_pieces(m["text"]) or [""], 0), m.get("day", ""), score(vector)))
+    _stage(host, None)
+    return found, partial
+
+
+def warm(host):
+    """Before each index pass: the vectors of the current memories, so that searches at once do not queue for them."""
+    failed = 0
+    for words in getattr(host, "memories", list)()[:VECTORS]:
+        try:
+            _meaning(host, words, False, time.monotonic() + 60)
+        except Exception:  # noqa: BLE001  the first call may wait while the model loads
+            failed += 1
+            if failed > 3:
+                raise
 
 
 def _turns(own, rest):
@@ -729,29 +889,48 @@ def _mark(host, found, allowed):
 
 
 def brain_search(host, caller, question, workspace=None, limit=None):
+    began = time.monotonic()
     allowed, n = _allowed(host, caller, workspace), max(1, min(int(limit or LIMIT), MOST))
     own, rest, failed = [], [], []
+    _stage(host, "question embedding")
     try:
-        query = host.embed(question, True)
+        query = _meaning(host, question, True, began + TURN)
     except Exception:  # noqa: BLE001
         return {"status": "partial", "passages": [], "could_not_read": ["embedding"], "as_of": _now()}
+    finally:
+        _stage(host, None)
+
+    def memory():
+        if not {V7_WS, "TGP"} & allowed:
+            return []
+        found, partial = _memory(host, caller, question, query, allowed, n, began + END)
+        if partial:
+            failed.append("memory")
+        return found
+
     reads = (
         ("v8 index", own, lambda: _v8(host, query, allowed, n, False)),
         ("notion sections", rest, lambda: _v7(host, query, allowed, n) if {V7_WS, "TGP"} & allowed else []),
         ("v8 records", rest, lambda: _v8(host, query, allowed, n, True)),
-        ("memory", rest, lambda: _memory(host, caller, question, query, allowed, n) if {V7_WS, "TGP"} & allowed else []),
+        ("memory", rest, memory),
     )
     for name, lane, read in reads:
+        _stage(host, name)
         try:
             lane += read()
         except Exception:  # noqa: BLE001
             failed.append(name)
+        finally:
+            _stage(host, None)
     held = _allowed(host, caller, workspace)  # again before the answer leaves
     found = _turns([p for p in own if p["ws"] in held], [p for p in rest if p["ws"] in held])[:n]
+    _stage(host, "checked records")
     try:
         _mark(host, found, held)
     except Exception:  # noqa: BLE001
         failed.append("checked records")
+    finally:
+        _stage(host, None)
     status = "partial" if failed else ("ok" if found else "empty")
     return {"status": status, "passages": found, "could_not_read": failed, "as_of": _now()}
 

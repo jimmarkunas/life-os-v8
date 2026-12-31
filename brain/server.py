@@ -145,6 +145,9 @@ def _log(host, op, args, answer, status, started, timed):
             }
             if timed.spent:
                 line |= {"stages": {k: round(v * 1000) for k, v in timed.spent.items()}, "notion": timed.requests}
+                parallel = getattr(timed, "parallel_stages", None)
+                if isinstance(parallel, set) and parallel:
+                    line["parallel_stage_sums"] = sorted(parallel)
         _WAITING.put_nowait((host, json.dumps(line, separators=(",", ":"))))
     except Exception:  # noqa: BLE001  a full queue too: the line is dropped
         return

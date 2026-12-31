@@ -9,6 +9,7 @@ import unittest
 from unittest import mock
 
 PATH = pathlib.Path(__file__).parents[1] / "gateway/files/lifeos/platform/jira/jira_ticket.py"
+OPS_PATH = pathlib.Path(__file__).parents[1] / "gateway/files/lifeos/buzz/gateway_ops.py"
 
 
 def load():
@@ -18,6 +19,13 @@ def load():
     with mock.patch.dict(sys.modules, {name: mock.MagicMock() for name in names}):
         spec.loader.exec_module(ticket)
     return ticket
+
+
+def load_ops():
+    spec = importlib.util.spec_from_file_location("made_up_gateway_ops", OPS_PATH)
+    ops = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ops)
+    return ops
 
 
 def text(words):
@@ -37,6 +45,37 @@ def boxes(*lines, state="TODO"):
 
 
 class TicketRecord(unittest.TestCase):
+    def test_client_buzz_read_passes_done_when_through_the_gateway_registry_and_keeps_open_steps(self):
+        ticket, ops = load(), load_ops()
+        frozen = {
+            "name": "jira_ticket", "kind": "read", "summary": "frozen ticket read",
+            "parameters": {"ticket": {"type": "str", "required": False},
+                           "proposed": {"type": "str", "required": False},
+                           "workspace": {"type": "str", "required": False}},
+        }
+        overlay = json.loads(ops.ADDED.read_text())["operations"]
+        seen = []
+
+        def read(key, listed=False):
+            seen.append((key, listed))
+            return {"key": key, "status": "Agent Go", "open_steps": 3,
+                    **({"done_when": {"count": 2, "sha256": "fixture-hash"}} if listed else {})}
+
+        def handler(_relay, _community, arguments):
+            return ticket.run("jira_ticket", arguments, {"read": read})
+
+        registry = ops.bind_read({"jira_ticket": ("frozen ticket read", {}, handler)},
+                                 {"operations": [frozen, *overlay]})
+        parameters = registry["jira_ticket"][1]
+        client_call = {"name": "buzz_read", "arguments": {
+            "operation": "jira_ticket", "arguments": {"ticket": "LOS8-41", "done_when": "yes"}
+        }}
+        args = client_call["arguments"]["arguments"]
+        self.assertFalse(set(args) - set(parameters), "the MCP read schema must accept client arguments")
+        result = registry["jira_ticket"][2](None, None, args)
+        self.assertEqual(seen, [("LOS8-41", True)])
+        self.assertEqual((result["open_steps"], result["done_when"]["count"]), (3, 2))
+
     def test_only_a_caller_that_asks_gets_the_count_and_hash_of_the_lines_and_never_their_words(self):
         ticket, sent = load(), []
 

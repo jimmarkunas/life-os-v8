@@ -16,8 +16,9 @@ taken task after 24 hours.
 A text with the line "Reply to: VSC-CC1" gets its answer handed to that chat, which wakes up with it. Only documented features are used: hooks (both), asyncRewake (Claude), `codex queue` (Codex) and `orca agent send` (Orca).
 Names (Jim, Dec 24 2026). A VS Code window has one Claude and one Codex, and both have that window's number: VSC-CC2 and VSC-CX2 are the second window.
 Orca has as many as the work needs: ORCA-CC1, ORCA-CC2, ORCA-CX1 ... The Claude Mac app has two: APP-CC1 and APP-CC2. A closed chat's number is used again,
-so names never pile up. In a full VS Code window the newest chat has the name. In the app a chat keeps its name until it closes, or until Jim uses another
-chat while this one was neither used nor on screen for 10 minutes. A chat that another chat started is a helper and never has a name (Jim, Dec 26 2026).
+so names never pile up. In a full VS Code window the newest chat has the name. In the app the chat holds the name, not its process: a chat that sits closed keeps it and
+has it again when it opens, and only Jim's word or archiving the chat frees it (Jim, Dec 31 2026). With both names held a third chat gets none.
+A chat that another chat started is a helper and never has a name (Jim, Dec 26 2026).
 Until the app says who started a chat it gets none. A helper found holding one loses it, and Jim's chat that had it gets it back.
 When Jim types "You are APP-CC1" (or 2) and nothing else in an app chat, that chat has the name at once; the old one still finishes and answers its open task.
 A task for a closed Orca name goes to the newest finished chat in that name's own folder; only when there is none, or Orca refuses, a new chat opens there
@@ -41,7 +42,6 @@ STEMS = {("vscode", "claude"): "vsc-cc", ("vscode", "codex"): "vsc-cx", ("orca",
          ("claude-app", "claude"): "app-cc"}
 NAME = re.compile("(?:" + "|".join(STEMS.values()) + ")[1-9][0-9]?")
 APP_CHATS = 2
-UNUSED = 600  # seconds after which a Claude app chat that is neither used nor on screen may lose its name to a new one
 APP_FILES = Path.home() / "Library" / "Application Support" / "Claude" / "claude-code-sessions"  # the app's own record of each chat
 WAKE_BY = 120  # seconds a Claude chat has to begin a task it took
 ORCA = "/usr/local/bin/orca"
@@ -67,7 +67,6 @@ AWAKE_STOP = 5
 IDLE = 5 * 60
 ACTIVE = 60 * 60  # a turn flag counts this long after the chat's last activity: a turn stopped by hand sends no Stop event
 TAKEN_MAX = 24 * 60 * 60  # no taken task holds its chat and ticket longer than this
-APP_NAME_HOLD = 60 * 60
 _awake_allowed = True
 
 
@@ -250,7 +249,12 @@ def vs_window(pid):
 
 def pick(place, kind, session, host, folder):
     """The name for a chat that opens now, or "". Call it with the lock held."""
-    stem, others = STEMS[place, kind], {chat["name"]: chat for chat in chats() if chat["session"] != session and live(chat)}
+    stem = STEMS[place, kind]
+    if place == "claude-app":
+        held = {chat["name"] for chat in chats() if chat["session"] != session and reserved(chat)}
+        names = [f"{stem}{n}" for n in range(1, APP_CHATS + 1)]
+        return next((name for name in [named(session).get("name"), *names] if name in names and name not in held), "")
+    others = {chat["name"]: chat for chat in chats() if chat["session"] != session and live(chat)}
     busy = {task["name"] for task in open_tasks(lock=False) if task["session"] != session}
     same = [name for name in others if spot(name)[0] == place]
     if place == "vscode":
@@ -269,26 +273,19 @@ def pick(place, kind, session, host, folder):
     used, mine = {number(name) for name in same}, named(session).get("name", "")
     if spot(mine) == (place, kind) and number(mine) not in used:
         return mine
-    if place == "claude-app" and any(not live(chat) and time.time() - (chat.get("ended_at") or 0) < APP_NAME_HOLD
-                                     for chat in chats() if spot(chat["name"]) == (place, kind)):
-        return ""
     free = next(n for n in range(1, 101) if n not in used)
-    if place == "claude-app" and free > APP_CHATS:
-        # The app keeps old chats running unseen, so the two names go to the chats in use. APP-CC1 first: it is always on the left.
-        waits = {task.get("reply_session") for task in open_tasks(lock=False)}  # its answer is still to come
-        idle = [name for name in same if name not in busy and others[name]["session"] not in waits and not turning(others[name])]
-        seen, first, last = on_screen({others[name]["session"] for name in idle}), f"{stem}1", f"{stem}{APP_CHATS}"
-        unused = {name: time.time() - max(used_at(others[name]), seen.get(others[name]["session"], 0)) for name in idle}
-        # Normally APP-CC1 is the left chat on screen, and the new one opens beside it. Start again at APP-CC1 only when Jim has left the old ones.
-        if len(idle) == len(same) and min(unused.values()) > UNUSED or unused.get(first, 0) > 6 * UNUSED:
-            return first
-        return last if unused.get(last, 0) > UNUSED else ""  # its next message asks again
     return f"{stem}{free}" if free < 100 else ""
 
 
 def named(session):
     """The window record of the chat that holds a name now, or {}."""
     return next((chat for chat in chats() if session and chat["session"] == session), {})
+
+
+def reserved(chat):
+    """Does this app chat hold its name, open or closed? Until the app says that Jim archived it, or that another chat started it."""
+    about = next((about for about in app_records() if about["cliSessionId"] == chat.get("session")), {})
+    return spot(chat.get("name", ""))[0] == "claude-app" and about.get("isArchived") is not True and not starter(chat["session"])
 
 
 def former(session):
@@ -313,15 +310,15 @@ def relabel(session, name):
             write(path, dict(task, name=name))
 
 
-def claim(name, session):
-    """Jim gave this app name to `session`: the chat that has it steps aside. Call it with the lock held."""
+def claim(name, session, said=True):
+    """`session` gets this app name, by Jim's word (`said`) or because its chat is archived: that chat steps aside. Call it with the lock held."""
     old = window(name)
     if old and old["session"] != session:
         relabel(old["session"], f"{name}-former")
         if live(old):
             write(former(old["session"]), dict(old, name="", was=name))
-    (STATE / PENDING).unlink(missing_ok=True)  # his newest word counts
-    return name
+    if said:
+        (STATE / PENDING).unlink(missing_ok=True)  # his newest word counts
 
 
 def unname(session, keep=""):
@@ -687,14 +684,8 @@ def reset(ticket, task):
         else:
             return "refused no_app_cc1", 3
     right = window("app-cc2")
-    local = next((about["sessionId"] for about in app_records() if live(right) and about["cliSessionId"] == right.get("session")), "no chat yet")
+    local = next((about["sessionId"] for about in app_records() if reserved(right) and about["cliSessionId"] == right.get("session")), "no chat yet")
     return send("app-cc1", task, ticket, RESET.format(right=local))
-
-
-def on_screen(sessions):
-    """{session: when the Claude app last had it on screen}."""
-    return {about["cliSessionId"]: about["lastFocusedAt"] / 1000 for about in app_records()
-            if about["cliSessionId"] in sessions and isinstance(about.get("lastFocusedAt"), (int, float))}
 
 
 def starter(session):
@@ -722,10 +713,11 @@ def no_name(session, by, what):
     write(path, told)
     if known or what != "UserPromptSubmit":
         return None
-    said = "You have no agent name now. Do not use one you had before: another chat may have it."
+    how = ' Tell Jim in one line: to give this chat a name, type only "You are APP-CC1" or "You are APP-CC2" here.'
+    said = "You have no agent name now. Do not use one you had before: other chats hold both." + how
     if was := read(former(session)).get("was"):
         said = (f"Jim gave the name {was.upper()} to another chat. You have no agent name now, so do not use it. "
-                "New work goes to that chat. If you still have an open task, finish it and end with its closing mark.")
+                "New work goes to that chat. If you still have an open task, finish it and end with its closing mark." + how)
     if by:
         said = f"You are a helper chat of {by} and have no agent name. Sign with {'' if by == 'another chat' else by + ' '}helper."
     return {"hookSpecificOutput": {"hookEventName": what, "additionalContext": said}}
@@ -879,7 +871,7 @@ def send(name, task, ticket, text):
         chat = window(name)
         opened = live(chat)
         if not opened and not startable(name):
-            return f"refused not_open {name}", 3
+            return f"refused {'chat_closed' if reserved(chat) else 'not_open'} {name}", 3
         if task_path(task).exists():
             return f"refused duplicate {task}", 6
         for other in open_tasks(lock=False):
@@ -1007,13 +999,15 @@ def hook(kind, event, me):
             with locked():  # two chats that open at once get two names
                 # When a chat opens, the app may not have written yet who started it: then it gets no name, and its first message asks again.
                 if wanted and place == "claude-app":
-                    name = claim(wanted, session)
+                    name = wanted
                 else:
                     wanted, name = "", "" if by != "" else pick(place, kind, session, host, Path(str(event.get("cwd") or "/")))
                 if app:
                     told = no_name(session, by, "" if name or by is None else what)  # unknown: told when the app has it
                 if not name:
                     return told
+                if app:
+                    claim(name, session, wanted)
                 previous, held = named(session), window(name)
                 if app and held and held["session"] != session and starter(held["session"]) == "":
                     write(STATE / "before" / f"{name}.json", held)  # it gets the name back if a helper turns out to hold it
@@ -1088,7 +1082,7 @@ def hook(kind, event, me):
         if spot(named(session).get("name", ""))[0] == "claude-app":
             with locked():
                 if chat := named(session):
-                    write(STATE / "windows" / f"{chat['name']}.json", dict(chat, turn=False, ended_at=time.time()))
+                    write(STATE / "windows" / f"{chat['name']}.json", dict(chat, turn=False))
                 reconcile_app_names()
         else:
             unname(session)
@@ -1105,7 +1099,9 @@ def rows():
         job = next((t for t in jobs if t["name"] == name), {})
         where, when = app_place(chat) if place == "claude-app" else ("", "")
         if where == "gone":
-            continue  # the app archived it or its process ended: no live row
+            if reserved(chat):  # closed, not archived: it still has the name. "unknown", so the Edge Gateway never hands it another chat's work
+                found[name] = f"{name} {job.get('ticket', '-')} {place} {job.get('task', 'chat-closed')} 0 closed state=unknown project=life-os-v8"
+            continue
         if live(chat):
             state = "working" if job else where or "idle"  # an app chat is idle only for a layout reading that shows it
             found[name] = (f"{name} {job.get('ticket', '-')} {place} {job.get('task', 'registered')} {chat['pid']} {chat['began']} UTC state={state} project=life-os-v8"
@@ -1176,7 +1172,8 @@ def gateway(command, text):
             return "refused no_new_app_chat", 2  # no command opens an app chat that runs by itself, and an old one is not a new one
         name = choose(place, name, asker.group(1).lower() if asker else "") if name in ORCA_MODELS else name
         ticket, task = words[1:3]
-        if words[-1].isdigit() and len(words) > 3 and words[-1] != str(window(name).get("pid")):  # that one window only
+        closed = words[-1] == "0" and reserved(window(name))  # the id that `rows` gives a closed app chat: `send` says so
+        if words[-1].isdigit() and len(words) > 3 and words[-1] != str(window(name).get("pid")) and not closed:  # that one window only
             return "refused none_live_window", 3
         if (Path.home() / ".lifeos" / "agent-start" / "DISABLED").exists():
             return "refused start_disabled", 4
@@ -1185,6 +1182,8 @@ def gateway(command, text):
         if code:
             reason, holder = (said.split() + [""])[1:3]
             return {"busy": ("refused window_busy", 17), "ticket_owned": (f"refused ticket_busy {holder}", 19),  # no other window can take it
+                    # The Edge Gateway repeats one word of letters to Jim, so the word itself names the chat.
+                    "chat_closed": (f"refused app_cc_{'one' if name.endswith('1') else 'two'}_chat_is_closed", 2),
                     "not_open": ("refused none_live_window", 3)}.get(reason, (f"refused connector_{reason}", 2))
         started = not read(task_path(task)).get("session")
         while not started and read(task_path(task)).get("state") == "sent" and time.time() < until:

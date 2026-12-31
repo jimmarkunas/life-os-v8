@@ -324,6 +324,27 @@ class Graph(unittest.TestCase):
             {"field": "status", "value": "Done", "source": "todoist:personal", "date": "2026-12-29"}
         ])
 
+    def served(self, **query):
+        return server.run("brain_find", {"_client": "caller", "query": json.dumps(query)}, {"host": Host(P, B)})
+
+    def test_an_inferred_link_is_never_a_confirmed_claim(self):
+        works = {"link": "WORKS_AT", "dir": "out", "to": {"kind": "Company"}}
+        got = self.served(kind="Person", links=[works])
+        basis = {i["claim"]: (i["basis"], i["source"], i["date"]) for i in got["context"]["claims"]}
+        guess, sure = "Person Ann Example WORKS_AT Company Acme Boats", "Person Bo Sample WORKS_AT Company Zed Kites"
+        self.assertEqual((basis[guess], basis[sure]), tuple((b, "fixture:made-up", "2026-12-21") for b in ("inferred", "confirmed")))
+        self.assertEqual(got["check"], {"inferred_not_confirmed": {"count": 1, "first": [guess]}})
+
+    def test_both_values_of_two_sources_that_disagree_are_named(self):
+        old = {"field": "due", "value": "2027-01-09", "source": "fixture:other", "date": "2026-12-01"}
+        task = rec(P, "Task", "sails", "Mend sails", due="2027-01-20", conflicts=c.encode_conflicts([old]))
+        with mock.patch(f"{__name__}.RECORDS", [*RECORDS, task]):
+            got = self.served(kind="Task", where=[["name", "is", "Mend sails"]])
+        now = {"value": "2027-01-20", "source": "fixture:made-up", "date": "2026-12-20"}
+        then = {k: old[k] for k in ("value", "source", "date")}
+        self.assertEqual(got["check"]["sources_disagree"]["first"], [{"about": "Task Mend sails", "field": "due", "values": [now, then]}])
+        self.assertEqual(got["context"]["claims"][0]["conflicts"], [old])
+
     def test_brain_find_decodes_conflicts_from_neo4j_string_properties(self):
         conflict = {"field": "status", "value": "Done", "source": "todoist:personal", "date": "2026-12-29"}
         row = rec(P, "Task", "conflict", "A fixture task", V8, source="jira:project LOS8", status="To Do",

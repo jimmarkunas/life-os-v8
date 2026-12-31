@@ -18,7 +18,7 @@ import threading
 import time
 from datetime import datetime, timezone
 
-from brain import graph, text
+from brain import context, graph, text
 from brain.contract import ADVISE_LINE, CODES, LOOKUP_READERS, TOOLS, WORKSPACES, Host, Refused
 
 MAX_REPLY = 60_000  # characters of one answer; a client cuts longer ones, and a cut answer looks whole
@@ -113,13 +113,17 @@ def _run(op, args, state, timed):
                 row["row"] = numbers.get(row["row"], "unknown")
             return {**answer, "sources": rows or "unknown", "text_index": {**shown, **failed}}
         if op == "brain_find":
-            return fit({**graph.brain_find(host, caller, given["query"]), "advise": ADVISE_LINE}, "rows")
+            return _checked(op, {**graph.brain_find(host, caller, given["query"]), "advise": ADVISE_LINE}, "rows")
         if op == "brain_search":
             found = text.brain_search(timed, caller, given["question"], given.get("workspace"), given.get("limit"))
-            return fit({**found, "advise": ADVISE_LINE}, "passages")
+            index = state.get("index") or {}
+            lost = text.failed_rows(host, caller, index).get("failed_total")
+            failed = [f"{lost} rows of the source list"] * bool(lost) + ["the last index pass"] * (index.get("status") == "SOURCE_UNAVAILABLE")
+            return _checked(op, {**found, "advise": ADVISE_LINE}, "passages", failed)
         if str(given["ref"]).strip() == "lookups":
             return _lookups(host, caller, given.get("part"))
-        return text.brain_read(timed, caller, given["ref"], given.get("part"))
+        got = text.brain_read(timed, caller, given["ref"], given.get("part"))
+        return _checked(op, got, None, ref=given["ref"])
     except Refused as refusal:
         if refusal.reason in CODES:
             raise
@@ -244,10 +248,27 @@ def _lookups(host, caller, part):
             "edited": host.today(), "text": parts[part - 1], "part": part, "parts": len(parts)}  # fmt: skip
 
 
-def fit(answer, field):
+def _checked(op, answer, field, failed=(), ref=""):
+    """The answer cut to fit, with its evidence and its check (context.py). Without them it still leaves, and says so."""
+    if "a part of the graph is not loaded yet" in answer.get("not_recorded", ()):
+        failed = [*failed, "a part of the graph"]
+    shown = fit(answer, field) if field else answer
+    try:
+        got = context.account(op, answer, shown, ref, failed, MAX_REPLY)
+        if field and len(json.dumps(got)) > MAX_REPLY:  # no room even for the check: fewer rows, and those left out are named
+            got = context.account(op, answer, fit(answer, field, MAX_REPLY - context.CHECK_ROOM), ref, failed, MAX_REPLY)
+        if len(json.dumps(got)) > MAX_REPLY:  # names in long escapes: the counts alone
+            got["check"] = {k: {"count": v["count"]} if isinstance(v, dict) else v for k, v in got["check"].items()}
+        return got
+    except Exception:  # noqa: BLE001  a row of a shape it does not know
+        plain = {k: v for k, v in shown.items() if k not in ("beyond", "differ")}
+        return {**plain, "check": {"could_not_read": {"count": 1, "first": ["the evidence of this answer"]}}}
+
+
+def fit(answer, field, most=MAX_REPLY):
     """Drop the last items until the answer fits, and say how many are shown, so the assistant narrows its request."""
     items, shown = answer.get(field) or [], len(answer.get(field) or [])
-    while shown and len(json.dumps({**answer, field: items[:shown]})) > MAX_REPLY:
+    while shown and len(json.dumps({**answer, field: items[:shown]})) > most:
         shown = shown * 3 // 4
     if shown == len(items):
         return answer

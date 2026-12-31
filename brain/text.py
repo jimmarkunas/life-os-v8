@@ -21,6 +21,7 @@ import operator
 import os
 import re
 import sqlite3
+import time
 import types
 from contextlib import closing
 
@@ -31,6 +32,7 @@ V7_WS = "Personal"  # V7's section file has no workspace column; what V8 does no
 SHOWN, READ, LIMIT, MOST = 2500, 12000, 8, 20  # characters shown of a passage and of a read part; passages given, at most
 PIECE, DEPTH, NEST, SHORT, DAYS, PAGES = 2000, 3, 8, 192, 92, 100
 SPLIT, NAV, SECTIONS, LEVELS = "reconstruction/v1", "Source navigation:", 64, 3  # a split page: its block, its pointer line
+FAILED = 20  # rows that brain_map names, of those the last pass could not read
 RECENT, PROVED = 7, 40  # days that brain_read "recent" covers; entries it reads live, newest first
 CHECKED = "A reviewed Career Evidence record exists for this employer. Open it, and take its facts over this passage."
 # a list row's What that names a career document, unless it also names what never gets the mark ("CV review")
@@ -207,6 +209,33 @@ def _allowed(host, caller, workspace=None):
     if workspace and workspace not in held:
         raise Refused("NOT_ALLOWED")
     return frozenset({workspace}) if workspace else held
+
+
+class Timed:
+    """The host for one brain_read, that also keeps where its time went: `spent`, seconds by stage, one stage at a time, and
+    `requests`, the calls to Notion that V8 made. V7's client repeats and waits inside a call and does not say so here."""
+
+    def __init__(self, host):
+        self._host, self.requests, self.spent, self._at, self._since = host, 0, {}, None, 0.0
+
+    def __getattr__(self, name):
+        return getattr(self._host, name)
+
+    def notion(self, *given):
+        self.requests += 1
+        return self._host.notion(*given)
+
+    def stage(self, name):
+        now, was = time.monotonic(), self._at
+        if was:
+            self.spent[was] = self.spent.get(was, 0.0) + now - self._since
+        self._at, self._since = name, now
+        return was
+
+
+def _stage(host, name):
+    """From here the time counts for this stage (None: for none). -> the stage before."""
+    return host.stage(name) if isinstance(host, Timed) else None
 
 
 # ---------------------------------------------------------------------------------------------- Notion reading
@@ -536,12 +565,13 @@ def _source(host, db, row, listed, parents, rules):
 def index(host):
     """Indexes every source list row whose Use is load or text. An out row is never read; what was held of a row that
     turned out, of a page below an out page, or of a row that left the list, is deleted, also when its source fails.
-    -> {"status", "documents", "removed", "could_not_read", "as_of", "failure"?}"""
+    -> {"status", "documents", "removed", "could_not_read", "as_of", "failure"?}; could_not_read holds (row number, fixed
+    reason, workspace, or "" when it is not known) and is for failed_rows() only"""
     table, rules = sources.read(host)
     spaces = {w.casefold(): w for w in WORKSPACES}
     rows = [{"ref": _norm(r["ref"]), "what": r["what"], "use": r["use"], "ws": spaces.get(r["workspace"].strip().casefold(), "")}
             for r in table]  # fmt: skip
-    listed, failed, held = {r["ref"]: (r["ws"], r["use"]) for r in rows}, [], set()
+    listed, failed, held = {r["ref"]: (r["ws"], r["use"]) for r in rows}, {}, set()
     try:
         with _v7db(host) as v7:
             parents = _parents(v7)
@@ -557,18 +587,19 @@ def index(host):
             db.execute("DELETE FROM above WHERE ref NOT IN (SELECT ref FROM listed)")
         blocked = _blocked(listed, *_chains(db))  # by the last chain read of each, this time's or an older one
         for n, row in enumerate(rows, 1):
-            name = f"source list row {n}"
+            space = row["ws"] and sources.workspace(None, row["what"], default=row["ws"])
             if row["ref"] in unread:
-                failed.append(name)
+                failed[n] = (n, unread[row["ref"]], space)
                 why.add(unread[row["ref"]])
             if row["use"] not in ("load", "text") or not row["ws"] or row["ref"] in blocked:
                 continue
             try:
                 held |= _source(host, db, row, listed, parents, rules)
             except Exception as error:  # noqa: BLE001 - a source that fails keeps what it held and is named, with no value of it
-                failed += [] if name in failed else [name]
                 kind = failure(error)  # "notion" says nothing true of a file or a ticket that failed
-                why |= {kind} if kind != "notion" or row["ref"].startswith("notion") else set()
+                other = {"drive": "drive", "jira": "jira"}.get(row["ref"].partition(":")[0]) if kind == "notion" else None
+                failed.setdefault(n, (n, other or kind, space))
+                why |= set() if other else {kind}
                 held |= {r for (r,) in db.execute("SELECT ref FROM doc WHERE src = ?", (row["ref"],))}
         kids = {r: json.loads(k or "[]") for r, k in db.execute("SELECT ref, kids FROM doc")}
         shut = _shut(listed, kids, parents, blocked)
@@ -578,7 +609,15 @@ def index(host):
             db.executemany("DELETE FROM doc WHERE ref = ?", [(r,) for r in gone])
     named = next((k for k in ("rate_limited", "database", "notion", "source_list") if k in why), None)
     return {"status": "partial" if failed else "ok", "documents": len(held - set(gone)), "removed": len(gone),
-            "could_not_read": failed, "as_of": _now(), **({"failure": named} if named else {})}  # fmt: skip
+            "could_not_read": list(failed.values()), "as_of": _now(), **({"failure": named} if named else {})}  # fmt: skip
+
+
+def failed_rows(host, caller, index):
+    """What the caller may know of the source list rows that the last pass could not read: number and fixed reason, and how
+    many. A row of a workspace it does not hold is left out and not counted; one of no known workspace is for who holds all."""
+    held = host.scope(caller)
+    rows = [{"row": n, "reason": why} for n, why, ws in index.get("could_not_read", ()) if (ws in held if ws else held >= set(WORKSPACES))]
+    return {"failed_rows": rows[:FAILED], "failed_total": len(rows)} if rows else {}
 
 
 # ---------------------------------------------------------------------------------------------- brain_search
@@ -823,6 +862,7 @@ def _notion_text(host, ident, page, top, allowed, path=()):
     rest = [b for i, b in own.items() if i not in skip]
     out, spaces, number = [_flat(_cut(props)[0]), kept(rest)], set(), 0
     kids = [(i, b["child_page"].get("title", "")) for i, b in own.items() if b.get("type") == "child_page" and i not in named]
+    before = _stage(host, "sections")
     for s in segments:
         if s.get("type") == "master":
             out.append(kept([own[i] for i in (plain(x) for x in s.get("block_ids") or ()) if i in own]))
@@ -849,6 +889,7 @@ def _notion_text(host, ident, page, top, allowed, path=()):
             kids, spaces = kids + below, spaces | more | {space}
         except Exception:  # noqa: BLE001  said, never skipped; a hidden page is not named
             out.append(f"[Section {number} of {len(named)}{f', {name},' if name else ''} is missing: it cannot be read]")
+    _stage(host, before)
     return "\n\n".join(x for x in out if x), kids, spaces
 
 
@@ -926,6 +967,7 @@ def _recent(host, allowed):
                     live[ref] = got["title"], now
             except Exception:  # noqa: BLE001
                 notes += [] if "Some changes could not be checked." in notes else ["Some changes could not be checked."]
+            _stage(host, "recent")
         if live[ref]:
             title, ws = live[ref]
             lines.append(f"{day} [{ws}] {said.format(title)} ({ref})")
@@ -936,10 +978,12 @@ def _recent(host, allowed):
 
 
 def _original(host, caller, kind, ident, allowed, meta):
+    _stage(host, "recent" if kind == "recent" else "page")  # "page" is also a file, a ticket, a calendar or a memory
     if kind == "notion":
         page = host.notion(f"pages/{ident}")
         if meta:  # a meta row: title and date only
             return {"source": "notion", "title": _title(page), "edited": page.get("last_edited_time", ""), "text": ""}
+        _stage(host, "blocks")
         text, kids, spaces = _notion_text(host, ident, page, list(_blocks(host, ident)), allowed)
         children = [{"ref": f"notion:{k}", "title": t} for k, t in kids]
         return {"source": "notion", "title": _title(page), "edited": page.get("last_edited_time", ""), "text": text,
@@ -999,6 +1043,7 @@ def brain_read(host, caller, ref, part=None):
         got = _original(host, caller, kind, ident, allowed, meta)
     except Exception as e:  # noqa: BLE001
         raise e if isinstance(e, Refused) else Refused("SOURCE_UNAVAILABLE") from None
+    _stage(host, None)
     if kind in ("notion", "drive", "jira"):  # what it says now decides too: a text that names TGP is TGP
         ws = sources.workspace(None, got["title"], got["text"], default=ws)
     spaces = got.pop("spaces", set()) | ({ws} if ws else set())

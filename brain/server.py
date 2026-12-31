@@ -2,9 +2,12 @@
 
 Each call leaves one line in `lookups.jsonl` in host.state_dir(), so that a test can see what an assistant looked up:
 time, caller, operation, ids returned or opened, their workspaces and number, status and milliseconds; never a word of the
-question or the answer. A refused or failed call leaves only time, operation and status. A thread of its own writes the
-file, so an answer never waits for it. Only LOOKUP_READERS get it back, as brain_read "lookups", newest first, and a
-line's ids only when they hold every workspace those came from."""
+question or the answer. A brain_read also leaves `stages`, the milliseconds spent on the page (or file, ticket, calendar,
+memory), its blocks, the sections of a split page and the list of recent changes, never two at once, so what they leave of
+the total is the brain's own work; and `notion`, the calls it made to Notion. How often V7's client repeated a call and how
+long it waited is inside those times and not known here. A refused or failed call leaves only time, operation and status.
+A thread of its own writes the file, so an answer never waits for it. Only LOOKUP_READERS get it back, as brain_read
+"lookups", newest first, and a line's ids only when they hold every workspace those came from."""
 
 import json
 import os
@@ -62,18 +65,18 @@ def _index(host, state):
 
 def run(op, args, state=STATE):
     """One call, and its line in the lookup log."""
-    started, answer, status = time.monotonic(), None, "SOURCE_UNAVAILABLE"
+    started, answer, status, timed = time.monotonic(), None, "SOURCE_UNAVAILABLE", text.Timed(state.get("host"))
     try:
-        answer = _run(op, args, state)
+        answer = _run(op, args, state, timed)
         return answer
     except Refused as refusal:
         status = refusal.reason
         raise
     finally:
-        _log(state.get("host"), op, args, answer, status, started)
+        _log(state.get("host"), op, args, answer, status, started, timed)
 
 
-def _run(op, args, state):
+def _run(op, args, state, timed):
     """`_client` is who the gateway says is calling; without it nothing is read."""
     given = dict(args)
     caller, host = given.pop("_client", None), state.get("host")
@@ -83,8 +86,9 @@ def _run(op, args, state):
         raise Refused("NOT_LOADED")
     try:
         if op == "brain_map":
-            index = state.get("index") or {"status": "NOT_LOADED"}  # no counts: they span every workspace
-            return {**graph.brain_map(host, caller), "text_index": {k: index[k] for k in ("status", "as_of", "failure") if k in index}}
+            index = state.get("index") or {"status": "NOT_LOADED"}  # its own counts span every workspace
+            shown = {k: index[k] for k in ("status", "as_of", "failure") if k in index}
+            return {**graph.brain_map(host, caller), "text_index": {**shown, **text.failed_rows(host, caller, index)}}
         if op == "brain_find":
             return fit({**graph.brain_find(host, caller, given["query"]), "advise": ADVISE_LINE}, "rows")
         if op == "brain_search":
@@ -92,7 +96,7 @@ def _run(op, args, state):
             return fit({**found, "advise": ADVISE_LINE}, "passages")
         if str(given["ref"]).strip() == "lookups":
             return _lookups(host, caller, given.get("part"))
-        return text.brain_read(host, caller, given["ref"], given.get("part"))
+        return text.brain_read(timed, caller, given["ref"], given.get("part"))
     except Refused as refusal:
         if refusal.reason in CODES:
             raise
@@ -111,7 +115,7 @@ def _kept(ref):
     return kind if kind in _KINDS else "other"
 
 
-def _log(host, op, args, answer, status, started):
+def _log(host, op, args, answer, status, started, timed):
     """The line of one call, left for the writer: nothing is waited for, and a log that fails changes no answer."""
     try:
         if host is None or op not in TOOLS:
@@ -139,6 +143,8 @@ def _log(host, op, args, answer, status, started):
                 "status": answer["status"],
                 "ms": round((time.monotonic() - started) * 1000),
             }
+            if timed.spent:
+                line |= {"stages": {k: round(v * 1000) for k, v in timed.spent.items()}, "notion": timed.requests}
         _WAITING.put_nowait((host, json.dumps(line, separators=(",", ":"))))
     except Exception:  # noqa: BLE001  a full queue too: the line is dropped
         return

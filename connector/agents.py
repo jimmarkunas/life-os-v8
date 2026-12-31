@@ -27,7 +27,9 @@ with the task as its first message. "codex" or "claude" is any idle chat, or a n
 An answered LOS8 task goes on by itself: see `step` (Jim, Dec 31 2026)."""
 
 import calendar
+import datetime
 import fcntl
+import hashlib
 from contextlib import contextmanager, nullcontext
 import json
 import os
@@ -38,6 +40,7 @@ import subprocess
 import sys
 import time
 import urllib.parse
+import zoneinfo
 from pathlib import Path
 
 STATE = Path.home() / ".lifeos" / "v8"
@@ -78,8 +81,14 @@ TAKEN_MAX = 24 * 60 * 60  # no taken task holds its chat and ticket longer than 
 DELIVERED = "LOS8-"  # tickets whose answered tasks go on by themselves; their pull requests are in ORCA_REPO's repository
 VERDICT = re.compile(r"\[verdict ([0-9]+) ([0-9a-f]{12}) (clean|problems|held)\]")
 BUILT = re.compile(r"\[built ([0-9]+) ([0-9a-f]{12})[0-9a-f]*\]")
+CLOSED = re.compile(r"\[ticket ([A-Z][A-Z0-9]{1,9}-[0-9]{1,6}) ([A-Za-z][A-Za-z ]{1,30})\]")
+NEXT = re.compile(r"\[next (" + DELIVERED + r"[0-9]{1,6})\]")
+RELEASED = ("Agent Go", "In Progress")  # as the Edge Gateway's own dispatch check
+FRESH = 300  # seconds an answer about Jira counts as read now
+ON_MAC = {"connector/agents.py": "v8_agents.py", "connector/start-agent": "start-agent", "connector/install-connector": "install-connector"}  # -> ~/.lifeos/bin
+NOT_RUN = re.compile(r"(?:tests|docs|skills|\.github)/.*|[^/]+\.md|LICENSE|\.gitignore")  # files that no target runs
 TRIES = 2  # a stage that fails twice, or that two chats did not finish, stops
-PR_FIELDS = "number,title,state,isDraft,isCrossRepository,headRefName,headRefOid,mergeCommit,commits,statusCheckRollup"
+PR_FIELDS = "number,title,state,isDraft,isCrossRepository,headRefName,headRefOid,mergeCommit,commits,statusCheckRollup,files,changedFiles"
 _awake_allowed = True
 
 
@@ -1218,14 +1227,134 @@ def advance():
                 settle(task, f"waiting: {type(error).__name__}", waits=True)
 
 
+def ran(command, by, **more):
+    """What a program printed, or None when it failed or took longer than `by` seconds."""
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=by, check=False,
+                              env={**os.environ, "PATH": os.environ.get("PATH", "") + ":/opt/homebrew/bin:/usr/local/bin"},
+                              **({} if "input" in more else {"stdin": subprocess.DEVNULL}), **more)
+        return done.stdout if done.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def parsed(text):
+    try:
+        return json.loads(text or "")
+    except ValueError:
+        return None
+
+
 def github(*words):
     """Pull requests as GitHub has them now, or None when they cannot be read. Only ever reads."""
+    return parsed(ran(["gh", "pr", *words, "--json", PR_FIELDS], 30, cwd=ORCA_REPO))
+
+
+def github_field(path, field):
+    """One field of a GitHub answer about this repository, or None."""
+    return (parsed(ran(["gh", "api", "repos/{owner}/{repo}/" + path, "--jq", "{" + field + "}"], 30, cwd=ORCA_REPO)) or {}).get(field)
+
+
+def edge(operation, **asked):
+    """One read of the Edge Gateway, over the bridge this Mac's Claude chats are set up with; the bridge keeps its credential to itself.
+    -> its data and "", or {} and why there is none."""
+    servers = (parsed((Path.home() / ".claude.json").read_text(encoding="utf-8")) or {}).get("mcpServers") or {}
+    bridge = servers.get("lifeos-buzz") or {}
+    if not any(str(word).endswith("/lifeos_mcp_stdio.py") for word in bridge.get("args") or []):
+        return {}, "this Mac has no bridge to the Edge Gateway"
+    call = {"operation": operation, "arguments": asked, **({"community": "buzz-production"} if operation == "agent_dispatch" else {})}
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "buzz_read", "arguments": call}}
     try:
-        done = subprocess.run(["gh", "pr", *words, "--json", PR_FIELDS], cwd=ORCA_REPO, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                              timeout=30, check=False, env={**os.environ, "PATH": os.environ.get("PATH", "") + ":/opt/homebrew/bin:/usr/local/bin"})
-        return json.loads(done.stdout) if done.returncode == 0 else None
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return None
+        said = json.loads(json.loads(ran([bridge["command"], *bridge["args"]], 40, input=json.dumps(call) + "\n") or "")["result"]["content"][0]["text"])
+        return (said["data"], "") if said.get("ok") is True else ({}, str(said.get("error") or "refused")[:80])
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+        return {}, "the Edge Gateway did not answer"
+
+
+def ticket_now(key):
+    """Jira's own record of one ticket, read now. -> the record and "", or {} and why it does not count."""
+    seen, why = edge("jira_ticket", ticket=key)
+    if why:
+        return {}, f"{key} could not be read in Jira ({why})"
+    source = seen.get("provenance") or {}
+    try:
+        read_at = datetime.datetime.strptime(source["fetched_at"], "%b %d %Y, %I:%M %p CT").replace(tzinfo=zoneinfo.ZoneInfo("America/Chicago")).timestamp()
+    except (KeyError, TypeError, ValueError):
+        read_at = 0
+    if (seen.get("key"), source.get("key"), source.get("source")) != (key, key, "jira") or not isinstance(seen.get("blocked_by"), list) or not seen.get("status"):
+        return {}, f"the answer about {key} is not its Jira record"
+    if abs(time.time() - read_at) > FRESH:
+        return {}, f"the Jira record of {key} is not a fresh one"
+    return seen, ""
+
+
+def not_ready(key, agent):
+    """Why no work may start on this ticket now, or "". Released, nothing open that blocks it, and through the Edge Gateway's own ticket check,
+    which looks for Jim's quoted approval. All read again each time: a yes that was taken back does not count."""
+    if not key.startswith(DELIVERED):
+        return f"{key} is not a {DELIVERED[:-1]} ticket"
+    seen, why = ticket_now(key)
+    if why:
+        return why
+    if seen["status"] not in RELEASED:
+        return f"{key} is {seen['status']} in Jira, not released"
+    for other in seen["blocked_by"]:
+        blocker, why = ticket_now(other)
+        if why or blocker["status"] != "Done":
+            return why or f"{key} waits for {other}, which is {blocker['status']}"
+    said, why = edge("agent_dispatch", agent=agent, ticket=key, idempotency_key=f"check-{key}", mode="check", text="Check only.")
+    return "" if (said.get("state"), said.get("ticket")) == ("checked", key) else f"the ticket check did not pass {key} ({why or 'no clear answer'})"
+
+
+def running(pr, revision):
+    """Read what really runs. -> True and what was read, False and what runs instead, or None and why nothing could be read. Only ever reads."""
+    names = [one["path"] for one in pr.get("files") or []]
+    if not names or len(names) != pr.get("changedFiles"):
+        return None, "GitHub did not list every changed file"
+    names = [name for name in names if not NOT_RUN.fullmatch(name)]
+    if not names:
+        return False, "nothing in this change runs anywhere, so no running revision can prove it"
+    proofs = []
+    for name in (name for name in names if name.startswith("connector/")):
+        if name not in ON_MAC:
+            return False, f"{name} has no known place where it runs"
+        try:
+            body = (Path.home() / ".lifeos" / "bin" / ON_MAC[name]).read_bytes()
+        except OSError:
+            return None, f"the installed {ON_MAC[name]} could not be read"
+        want = github_field(f"contents/{name}?ref={revision}", "sha")
+        if not want:
+            return None, f"GitHub could not be read for {name}"
+        if hashlib.sha1(b"blob %d\0" % len(body) + body).hexdigest() != want:  # git's own checksum of a file
+            return False, f"the installed {ON_MAC[name]} is not the one of {revision[:12]}"
+        if name == "connector/agents.py" and ran([sys.executable, "-I", str(Path.home() / ".lifeos" / "bin" / ON_MAC[name]), "list"], 20) is None:
+            return None, f"the installed {ON_MAC[name]} does not answer"
+        proofs.append(f"{ON_MAC[name]} on the Mac, sha256 {hashlib.sha256(body).hexdigest()}")
+    if any(not name.startswith("connector/") for name in names):
+        live, why = test_target()
+        if why:
+            return None, why
+        if live != revision and not all(github_field(f"compare/{pair}", "status") in ("ahead", "identical") for pair in (f"{revision}...{live}", f"{live}...main")):
+            return False, f"the test target runs {live}, which is not known to hold {revision[:12]}"
+        proofs.append(f"the test target, HTTP 200 at {live}")
+    return True, "; ".join(proofs)
+
+
+def test_target():
+    """The revision that the test target says it runs: the health question of deploy/v8-ship.sh and nothing else of it."""
+    try:
+        host = re.search(r"^V8_TEST_HOST=([A-Za-z0-9][A-Za-z0-9._-]{0,63})$", (ORCA_REPO / ".v8" / "ship.env").read_text(encoding="utf-8"), re.MULTILINE)
+    except OSError:
+        host = None
+    if not host:
+        return "", "the test target's address is not set on this Mac"
+    body, _, code = (ran(["/usr/bin/ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "--", host.group(1),
+                          "curl -s --max-time 5 -w '\\n%{http_code}' http://127.0.0.1:18910/health"], 20) or "").rpartition("\n")
+    if code.strip() != "200":
+        return "", f"the test target's health answer is {'HTTP ' + code.strip() if code.strip().isdigit() else 'missing'}"
+    said = parsed(body)
+    live = said.get("sha") if isinstance(said, dict) and said.get("ok") is True else ""
+    return (live, "") if re.fullmatch(r"[0-9a-f]{40}", str(live)) else ("", "the test target's health answer names no full revision")
 
 
 def marked(mark, said):
@@ -1244,14 +1373,19 @@ def checks(pr):
     return "green" if ends and not set(ends) & {"PENDING", "EXPECTED", ""} else "pending"
 
 
-def settle(task, note, waits=False, then="", tell=False):
-    """Keep where the task's next stage stands. `tell`: it stopped early, so the agent that asked for the work hears why."""
+def hold(task, why):
+    """Evidence is missing or says no: this task alone waits, and each later event reads it all again. The asker hears it once."""
+    settle(task, f"held: {why}", waits=True, tell="held")
+
+
+def settle(task, note, waits=False, then="", tell=""):
+    """Keep where the task's next stage stands. `tell`: it stopped early or is held, so the agent that asked for the work hears why."""
     with locked():
         now = read(task_path(task["task"]))
         write(task_path(task["task"]), dict(now, flow_due=waits, flow_note=note, flow_next=then or now.get("flow_next", "")))
     if tell:
         asker = (task.get("flow") or {}).get("asker") or task.get("reply_session", "")
-        send_back(dict(task, task=f"{task['task'][:70]}-stage", reply_session=asker), f"{task['ticket']} did not go on after {task['task']}. {note}")
+        send_back(dict(task, task=f"{task['task'][:70]}-{tell}", reply_session=asker), f"{task['ticket']} did not go on after {task['task']}. {note}")
 
 
 def trail(task):
@@ -1265,19 +1399,19 @@ def trail(task):
 
 
 def step(task):
-    """build -> review -> land -> proof -> close, each a task of its own. What GitHub says now decides, and the marks of the chats that got
-    the tasks, checked there; other words of an agent never do. A task without a [built] line is ordinary work and starts nothing. Merging, deploying and Jira stay with the agents, under AGENTS.md and with their own access."""
+    """build -> review -> land -> proof -> close, each a task of its own. What GitHub, Jira and the running system say now decides, and
+    the marks of the chats that got the tasks, checked there; other words of an agent never do. A task without a [built] line is ordinary work and starts nothing. Merging, deploying and Jira stay with the agents, under AGENTS.md and with their own access."""
     after = read(task_path(task["flow_next"])) if task.get("flow_next") else {}
     if after.get("state") == "answered":
         return settle(task, task["flow_note"])
     if after and is_open(after):
         return None
     if time.time() - task.get("last_turn_at", 0) > TAKEN_MAX:
-        return settle(task, "stopped: the next stage could not start for a day", tell=True)
+        return settle(task, f"stopped: the next stage could not start for a day; last: {task.get('flow_note', 'nothing')}", tell="stage")
     flow = task.get("flow") or {"stage": "build", "builder": task["name"], "session": task["session"], "fails": 0, "asker": task.get("reply_session", "")}
     stage, ticket = flow["stage"], task["ticket"]
     if stage == "close":
-        return settle(task, "finished")
+        return finish(task, flow)
     if stage in ("build", "fix"):
         found = github("list", "--state", "open", "--base", "main", "--search", f"{ticket} in:title")
         if found is None:
@@ -1285,35 +1419,75 @@ def step(task):
         mine = [pr for pr in found if re.match(ticket + r"(?!\d)", pr["title"]) and pr["headRefName"].startswith(ticket + "/")
                 and marked(BUILT, task["answer"]) == [(str(pr["number"]), pr["headRefOid"][:12])] and not pr["isCrossRepository"] and not pr["isDraft"] and pr["commits"] and committed(pr["commits"][-1]) >= int(task["taken"])]
         if len(mine) != 1:
-            return settle(task, "stopped: GitHub shows no open pull request of this ticket with one [built] line's revision, committed in this task", tell=True)
+            return settle(task, "stopped: GitHub shows no open pull request of this ticket with one [built] line's revision, committed in this task", tell="stage")
         return hand(task, dict(flow, pr=mine[0]["number"], head=mine[0]["headRefOid"]), "review", mine[0])
     pr = github("view", str(flow["pr"]))
     if pr is None:
         return settle(task, "waiting: GitHub could not be read", waits=True)
     if pr["headRefOid"] != flow["head"]:
-        return settle(task, f"stopped: pull request {flow['pr']} has another revision than the one in this stage", tell=True)
+        return settle(task, f"stopped: pull request {flow['pr']} has another revision than the one in this stage", tell="stage")
     if stage == "land":
         if pr["state"] != "MERGED":
-            return settle(task, f"stopped: pull request {flow['pr']} is not merged", tell=True)
-        return hand(task, dict(flow, merge=pr["mergeCommit"]["oid"]), "proof", pr)
+            return settle(task, f"stopped: pull request {flow['pr']} is not merged", tell="stage")
+        there, live = running(pr, pr["mergeCommit"]["oid"])
+        if not there:
+            return hold(task, live)
+        return hand(task, dict(flow, merge=pr["mergeCommit"]["oid"], live=live), "proof", pr)
     stem, _, turn = task["task"].rpartition("-")
     if task_path(f"{stem}-{int(turn) + 1}").exists():
         return settle(task, "none: another chat had taken over this check")
     said = marked(VERDICT, task["answer"])
     if len(said) != 1 or said[0][:2] != (str(flow["pr"]), flow["merge" if stage == "proof" else "head"][:12]):
-        return settle(task, f"stopped: no single verdict on this revision of pull request {flow['pr']}", tell=True)
+        return settle(task, f"stopped: no single verdict on this revision of pull request {flow['pr']}", tell="stage")
     if said[0][2] == "held":
-        return settle(task, "stopped: it needs a decision of Jim's; the answer says which", tell=True)
+        return settle(task, "stopped: it needs a decision of Jim's; the answer says which", tell="stage")
     if stage == "review" and pr["state"] != "OPEN":
-        return settle(task, f"stopped: pull request {flow['pr']} is {pr['state'].lower()}", tell=True)
+        return settle(task, f"stopped: pull request {flow['pr']} is {pr['state'].lower()}", tell="stage")
     state = checks(pr) if stage == "review" else "green"
     if said[0][2] == "problems" or state == "failed":
         if flow["fails"] + 1 >= TRIES:
-            return settle(task, f"stopped: pull request {flow['pr']} failed twice; find the cause first", tell=True)
+            return settle(task, f"stopped: pull request {flow['pr']} failed twice; find the cause first", tell="stage")
         return hand(task, dict(flow, fails=flow["fails"] + 1), "fix", pr, task["answer"] + ("\nIts checks failed." if state == "failed" else ""))
     if state == "pending":
         return settle(task, "waiting: the checks have not finished", waits=True)
-    return hand(task, flow, "land" if stage == "review" else "close", pr)
+    if stage == "review":
+        return hand(task, flow, "land", pr)
+    there, live = running(pr, flow["merge"])  # again: what the chat tested is what still runs
+    if there is None:
+        return hold(task, live)
+    if not there:
+        return settle(task, f"stopped: the verdict is clean, but {live}", tell="stage")
+    return hand(task, dict(flow, live=live), "close", pr)
+
+
+def finish(task, flow):
+    """The closing chat names the ticket's status and the next ticket; Jira must say the same before anything else starts."""
+    ticket, said = task["ticket"], marked(CLOSED, task["answer"])
+    if len(said) != 1 or said[0][0] != ticket:
+        return settle(task, f"stopped: the closing chat did not name the status of {ticket}", tell="stage")
+    seen, why = ticket_now(ticket)
+    if why:
+        return hold(task, why)
+    if seen["status"] != said[0][1]:
+        return settle(task, f"stopped: {ticket} is {seen['status']} in Jira, not {said[0][1]}", tell="stage")
+    if seen["status"] != "Done":
+        return settle(task, f"finished: {ticket} stays open as {seen['status']}; nothing else was started")
+    following = marked(NEXT, task["answer"])
+    if len(following) != 1 or following[0][0] == ticket:
+        return settle(task, f"finished: {ticket} is Done; no single next ticket was named")
+    key, name = following[0][0], f"next-{flow['pr']}-{flow['merge'][:12]}"
+    if started := read(task_path(name)):
+        done = started["state"] == "answered" or is_open(started)
+        return settle(task, f"finished: {name} with {started['name'].upper()}" if done else f"stopped: {started['name'].upper()} did not finish {name}",
+                      waits=done and started["state"] != "answered", then=name, tell="" if done else "stage")
+    if why := not_ready(key, flow["builder"]):
+        return hold(task, f"{ticket} is Done; the next one did not start: {why}")
+    why = f"{flow['builder'].upper()}'s chat is closed"
+    for who in writer(flow):
+        why, code = send(who, name, key, PREFACE + f"{ticket} is Done in Jira. Do {key} next, as its text and its approval say.")
+        if not code:
+            return settle(task, f"finished: {name} with {who.upper()}", waits=True, then=name)
+    return settle(task, f"waiting: {why}", waits=True)
 
 
 def reviewers(ticket, flow, pr, tried):
@@ -1350,13 +1524,14 @@ def hand(task, flow, stage, pr, findings=""):
     if last and (last["state"] == "answered" or is_open(last)):
         return settle(task, f"{last['task']} with {last['name'].upper()}", waits=last["state"] != "answered", then=last["task"])
     if len(before) == TRIES or last and not judge and last["state"] != "sent":  # a builder that began is never started a second time
-        return settle(task, f"stopped: {last['name'].upper()} did not finish {last['task']}", tell=True)
+        return settle(task, f"stopped: {last['name'].upper()} did not finish {last['task']}", tell="stage")
+    if why := not_ready(task["ticket"], flow["builder"]):
+        return hold(task, why)
     name, why = f"{stem}-{len(before) + 1}", "no idle independent chat" if judge else f"{flow['builder'].upper()}'s chat is closed"
     text = STAGES[stage].format(pr=flow["pr"], revision=revision, short=revision[:12], builder=flow["builder"].upper(), by=task["name"].upper(),
-                                findings=findings[:6000]) + (JUDGE.format(pr=flow["pr"], short=revision[:12]) if judge else "")
+                                live=flow.get("live", ""), findings=findings[:6000]) + (JUDGE.format(pr=flow["pr"], short=revision[:12]) if judge else "")
     for who in reviewers(task["ticket"], flow, pr, [one["name"] for one in before]) if judge else writer(flow):
-        said, code = send(who, name, task["ticket"], "Sent by the connector. It approves nothing new (no credential, spend, deletion, scope change, "
-                          "permission or production release).\n\n" + text, flow)
+        said, code = send(who, name, task["ticket"], PREFACE + text, flow)
         if not code:
             return settle(task, f"{name} with {who.upper()}", waits=True, then=name)
         why = said
@@ -1365,6 +1540,7 @@ def hand(task, flow, stage, pr, findings=""):
     return settle(task, f"waiting: {why}", waits=True)
 
 
+PREFACE = "Sent by the connector. It approves nothing new (no credential, spend, deletion, scope change, permission or production release).\n\n"
 STAGES = {
     "review": "Independent review of pull request {pr} at revision {revision}, built by {builder}. Read the ticket, the change and AGENTS.md, and wait "
               "until its checks have finished (gh pr checks {pr} --watch).",
@@ -1375,10 +1551,11 @@ STAGES = {
             "needs. Then do the test deploy that the ticket allows. A production release needs Jim's own yes for it, or the routine Edge Gateway "
             "exception in AGENTS.md. Put what happened on the ticket.",
     "proof": "Pull request {pr} by {builder} is merged as {revision}. Check that what the ticket promises works on the deployed or the approved test system "
-             "with this revision in it. No new exam. If it is not deployed because a release needs approval, the verdict is held.",
+             "with this revision in it. No new exam. The connector read what runs just now: {live}. Say what you did there and what you saw.",
     "close": "{by} proved pull request {pr}, merged as {revision}. Put the evidence on the ticket and set its status to what is true: Done only when all its "
-             "steps are. Then start the next task: the top LOS8 ticket that is already released and approved, waits for nothing and has no agent on it. "
-             "Hand it over with agent_dispatch, idempotency_key next-{pr}-{short}. Never release a ticket yourself; if there is none, say so."}
+             "steps are. What runs: {live}. Just before the closing mark put the status you set on a line of its own, exactly as Jira shows it: "
+             "[ticket KEY STATUS]. If it is Done, add a line [next KEY] with the top LOS8 ticket that is already released and approved, waits for nothing "
+             "and has no agent on it. Never release a ticket yourself, and start or hand over nothing: the connector reads Jira again and does that."}
 JUDGE = (" Change, push and merge nothing. Write each defect with its file, line and what goes wrong: your answer goes to the builder. Just before the closing "
          "mark put one verdict on a line of its own: [verdict {pr} {short} clean] or [verdict {pr} {short} problems], or [verdict {pr} {short} held] when "
          "only Jim can decide, and say what.")

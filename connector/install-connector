@@ -40,9 +40,14 @@ def github(path, kind="application/vnd.github+json"):
 def merged():
     """-> (commit, its connector), only when every check of that commit is green."""
     commit = json.loads(github("git/ref/heads/main"))["object"]["sha"]  # the protected branch only: "commits/main" could also mean a tag
-    runs = json.loads(github(f"commits/{commit}/check-runs?per_page=100"))["check_runs"]
-    ends = {run["conclusion"] for run in runs}
-    if "success" not in ends or ends - {"success", "skipped", "neutral"}:
+    checks = json.loads(github(f"commits/{commit}/check-runs?per_page=100"))
+    runs = checks.get("check_runs")
+    if (
+        not isinstance(runs, list)
+        or not runs
+        or checks.get("total_count") != len(runs)
+        or any(run.get("status") != "completed" or run.get("conclusion") not in {"success", "skipped", "neutral"} for run in runs)
+    ):
         raise Refused(f"the checks of {commit} are not all green")
     return commit, github(f"contents/connector/agents.py?ref={commit}", "application/vnd.github.raw")
 
@@ -86,17 +91,17 @@ def swap(body):
 
 def main(argv):
     try:
-        turn = open(BIN / ".install-connector.lock", "w")  # one at a time; it lets go when this program ends
-        fcntl.flock(turn, fcntl.LOCK_EX)
-        if argv == ["--rollback"]:
-            if not (BIN / "v8_agents.py.previous").exists():
-                raise Refused("there is no earlier file")
-            body, what, word = (BIN / "v8_agents.py.previous").read_bytes(), "the earlier file", "restored"
-        elif not argv:
-            (what, body), word = merged(), "installed"
-        else:
-            raise Refused("usage: install-connector [--rollback]")
-        word = word if swap(body) else "unchanged"
+        with open(BIN / ".install-connector.lock", "w") as turn:
+            fcntl.flock(turn, fcntl.LOCK_EX)
+            if argv == ["--rollback"]:
+                if not (BIN / "v8_agents.py.previous").exists():
+                    raise Refused("there is no earlier file")
+                body, what, word = (BIN / "v8_agents.py.previous").read_bytes(), "the earlier file", "restored"
+            elif not argv:
+                (what, body), word = merged(), "installed"
+            else:
+                raise Refused("usage: install-connector [--rollback]")
+            word = word if swap(body) else "unchanged"
     except (Refused, OSError, ValueError, KeyError) as error:
         print(f"refused: {error}")
         return 2

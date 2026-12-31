@@ -42,13 +42,18 @@ class ContextContractTests(unittest.TestCase):
         self.assertEqual(context([], [got], [unknown_evidence("Saturn")])["current_goals"], [got])
 
     def test_rejects_non_contract_fields_and_invalid_basis(self):
-        bad = unknown_evidence("claim") | {"exam_hint": "hidden"}
+        bad = unknown_evidence("claim") | {"undeclared_field": "hidden"}
         with self.assertRaises(ValueError):
             context([bad], [], [])
 
         bad = unknown_evidence("claim") | {"basis": "probably"}
         with self.assertRaises(ValueError):
             context([bad], [], [])
+
+    def test_date_must_use_exact_year_month_day_format(self):
+        bad = unknown_evidence("claim") | {"date": "2026-W01-1"}
+        with self.assertRaises(ValueError):
+            context([bad], [unknown_evidence("goal")], [unknown_evidence("Saturn")])
 
     def test_conflicts_keep_the_d01_07_shape(self):
         bad = unknown_evidence("claim") | {"conflicts": [{"field": "x", "value": "y", "source": "s"}]}

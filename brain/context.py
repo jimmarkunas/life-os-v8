@@ -13,6 +13,7 @@ This module reads no sources and makes no claims about evidence quality.
 
 from copy import deepcopy
 import datetime
+import re
 
 
 CONTEXT_VERSION = 1
@@ -33,12 +34,12 @@ def _date(value, field):
     _text(value, field)
     if value == _UNKNOWN:
         return value
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        raise ValueError(f"{field} must be YYYY-MM-DD or 'unknown'")
     try:
         datetime.date.fromisoformat(value)
     except ValueError:
         raise ValueError(f"{field} must be YYYY-MM-DD or 'unknown'") from None
-    if len(value) != 10:
-        raise ValueError(f"{field} must be YYYY-MM-DD or 'unknown'")
     return value
 
 

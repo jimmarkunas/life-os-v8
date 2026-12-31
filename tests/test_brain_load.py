@@ -1,4 +1,5 @@
 import hashlib
+import http.client
 import os
 import types
 import unittest
@@ -343,6 +344,30 @@ class LoadTest(unittest.TestCase):
         done, _, notes, _ = collect(Readers(rules=[]), v7)
         self.assertEqual(notes["own_rule_missing"], 1)
         self.assertEqual({r["ws"] for r in done["jira:BAD"][0].values() if r["kind"] == "Project"}, {"TGP"})
+
+    def test_a_read_whose_answer_was_cut_off_is_asked_once_more_and_a_write_never(self):
+        v7, cut, asked = Fake(), http.client.IncompleteRead(b"x"), []
+
+        class Driver:
+            def __init__(self, *_, **__):
+                pass
+
+            def _run(self, text, params):
+                asked.append(text)
+                if (answer := answers.pop(0)) is cut:
+                    raise cut
+                return types.SimpleNamespace(data=lambda: answer)
+
+        names = {"lifeos": None, "lifeos.platform": None, "lifeos.platform.graph": None, "lifeos.platform.graph.graph_aura": types.SimpleNamespace(HttpDriver=Driver)}
+        with mock.patch.dict("sys.modules", {n: m or types.ModuleType(n) for n, m in names.items()}):
+            store = load._store(("uri", "user", "password"), v7)
+        answers = [cut, [1]]
+        self.assertEqual(store._run("rn", {}), [1])
+        for text, tries in (("rn", 2), ("w:Company", 1), ("bump", 1)):
+            answers, asked[:] = [cut, cut, [1]], []
+            with self.assertRaises(http.client.IncompleteRead):
+                store._run(text, {})
+            self.assertEqual(asked, [text] * tries)
 
 
 if __name__ == "__main__":

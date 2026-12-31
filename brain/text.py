@@ -40,9 +40,12 @@ SPLIT, NAV, SECTIONS, LEVELS = "reconstruction/v1", "Source navigation:", 64, 3 
 FAILED = 20  # rows that brain_map names, of those the last pass could not read
 RECENT, PROVED = 7, 40  # days that brain_read "recent" covers; entries it reads live, newest first
 # seconds after its start at which a search has its question's vector, and those of its memories, or goes on without; seconds of
-# one model call; memory vectors held; passages read into one _Pile; passages held of each index, about 1 KB each
-TURN, END, CALL, VECTORS, PART, ROWS = 8.0, 11.0, 4.0, 1000, 5000, 20000
-_MODEL, _BUSY, _ASKING, _VECTORS = threading.Condition(), [False], [0], OrderedDict()  # _VECTORS: hash of a memory's text -> its vector
+# one model call; memory vectors held; passages read into one _Pile; passages held of each of the two indexes, about 1 KB each: 120 MB at most for both
+TURN, END, CALL, VECTORS, PART, ROWS = 8.0, 11.0, 4.0, 1000, 5000, 60000
+SETTLED = 120  # seconds after its last edit from which a page's edit time, which Notion gives by the minute, tells every later edit
+# the questions that wait for the model; hash of a memory's text -> its vector
+_MODEL, _BUSY, _ASKING, _VECTORS = threading.Condition(), [False], [], OrderedDict()
+_MADE_BY = [""]  # the model that made _VECTORS, as the host names it
 _KEPT, _KEEP, _PASS = {}, threading.Lock(), threading.Lock()  # name -> (the state of its file, what was made of it)
 CHECKED = "A reviewed Career Evidence record exists for this employer. Open it, and take its facts over this passage."
 # a list row's What that names a career document, unless it also names what never gets the mark ("CV review")
@@ -72,6 +75,8 @@ CREATE TABLE IF NOT EXISTS passage (id INTEGER PRIMARY KEY, ref TEXT, ws TEXT, t
 CREATE INDEX IF NOT EXISTS passage_ref ON passage (ref);
 CREATE TABLE IF NOT EXISTS above (ref TEXT PRIMARY KEY, chain TEXT);
 CREATE TABLE IF NOT EXISTS row (n INTEGER PRIMARY KEY, ref TEXT, ws TEXT, use TEXT, state TEXT, reason TEXT, at TEXT, good TEXT);
+CREATE TABLE IF NOT EXISTS meant (key BLOB PRIMARY KEY, model TEXT, vector BLOB);
+CREATE TABLE IF NOT EXISTS judged (ref TEXT PRIMARY KEY, edited TEXT, given TEXT, ws TEXT);
 DROP TABLE IF EXISTS clear;
 """
 
@@ -329,54 +334,77 @@ def _stage(host, name):
     return host.stage(name) if isinstance(host, Timed) else None
 
 
-def _meaning(host, text, query, until):
-    """-> the vector of a question, or the small vector of a memory, from the one local model, which answers in turn. Waits for
-    its turn and for the answer until `until`, questions first, and for the answer CALL seconds at most. A call that was given up
-    keeps its turn until it ends (the client has its own limit), so two never run at once, and a memory's vector that comes late
-    is still held. A memory whose text was seen before needs no call; only a hash of the text is held."""
-    key, box = None if query else hashlib.sha256(text.encode()).digest(), []
-    with _MODEL:
-        _ASKING[0] += query
-        try:
-            mine = _MODEL.wait_for(lambda: key in _VECTORS or not _BUSY[0] and (query or not _ASKING[0]), until - time.monotonic())
-        finally:
-            _ASKING[0] -= query
-            _MODEL.notify_all()
-        if key in _VECTORS:
-            _VECTORS.move_to_end(key)
-            return _VECTORS[key]
-        if not mine:
-            raise TimeoutError("turn")
-        _BUSY[0] = True
+class _Ask:
+    """A text that waits for its vector. `began`: when the call that holds it began."""
 
-    def call():
-        vector, error = None, None
+    def __init__(self, text):
+        self.text, self.began, self.done, self.vector, self.error = text, None, False, None, None
+
+
+def _questions(host, texts):
+    """The vectors of several questions, in one call where the host can."""
+    many = getattr(host, "embed_questions", None)
+    return many(texts) if many else [host.embed(t, True) for t in texts]
+
+
+def _meaning(host, text, query, until):
+    """-> the vector of a question, or the small vector of a memory, from the one local model, which answers in turn. The
+    questions that wait when it is free go in one call, up to PIECE characters. Waits for its turn and for the answer until
+    `until`, questions first, and for the answer CALL seconds at most. A call that was given up keeps its turn until it ends (the
+    client has its own limit), so two never run at once, and a memory's vector that comes late is still held. A memory whose text
+    was seen before needs no call; only a hash of the text is held."""
+    key, mine = None if query else hashlib.sha256(text.encode()).digest(), _Ask(text)
+
+    def call(batch):
+        vectors, error = [None] * len(batch), None
         try:
-            vector = host.embed(text, query) if query else _small(host.embed(text, query))
-        except BaseException as problem:  # noqa: BLE001 - raised again below, in the caller's thread
-            error = problem
+            vectors = _questions(host, [a.text for a in batch]) if query else [_small(host.embed(text, False))]
+            if len(vectors) != len(batch):
+                raise ValueError("vectors")
+        except BaseException as problem:  # noqa: BLE001 - raised again below, in each caller's thread
+            vectors, error = [None] * len(batch), problem
         with _MODEL:
+            for ask, vector in zip(batch, vectors):
+                ask.vector, ask.error, ask.done = vector, error, True
             if error is None and not query:
-                _VECTORS[key] = vector
+                _VECTORS[key] = vectors[0]
                 while len(_VECTORS) > VECTORS:
                     _VECTORS.popitem(last=False)
-            box.append((vector, error))
             _BUSY[0] = False
             _MODEL.notify_all()
 
-    try:
-        worker = threading.Thread(target=call, daemon=True)
-        worker.start()
-    except BaseException:
-        with _MODEL:
-            _BUSY[0] = False
-            _MODEL.notify_all()
-        raise
-    worker.join(max(0.0, min(CALL, until - time.monotonic())))
-    vector, error = box[0] if box else (None, TimeoutError("call"))
-    if error:
-        raise error
-    return vector
+    with _MODEL:
+        if query:
+            _ASKING.append(mine)
+        try:
+            _MODEL.wait_for(lambda: key in _VECTORS or mine.began or not _BUSY[0] and (query or not _ASKING), until - time.monotonic())
+            if key in _VECTORS:
+                _VECTORS.move_to_end(key)
+                return _VECTORS[key]
+            if not mine.began:
+                if _BUSY[0] or not query and _ASKING:
+                    raise TimeoutError("turn")
+                batch, size = [mine], len(text)
+                for ask in _ASKING if query else ():
+                    if ask is not mine and size + len(ask.text) <= PIECE:
+                        batch.append(ask)
+                        size += len(ask.text)
+                threading.Thread(target=call, args=(batch,), daemon=True).start()  # it ends only after this lets the lock go
+                _BUSY[0] = True
+                for ask in batch:
+                    ask.began = time.monotonic()
+                _ASKING[:] = [a for a in _ASKING if a not in batch]
+                _MODEL.notify_all()
+        finally:
+            if mine in _ASKING:  # it gave up
+                _ASKING.remove(mine)
+                _MODEL.notify_all()
+        _MODEL.wait_for(lambda: mine.done, min(until, mine.began + CALL) - time.monotonic())
+        if not mine.done:
+            raise TimeoutError("call")
+        if mine.error:
+            raise mine.error
+        return mine.vector
 
 
 # ---------------------------------------------------------------------------------------------- Notion reading
@@ -871,15 +899,45 @@ def _memory(host, caller, question, query, allowed, n, until):
 
 
 def warm(host):
-    """Before each index pass: the vectors of the current memories, so that searches at once do not queue for them."""
-    failed = 0
-    for words in getattr(host, "memories", list)()[:VECTORS]:
-        try:
-            _meaning(host, words, False, time.monotonic() + 60)
-        except Exception:  # noqa: BLE001  the first call may wait while the model loads
-            failed += 1
-            if failed > 3:
-                raise
+    """Before each index pass: the vectors of the current memories, so that searches at once do not queue for them. They are
+    kept beside the index, by the hash of the text and without it, so that a restart needs no model call; that of a memory that
+    is gone is deleted here. Which memories there are is never kept: each search reads that live. A vector is used only with the
+    model that made it; where the host cannot name the model, nothing is taken from the file or put there."""
+    try:
+        model = getattr(host, "embed_model", str)()
+    except Exception:  # noqa: BLE001
+        model = ""
+    with _own(host) as db:
+        kept = dict(db.execute("SELECT key, vector FROM meant WHERE model = ?", (model,))) if model else {}
+    with _MODEL:
+        if model and _MADE_BY[0] not in ("", model):
+            _VECTORS.clear()
+        _MADE_BY[0] = model or _MADE_BY[0]
+        for key, vector in kept.items():
+            _VECTORS.setdefault(key, vector)
+    failed, live, every = 0, {}, False
+    try:
+        for words in getattr(host, "memories", list)()[:VECTORS]:
+            key = hashlib.sha256(words.encode()).digest()
+            live[key] = kept.get(key)
+            try:
+                live[key] = _meaning(host, words, False, time.monotonic() + 60)
+            except Exception:  # noqa: BLE001  the first call may wait while the model loads
+                failed += 1
+                if failed > 3:
+                    raise
+        every = True
+    finally:
+        new = {k: v for k, v in live.items() if v}
+        gone = [k for k in kept if k not in live] if every else []
+        if model and (gone or new.items() - kept.items()):
+            with _own(host) as db, db:
+                db.execute("DELETE FROM meant WHERE model != ?", (model,))
+                db.executemany("DELETE FROM meant WHERE key = ?", [(k,) for k in gone])
+                db.executemany("INSERT OR REPLACE INTO meant VALUES (?, ?, ?)", [(k, model, v) for k, v in new.items()])
+        with _MODEL:
+            for key in gone:
+                _VECTORS.pop(key, None)
 
 
 def _turns(own, rest):
@@ -1127,12 +1185,14 @@ def _shown(host, held, ref, title, allowed):
 
 def _recent(host, allowed):
     """What changed in the last RECENT days, newest first: decisions and listed pages from the text index, tickets that
-    became Done or changed their due date from Jira. An entry is given only after it was read live, as a direct read."""
+    became Done or changed their due date from Jira. An entry is given only after it was read live, as a direct read; of a page
+    not edited since its text was last read here only the page itself is read, and the workspace its text gave it is used."""
     today = datetime.date.fromisoformat(host.today())
     since, held = (today - datetime.timedelta(days=RECENT)).isoformat(), _held(host)
     found, notes = [], []  # found: (day, ref, stored title, what to say of the live title)
 
     with _own(host) as db:
+        judged = {r: (edited, given, ws) for r, edited, given, ws in db.execute("SELECT ref, edited, given, ws FROM judged")}
         docs = db.execute("SELECT ref, title, edited, src FROM doc WHERE ref LIKE 'notion:%' AND edited >= ?", (since,)).fetchall()
         for ref, title, edited, src in docs:
             if src.startswith("notiondb:"):  # of the tables' rows, only decisions
@@ -1172,7 +1232,8 @@ def _recent(host, allowed):
                 break
     except Exception:  # noqa: BLE001
         notes.append("Tickets could not be read.")
-    lines, spaces, live = [], set(), {}  # live: ref -> (title, workspace), or None when it is not to be given
+    lines, spaces, live, new = [], set(), {}, []  # new: rows for `judged`
+    # live: ref -> (title, workspace), or None when it is not to be given
     ordered = sorted(found, key=lambda i: i[0], reverse=True)
     checks, shown = [], []
     for _, ref, title, _ in ordered:
@@ -1190,8 +1251,11 @@ def _recent(host, allowed):
         timed = Timed(host._host if isinstance(host, Timed) else host)
         try:  # what it says now decides, as in a direct read
             kind, _, ident = ref.partition(":")
-            got = _original(timed, None, kind, ident, allowed, kind == "notion" and _where(host, ref, held)[1])
-            now = sources.workspace(None, got["title"], got["text"], default=ws)
+            began, (edited, given, was) = time.time(), judged.get(ref, ("", "", ""))
+            got = _original(timed, None, kind, ident, allowed, kind == "notion" and _where(host, ref, held)[1], edited if given == ws else "")
+            now = sources.workspace(None, got["title"], got["text"], default=was if got.get("same") else ws)
+            if got.get("whole") and got["edited"] and began - datetime.datetime.fromisoformat(got["edited"]).timestamp() > SETTLED:
+                new.append((ref, got["edited"], ws, now))
             result = (got["title"], now) if {now} | got.get("spaces", set()) <= allowed else None
         except Exception:  # noqa: BLE001
             result = None
@@ -1217,6 +1281,13 @@ def _recent(host, allowed):
                             host.spent[stage] = host.spent.get(stage, 0.0) + elapsed
                             host.parallel_stages.add(stage)
         _stage(host, "recent")
+    if new:
+        try:
+            with _own(host) as db, db:
+                db.executemany("INSERT OR REPLACE INTO judged VALUES (?, ?, ?, ?)", new)
+                db.execute("DELETE FROM judged WHERE ref NOT IN (SELECT ref FROM doc)")
+        except sqlite3.Error:  # the next one reads their text again
+            pass
     for (day, ref, _, said), may_show in zip(ordered, shown):
         if may_show and live.get(ref):
             title, ws = live[ref]
@@ -1227,17 +1298,21 @@ def _recent(host, allowed):
     return {"source": "changes", "title": f"Changes since {since}", "edited": today.isoformat(), "text": text, "spaces": spaces}
 
 
-def _original(host, caller, kind, ident, allowed, meta):
+def _original(host, caller, kind, ident, allowed, meta, known=""):
+    """`known`: the edit time of a page whose text need not be read again when it still has that time."""
     _stage(host, "recent" if kind == "recent" else "page")  # "page" is also a file, a ticket, a calendar or a memory
     if kind == "notion":
         page = host.notion(f"pages/{ident}")
         if meta:  # a meta row: title and date only
             return {"source": "notion", "title": _title(page), "edited": page.get("last_edited_time", ""), "text": ""}
+        if known and page.get("last_edited_time") == known:
+            return {"title": _title(page), "text": "", "same": True}
         _stage(host, "blocks")
-        text, kids, spaces = _notion_text(host, ident, page, list(_blocks(host, ident)), allowed)
+        top = list(_blocks(host, ident))
+        text, kids, spaces = _notion_text(host, ident, page, top, allowed)
         children = [{"ref": f"notion:{k}", "title": t} for k, t in kids]
         return {"source": "notion", "title": _title(page), "edited": page.get("last_edited_time", ""), "text": text,
-                "children": children, "spaces": spaces}  # fmt: skip
+                "children": children, "spaces": spaces, "whole": not any(map(_manifest, top))}  # fmt: skip
     if kind == "drive":
         got = host.drive(ident)
         return {"source": "drive", "title": got.get("title", ""), "edited": got.get("edited", ""), "text": "" if meta else got.get("text", "")}
@@ -1296,6 +1371,7 @@ def brain_read(host, caller, ref, part=None):
     _stage(host, None)
     if kind in ("notion", "drive", "jira"):  # what it says now decides too: a text that names TGP is TGP
         ws = sources.workspace(None, got["title"], got["text"], default=ws)
+    got.pop("whole", None)  # for `recent`: a split page's sections have edit times of their own
     spaces = got.pop("spaces", set()) | ({ws} if ws else set())
     if not spaces <= _allowed(host, caller):  # again before the answer leaves
         raise Refused("UNKNOWN_REF")

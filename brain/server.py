@@ -58,6 +58,10 @@ def _index(host, state):
         except Exception as error:  # noqa: BLE001  what is held stays; brain_map says how old it is
             state["index"] = {"status": "SOURCE_UNAVAILABLE", "failure": text.failure(error)}
         if since >= INDEX_SECONDS:  # once a normal pass, not at every retry
+            try:
+                text._recent(host, frozenset(WORKSPACES))  # so that the next `recent` need not read the text of these pages
+            except Exception:  # noqa: BLE001  it then reads them itself
+                pass
             getattr(host, "after_index", lambda: None)()
             since = 0
         if state["index"].get("status") == "ok":

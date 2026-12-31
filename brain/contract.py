@@ -323,6 +323,8 @@ class Host(Protocol):
     def scope(self, caller: str) -> frozenset: ...  # the caller's workspaces now, from live grants; Refused when none
     def aura(self, statement: str, **params) -> list: ...  # rows as dicts; only STATEMENTS
     def embed(self, text: str, query: bool) -> list: ...  # 768 numbers, made on Oracle; raises when it is down
+    def embed_questions(self, texts: list) -> list: ...  # the vectors of several questions from one model call; optional
+    def embed_model(self) -> str: ...  # names the model now, another name for a changed one; optional, else no vector is kept
     def sections(self) -> str: ...  # path of V7's Notion section file (SQLite; open it read-only); see text.py
     # Notion paths start after /v1, as "/pages/<id>"; events carry Chicago times as "YYYY-MM-DD 09:00 AM", whole days a date only.
     def notion(self, path: str, body: dict | None = None) -> dict: ...  # GET, or POST for search and database query

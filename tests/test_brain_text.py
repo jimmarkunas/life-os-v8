@@ -206,12 +206,51 @@ class Text(unittest.TestCase):
         for got in found:
             self.assertEqual((got["status"], sum(p["source"] == "memory" for p in got["passages"])), ("ok", 4))
         self.assertEqual(len(asked), 14)
+        batches, held = [], threading.Event()
+
+        def together(texts):  # the first call holds the model until the other nine wait
+            batches.append(len(texts))
+            held.wait(2)
+            return [embed(t, True) for t in texts]
+
+        self.host.embed_questions = together
+        with ThreadPoolExecutor(10) as pool:
+            first = pool.submit(text._meaning, self.host, "kite 0", True, time.monotonic() + 5)
+            while not batches:
+                time.sleep(0.001)
+            rest = [pool.submit(text._meaning, self.host, f"kite {n}", True, time.monotonic() + 5) for n in range(1, 10)]
+            while len(text._ASKING) < 9:
+                time.sleep(0.001)
+            held.set()
+            self.assertEqual([f.result() for f in (first, *rest)], [embed(f"kite {n}", True) for n in range(10)])
+        self.assertEqual(batches, [1, 9])
         live[:] = [{"text": "Kite memory corrected", "source": "memory", "day": "2027-03-02"}]  # one corrected, the rest revoked
         self.assertEqual([p["text"] for p in search(11)["passages"] if p["source"] == "memory"], ["Kite memory corrected"])
+        model = ["one"]
+        self.host.embed_model = lambda: model[0]
         self.host.memories = lambda: [f"Old {n}" for n in range(9)]
         with mock.patch.object(text, "VECTORS", 3):
             text.warm(self.host)
         self.assertEqual(len(text._VECTORS), 3)
+        self.host.memories = lambda: ["Old 1", "Old 2"]  # the third is revoked
+        text.warm(self.host)
+        text._VECTORS.clear()  # a restart: no model call for what is kept, and nothing of the revoked one
+        del asked[:]
+        text.warm(self.host)
+        self.assertEqual((asked, set(text._VECTORS)), ([], {hashlib.sha256(t.encode()).digest() for t in ("Old 1", "Old 2")}))
+        for restart in (True, False):  # another model: its own vectors, after a restart and while it runs
+            model[0] += " more"
+            if restart:
+                text._VECTORS.clear()
+                text._MADE_BY[0] = ""
+            del asked[:]
+            text.warm(self.host)
+            self.assertEqual(asked, ["Old 1", "Old 2"])
+        self.host.memories = mock.Mock(side_effect=OSError)
+        with self.assertRaises(OSError):
+            text.warm(self.host)
+        with sqlite3.connect(f"{self.host.folder}/text.sqlite") as db:  # a list that failed deletes nothing
+            self.assertEqual(db.execute("SELECT model, count(*) FROM meant GROUP BY model").fetchall(), [(model[0], 2)])
 
     def test_a_model_that_hangs_costs_its_own_call_only_and_what_is_missing_is_named(self):
         text._VECTORS.clear()
@@ -312,6 +351,29 @@ class Text(unittest.TestCase):
         self.assertEqual((mine["ws"], "KITE" in mine["text"], "page changed" in mine["text"]), ("Personal", False, True))
         self.host.blocks[GUIDE] = [para("Now for TGP.")]  # since the index pass
         self.assertNotIn("page changed", text.brain_read(self.host, "pat", "recent")["text"])
+
+    def test_recent_reads_the_text_of_a_page_again_only_when_it_was_edited(self):
+        self.change("UPDATE doc SET edited = '2027-03-07' WHERE ref = ?", f"notion:{GUIDE}")
+        notion, edited, paths = self.host.notion, ["2027-03-07T08:00:00.000Z"], []
+
+        def live(path, body=None):
+            paths.append(path)
+            got = notion(path, body)
+            return {**got, "last_edited_time": edited[0]} if path == f"pages/{GUIDE}" else got
+
+        self.host.notion = live
+        at = lambda minute: mock.patch.object(text.time, "time", return_value=1804406400.0 + 60 * minute)  # minutes after 08:00
+
+        def ask(minute):
+            del paths[:]
+            with at(minute):
+                said = text.brain_read(self.host, "pat", "recent")["text"]
+            return "page changed" in said, any(p.startswith("blocks/") for p in paths)
+
+        self.assertEqual([ask(1), ask(1)], [(True, True)] * 2)  # it may still change within the minute Notion gives
+        self.assertEqual([ask(5), ask(6)], [(True, True), (True, False)])
+        self.host.blocks[GUIDE], edited[0] = [para("Now for TGP.")], "2027-03-07T08:07:00.000Z"
+        self.assertEqual([ask(12), ask(13)], [(False, True), (False, False)])
 
     def test_recent_checks_live_entries_in_parallel_and_keeps_other_results(self):
         for ref, day in ((GUIDE, "2027-03-09"), (KID, "2027-03-07")):

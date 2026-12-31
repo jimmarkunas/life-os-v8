@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 from brain import load, text
@@ -185,43 +186,62 @@ class Text(unittest.TestCase):
         with self.assertRaises(Refused):
             text.brain_search(self.host, "pat", "kite", workspace="TGP")
 
-    def test_memory_vectors_are_cached_but_only_the_live_memory_list_is_served(self):
-        with text._MEMORY_VECTOR_LOCK:
-            text._MEMORY_VECTORS.clear()
-        calls, embed = [], self.host.embed
-        self.host.embed = lambda value, query: (calls.append((value, query)) or embed(value, query))
-        current = [{"text": "Synthetic current memory", "source": "fixture", "day": "2027-03-01"}]
-        self.host.memory = lambda caller, question: list(current)
-        query = self.host.embed("Synthetic query", True)
-        first, first_partial = text._memory(self.host, "pat", "Synthetic query", query, {"Personal"}, 8, time.monotonic() + 8)
-        second, second_partial = text._memory(self.host, "pat", "Synthetic query", query, {"Personal"}, 8, time.monotonic() + 8)
-        self.assertEqual(first, second)
-        self.assertFalse(first_partial or second_partial)
-        self.assertEqual(calls.count(("Synthetic current memory", False)), 1)
-        current[:] = [{"text": "Synthetic corrected memory", "source": "fixture", "day": "2027-03-02"}]
-        changed, _ = text._memory(self.host, "pat", "Synthetic query", query, {"Personal"}, 8, time.monotonic() + 8)
-        self.assertIn("Synthetic corrected memory", str(changed))
-        self.assertNotIn("Synthetic current memory", str(changed))
-        current.clear()
-        revoked, _ = text._memory(self.host, "pat", "Synthetic query", query, {"Personal"}, 8, time.monotonic() + 8)
-        self.assertEqual(revoked, [])
+    def test_ten_searches_at_once_each_have_their_live_memories_and_the_model_answers_one_at_a_time(self):
+        text._VECTORS.clear()
+        embed, lock, asked = self.host.embed, threading.Lock(), []
 
-    def test_memory_embed_failure_keeps_earlier_live_rows_and_marks_partial(self):
-        query = self.host.embed("Synthetic query", True)
-        self.host.memory = lambda caller, question: [
-            {"text": "Synthetic first memory", "source": "fixture", "day": "2027-03-01"},
-            {"text": "Synthetic second memory", "source": "fixture", "day": "2027-03-02"},
-        ]
-        with mock.patch.object(text, "_embedding", side_effect=[self.host.embed("Synthetic first memory", False), TimeoutError]):
-            found, partial = text._memory(self.host, "pat", "Synthetic query", query, {"Personal"}, 8, time.monotonic() + 8)
-        self.assertTrue(partial)
-        self.assertEqual(len(found), 1)
-        self.assertIn("Synthetic first memory", found[0]["text"])
+        def one_at_a_time(value, query):
+            self.assertTrue(lock.acquire(blocking=False))
+            asked.append(value)
+            time.sleep(0.005)
+            lock.release()
+            return embed(value, query)
 
-    def test_model_queue_timeout_is_partial_not_empty(self):
-        with text._EMBED_LOCK, mock.patch.object(text, "EMBED_BUDGET", 0.1), mock.patch.object(text, "EMBED_CALL_LIMIT", 0.05):
-            got = text.brain_search(self.host, "pat", "Synthetic queued query")
-        self.assertEqual((got["status"], got["passages"], got["could_not_read"]), ("partial", [], ["embedding"]))
+        live = [{"text": f"Kite memory {n}", "source": "memory", "day": "2027-03-01"} for n in range(4)]
+        self.host.embed, self.host.memory = one_at_a_time, lambda caller, question: list(live)
+        search = lambda n: text.brain_search(self.host, "pat", f"kite memory question {n}")
+        with ThreadPoolExecutor(10) as pool:
+            found = list(pool.map(search, range(10)))
+        for got in found:
+            self.assertEqual((got["status"], sum(p["source"] == "memory" for p in got["passages"])), ("ok", 4))
+        self.assertEqual(len(asked), 14)
+        live[:] = [{"text": "Kite memory corrected", "source": "memory", "day": "2027-03-02"}]  # one corrected, the rest revoked
+        self.assertEqual([p["text"] for p in search(11)["passages"] if p["source"] == "memory"], ["Kite memory corrected"])
+        self.host.memories = lambda: [f"Old {n}" for n in range(9)]
+        with mock.patch.object(text, "VECTORS", 3):
+            text.warm(self.host)
+        self.assertEqual(len(text._VECTORS), 3)
+
+    def test_a_model_that_hangs_costs_its_own_call_only_and_what_is_missing_is_named(self):
+        text._VECTORS.clear()
+        embed, hang = self.host.embed, threading.Event()
+        self.addCleanup(hang.set)
+        self.host.memory = lambda caller, question: [{"text": t, "source": "memory", "day": ""} for t in ("Kite one", "Kite stuck")]
+        self.host.embed = lambda value, query: embed(value, query) if value != "Kite stuck" else hang.wait() and None
+        with mock.patch.object(text, "CALL", 0.1):
+            got = text.brain_search(self.host, "pat", "kite")
+            self.assertEqual((got["status"], got["could_not_read"]), ("partial", ["memory"]))
+            self.assertEqual([p["text"] for p in got["passages"] if p["source"] == "memory"], ["Kite one"])
+            text._BUSY[0] = True  # another call holds the model for longer than a search waits
+            with mock.patch.object(text, "TURN", 0.05):
+                got = text.brain_search(self.host, "pat", "kite")
+            text._BUSY[0] = False
+        self.assertEqual((got["status"], got["could_not_read"]), ("partial", ["embedding"]))
+
+    def test_the_held_vectors_rank_as_the_plain_sum_and_follow_the_index(self):
+        numbers = random.Random(3)
+        rows = [(n, bytes(numbers.randrange(256) for _ in range(768))) for n in range(300)] + [(300, b"\x80" * 768)]
+        query = [numbers.uniform(-1, 1) for _ in range(768)]
+        score = text._ranker(query)
+        plain = sorted(rows, key=lambda r: -score(r[1][: text.SHORT]))[:40]
+        near = [r[0] for r in text._Pile(rows).nearest(query, lambda r: True)]
+        self.assertEqual(near[:40], [r[0] for r in plain])
+        ask = lambda who: str(text.brain_search(self.host, who, "tail is blue")["passages"])
+        self.assertIn("The tail is blue", ask("bea"))
+        self.assertNotIn("The tail is blue", ask("pat"))  # the same held rows, another caller
+        with sqlite3.connect(f"{self.host.folder}/text.sqlite") as db:
+            db.execute("DELETE FROM passage WHERE ref LIKE 'drive:%'")
+        self.assertNotIn("The tail is blue", ask("bea"))
 
     def test_read_checks_the_workspace_first_and_gives_parent_sub_tasks_and_relative_days(self):
         for ref in ("jira:KITE-1", f"notion:{BELOW}"):

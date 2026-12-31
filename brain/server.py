@@ -50,6 +50,10 @@ def _index(host, state):
     tries, since = 0, INDEX_SECONDS  # `since`: seconds since the gateway's own work ran
     while not state["stop"].is_set():
         try:
+            text.warm(host)
+        except Exception:  # noqa: BLE001  a search then asks for the vectors itself
+            pass
+        try:
             state["index"] = text.index(host)
         except Exception as error:  # noqa: BLE001  what is held stays; brain_map says how old it is
             state["index"] = {"status": "SOURCE_UNAVAILABLE", "failure": text.failure(error)}

@@ -207,6 +207,7 @@ class Host(Protocol):
     def jira(self, path: str, params: dict) -> dict: ...  # GET /rest/api/3/...
     def calendar(self, start: str, end: str) -> list: ...  # [{"title", "start", "end", "where", "people", "ws"}]
     def memory(self, caller: str, what: str) -> list: ...  # [{"text", "source", "day", "id"}], live ones only
+    def memories(self) -> list: ...  # the texts of all live memories, for their vectors only; optional
     def memory_history(self, caller: str, what: str) -> list: ...  # current/replaced versions newest first; revoked is only a missing marker
     def state_dir(self) -> str: ...  # a folder only the gateway can read, for V8's own index file
     def today(self) -> str: ...  # Chicago date

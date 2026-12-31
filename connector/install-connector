@@ -1,0 +1,100 @@
+#!/usr/bin/python3 -I
+"""Put the connector that is merged on main on this Mac, or put the one before it back. Installed as ~/.lifeos/bin/install-connector.
+
+  install-connector               the newest commit of main, only when all its checks are green
+  install-connector --rollback    the file that the last install replaced
+
+A sandboxed Claude window may run this one file outside its sandbox. So it must be run from ~/.lifeos/bin, where such a window cannot change it,
+and it trusts nothing the caller controls: no local checkout, no environment, no choice of commit. Last line: installed, unchanged, restored or refused."""
+
+import hashlib
+import json
+import os
+import pwd
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = "repos/jimmarkunas/life-os-v8"
+HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
+BIN = HOME / ".lifeos" / "bin"
+CLEAN = {"HOME": str(HOME), "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", "LANG": "en_US.UTF-8"}
+
+
+class Refused(Exception):
+    pass
+
+
+def github(path, kind="application/vnd.github+json"):
+    try:
+        done = subprocess.run(["gh", "api", "-H", f"Accept: {kind}", f"{REPO}/{path}"], cwd="/", env=CLEAN, stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=30, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        raise Refused("GitHub could not be read") from None
+    if done.returncode:
+        raise Refused("GitHub could not be read")
+    return done.stdout
+
+
+def merged():
+    """-> (commit, its connector), only when every check of that commit is green."""
+    commit = json.loads(github("commits/main"))["sha"]
+    runs = json.loads(github(f"commits/{commit}/check-runs?per_page=100"))["check_runs"]
+    if not runs or any(run["conclusion"] != "success" for run in runs):
+        raise Refused(f"the checks of {commit} are not all green")
+    return commit, github(f"contents/connector/agents.py?ref={commit}", "application/vnd.github.raw")
+
+
+def works():
+    """Does the installed file start and list the open chats?"""
+    try:
+        return subprocess.run(["/usr/bin/python3", "-I", str(BIN / "v8_agents.py"), "list"], cwd="/", env=CLEAN, stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=30, check=False).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def put(name, body):
+    """Whole or not at all: a hook may start this file at any moment."""
+    new = BIN / f".{name}.{os.getpid()}"
+    with open(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700), "wb") as out:
+        out.write(body)
+    os.replace(new, BIN / name)
+
+
+def swap(body):
+    """Install this file and keep the one before it; when the new one does not work, everything is as it was."""
+    now, kept = (BIN / "v8_agents.py").read_bytes(), BIN / "v8_agents.py.previous"
+    older = kept.read_bytes() if kept.exists() else None
+    if now == body:
+        return False
+    put(kept.name, now)
+    put("v8_agents.py", body)
+    if not works():
+        put("v8_agents.py", now)
+        if older is not None:
+            put(kept.name, older)
+        raise Refused("the new file does not work; the one before is back")
+    return True
+
+
+def main(argv):
+    try:
+        if argv == ["--rollback"]:
+            if not (BIN / "v8_agents.py.previous").exists():
+                raise Refused("there is no earlier file")
+            body, what, word = (BIN / "v8_agents.py.previous").read_bytes(), "the earlier file", "restored"
+        elif not argv:
+            (what, body), word = merged(), "installed"
+        else:
+            raise Refused("usage: install-connector [--rollback]")
+        word = word if swap(body) else "unchanged"
+    except (Refused, OSError, ValueError, KeyError) as error:
+        print(f"refused: {error}")
+        return 2
+    print(f"{word} {what} sha256={hashlib.sha256(body).hexdigest()}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

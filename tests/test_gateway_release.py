@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -72,6 +73,13 @@ class Release(unittest.TestCase):
         held = dict.fromkeys([*files, *(p.relative_to(r.ROOT / r.OWN).as_posix() for p in (r.ROOT / r.OWN).rglob("*.py"))], b"")
         held.update({f"vendor/brain/{p.name}": p.read_bytes() for p in (r.ROOT / "brain").glob("*.py")})
         self.assertEqual(r.unmet(held), [])
+
+    def test_a_release_keeps_the_switched_on_grants(self):
+        rows = json.loads((r.ROOT / r.GRANTS).read_text())
+        self.tree[r.GRANTS] = json.dumps(rows).encode()
+        whole = {p: json.dumps({part: type(rows[part])() for part in parts}).encode() for p, parts in r.ACCESS.items()}
+        got = {p: json.loads(data) for p, data in r.granted("c", whole).items()}
+        self.assertEqual({part: got[p][part] for p, parts in r.ACCESS.items() for part in parts}, {k: v for k, v in rows.items() if k != "note"})
 
     def test_the_real_list_is_well_formed(self):
         _, files = r.base((r.ROOT / "gateway/base.txt").read_text())

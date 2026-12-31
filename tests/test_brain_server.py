@@ -165,6 +165,8 @@ class Server(unittest.TestCase):
         self.assertEqual(host.embed_questions(["kite", "sail"]), [[1.0, 2.0], [3.0, 4.0]])
         sent = {"model": "made-up", "input": ["search_query: kite", "search_query: sail"]}
         self.assertEqual(calls, [("/v1/embeddings", sent, 1)])  # documents wait meanwhile
+        self.assertEqual(host.embed_memories(["kite", "sail"]), [[1.0, 2.0], [3.0, 4.0]])
+        self.assertEqual(calls[1][1]["input"], ["search_document: kite", "search_document: sail"])
         rows.pop()
         with self.assertRaises(ValueError):
             host.embed_questions(["kite", "sail"])

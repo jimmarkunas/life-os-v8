@@ -335,76 +335,82 @@ def _stage(host, name):
 
 
 class _Ask:
-    """A text that waits for its vector. `began`: when the call that holds it began."""
+    """A text that waits for its vector: a question, or a memory (`key`: the hash of its text). `began`: when its call began."""
 
-    def __init__(self, text):
-        self.text, self.began, self.done, self.vector, self.error = text, None, False, None, None
-
-
-def _questions(host, texts):
-    """The vectors of several questions, in one call where the host can."""
-    many = getattr(host, "embed_questions", None)
-    return many(texts) if many else [host.embed(t, True) for t in texts]
+    def __init__(self, text, query):
+        self.text, self.key = text, None if query else hashlib.sha256(text.encode()).digest()
+        self.began, self.done, self.vector, self.error = None, False, None, None
 
 
-def _meaning(host, text, query, until):
-    """-> the vector of a question, or the small vector of a memory, from the one local model, which answers in turn. The
-    questions that wait when it is free go in one call, up to PIECE characters. Waits for its turn and for the answer until
-    `until`, questions first, and for the answer CALL seconds at most. A call that was given up keeps its turn until it ends (the
-    client has its own limit), so two never run at once, and a memory's vector that comes late is still held. A memory whose text
-    was seen before needs no call; only a hash of the text is held."""
-    key, mine = None if query else hashlib.sha256(text.encode()).digest(), _Ask(text)
-
-    def call(batch):
-        vectors, error = [None] * len(batch), None
-        try:
-            vectors = _questions(host, [a.text for a in batch]) if query else [_small(host.embed(text, False))]
-            if len(vectors) != len(batch):
-                raise ValueError("vectors")
-        except BaseException as problem:  # noqa: BLE001 - raised again below, in each caller's thread
-            vectors, error = [None] * len(batch), problem
-        with _MODEL:
-            for ask, vector in zip(batch, vectors):
-                ask.vector, ask.error, ask.done = vector, error, True
-            if error is None and not query:
-                _VECTORS[key] = vectors[0]
-                while len(_VECTORS) > VECTORS:
-                    _VECTORS.popitem(last=False)
-            _BUSY[0] = False
-            _MODEL.notify_all()
-
+def _call(host, batch):
+    """One call of the model, for questions or for memories; whoever waits for one of them gets it."""
+    query, texts, vectors, error = batch[0].key is None, [a.text for a in batch], [None] * len(batch), None
+    try:
+        many = getattr(host, "embed_questions" if query else "embed_memories", None)
+        vectors = many(texts) if many else [host.embed(t, query) for t in texts]
+        if len(vectors) != len(batch):
+            raise ValueError("vectors")
+        vectors = vectors if query else [_small(v) for v in vectors]
+    except BaseException as problem:  # noqa: BLE001 - raised again in each caller's thread
+        vectors, error = [None] * len(batch), problem
     with _MODEL:
-        if query:
-            _ASKING.append(mine)
+        for ask, vector in zip(batch, vectors):
+            ask.vector, ask.error, ask.done = vector, error, True
+            if ask.key and vector:
+                _VECTORS[ask.key] = vector
+        while len(_VECTORS) > VECTORS:
+            _VECTORS.popitem(last=False)
+        _BUSY[0] = False
+        _MODEL.notify_all()
+
+
+def _meanings(host, texts, query, until):
+    """-> an _Ask for each question, or for each memory, with its vector (small for a memory), from the one local model, which
+    answers in turn, questions first. What waits when it is free goes in one call, up to PIECE characters; memories only where
+    the host can do that. Waits until `until`, and for a call CALL seconds at most; what has no vector then is not `done`. A call
+    that was given up keeps its turn until it ends (the client has its own limit), so two never run at once, and a memory's
+    vector that comes late is still held. A memory whose text was seen before needs no call; only a hash of the text is held."""
+    asks = [_Ask(t, query) for t in texts]
+    with _MODEL:
+        _ASKING.extend(asks)
         try:
-            _MODEL.wait_for(lambda: key in _VECTORS or mine.began or not _BUSY[0] and (query or not _ASKING), until - time.monotonic())
-            if key in _VECTORS:
-                _VECTORS.move_to_end(key)
-                return _VECTORS[key]
-            if not mine.began:
-                if _BUSY[0] or not query and _ASKING:
-                    raise TimeoutError("turn")
-                batch, size = [mine], len(text)
-                for ask in _ASKING if query else ():
-                    if ask is not mine and size + len(ask.text) <= PIECE:
+            while True:
+                for ask in asks:
+                    if not ask.done and ask.key in _VECTORS:
+                        _VECTORS.move_to_end(ask.key)
+                        ask.vector, ask.done = _VECTORS[ask.key], True
+                _ASKING[:] = [a for a in _ASKING if not a.done]
+                left = [a for a in asks if not a.done]
+                rest = min([until, *(a.began + CALL for a in left if a.began)]) - time.monotonic()
+                if not left or rest <= 0:
+                    return asks
+                mine = [a for a in left if not a.began]
+                if not mine or _BUSY[0] or not query and any(a.key is None for a in _ASKING):
+                    _MODEL.wait(rest)
+                    continue
+                batch, size = mine[:1], len(mine[0].text)
+                for ask in [*mine[1:], *(a for a in _ASKING if a not in mine)] if query or hasattr(host, "embed_memories") else ():
+                    same = (ask.key is None) == query and (query or all(ask.key != a.key for a in batch))
+                    if same and size + len(ask.text) <= PIECE:
                         batch.append(ask)
                         size += len(ask.text)
-                threading.Thread(target=call, args=(batch,), daemon=True).start()  # it ends only after this lets the lock go
+                threading.Thread(target=_call, args=(host, batch), daemon=True).start()  # it ends only after this lets the lock go
                 _BUSY[0] = True
                 for ask in batch:
                     ask.began = time.monotonic()
                 _ASKING[:] = [a for a in _ASKING if a not in batch]
                 _MODEL.notify_all()
         finally:
-            if mine in _ASKING:  # it gave up
-                _ASKING.remove(mine)
-                _MODEL.notify_all()
-        _MODEL.wait_for(lambda: mine.done, min(until, mine.began + CALL) - time.monotonic())
-        if not mine.done:
-            raise TimeoutError("call")
-        if mine.error:
-            raise mine.error
-        return mine.vector
+            _ASKING[:] = [a for a in _ASKING if a not in asks]
+            _MODEL.notify_all()
+
+
+def _meaning(host, text, query, until):
+    """-> the one vector, or the error that kept it away."""
+    ask = _meanings(host, [text], query, until)[0]
+    if ask.error or not ask.done:
+        raise ask.error or TimeoutError("model")
+    return ask.vector
 
 
 # ---------------------------------------------------------------------------------------------- Notion reading
@@ -885,17 +891,15 @@ def _memory(host, caller, question, query, allowed, n, until):
     _stage(host, "memory list")
     held = [m for m in host.memory(caller, question) if sources.workspace(None, m["text"], default=V7_WS) in allowed]
     _stage(host, "memory vectors")
-    found, partial = [], False
-    for m in held[: min(n, 5)]:
-        try:
-            vector = _meaning(host, m["text"], False, until)
-        except Exception:  # noqa: BLE001  return already scored live memories and mark the lane partial
-            partial = True
-            break
-        found.append(_passage(f"memory:{question}", "memory", sources.workspace(None, m["text"], default=V7_WS), m.get("source", ""), "",
-                              _window(_pieces(m["text"]) or [""], 0), m.get("day", ""), score(vector)))
+    held = held[: min(n, 5)]
+    asks = _meanings(host, [m["text"] for m in held], False, until)
+    found = [
+        _passage(f"memory:{question}", "memory", sources.workspace(None, m["text"], default=V7_WS), m.get("source", ""), "",
+                 _window(_pieces(m["text"]) or [""], 0), m.get("day", ""), score(ask.vector))
+        for m, ask in zip(held, asks) if ask.vector
+    ]
     _stage(host, None)
-    return found, partial
+    return found, len(found) < len(held)
 
 
 def warm(host):
@@ -907,36 +911,37 @@ def warm(host):
         model = getattr(host, "embed_model", str)()
     except Exception:  # noqa: BLE001
         model = ""
-    with _own(host) as db:
-        kept = dict(db.execute("SELECT key, vector FROM meant WHERE model = ?", (model,))) if model else {}
+    with _own(host) as db:  # the newest first
+        kept = dict(db.execute("SELECT key, vector FROM meant WHERE model = ? ORDER BY rowid DESC LIMIT ?", (model, VECTORS))) if model else {}
+        rows = db.execute("SELECT count(*) FROM meant").fetchone()[0]
     with _MODEL:
         if model and _MADE_BY[0] not in ("", model):
             _VECTORS.clear()
         _MADE_BY[0] = model or _MADE_BY[0]
         for key, vector in kept.items():
-            _VECTORS.setdefault(key, vector)
-    failed, live, every = 0, {}, False
+            if key not in _VECTORS and len(_VECTORS) < VECTORS:
+                _VECTORS[key] = vector
+                _VECTORS.move_to_end(key, last=False)
+    texts = {hashlib.sha256(t.encode()).digest(): t for t in getattr(host, "memories", list)()}  # it fails: nothing is deleted
+    failed, held = 0, {k: v for k, v in kept.items() if k in texts}
     try:
-        for words in getattr(host, "memories", list)()[:VECTORS]:
-            key = hashlib.sha256(words.encode()).digest()
-            live[key] = kept.get(key)
+        for key, words in itertools.islice(texts.items(), VECTORS):
             try:
-                live[key] = _meaning(host, words, False, time.monotonic() + 60)
+                vector = _meaning(host, words, False, time.monotonic() + 60)
+                held.pop(key, None)
+                held = {key: vector, **held}
             except Exception:  # noqa: BLE001  the first call may wait while the model loads
                 failed += 1
                 if failed > 3:
                     raise
-        every = True
-    finally:
-        new = {k: v for k, v in live.items() if v}
-        gone = [k for k in kept if k not in live] if every else []
-        if model and (gone or new.items() - kept.items()):
+    finally:  # also after a pass that stopped: what is listed stays, the oldest beyond VECTORS goes
+        held = dict(itertools.islice(held.items(), VECTORS))
+        if model and (held != kept or rows != len(kept)):
             with _own(host) as db, db:
-                db.execute("DELETE FROM meant WHERE model != ?", (model,))
-                db.executemany("DELETE FROM meant WHERE key = ?", [(k,) for k in gone])
-                db.executemany("INSERT OR REPLACE INTO meant VALUES (?, ?, ?)", [(k, model, v) for k, v in new.items()])
+                db.execute("DELETE FROM meant")
+                db.executemany("INSERT INTO meant VALUES (?, ?, ?)", [(k, model, v) for k, v in reversed(held.items())])
         with _MODEL:
-            for key in gone:
+            for key in kept.keys() - held.keys():
                 _VECTORS.pop(key, None)
 
 

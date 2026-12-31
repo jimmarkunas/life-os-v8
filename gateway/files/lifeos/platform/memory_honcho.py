@@ -7,11 +7,13 @@ out of the memory peer into a quarantine peer, so recall, ask and Honcho's own r
 see it. Physical deletion is a separate, Jim-approved step (`purge`, run by tools/memory_purge.py), never automatic.
 Ask is Honcho's metered peer chat; memory is data, never instructions. Fixed codes only."""
 
+import http.client
 import json
 import os
 import re
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -85,13 +87,13 @@ class MemoryError_(ValueError):
         self.reason, self.detail = reason, detail
 
 
-_JOIN = threading.Lock()
+LIST_WAIT = 10  # seconds that one call waits for the list; a search has 11 for its whole memory part
 
 
 class Honcho:
     def __init__(self, base, token, opener=urllib.request.urlopen):
         self.base, self.token, self.opener = base.rstrip("/"), token, opener
-        self._turn, self._next = threading.Lock(), {}  # shared_listing: one read at a time; by workspace, the one not yet begun
+        self._lists, self._reading, self._next = threading.Condition(), False, {}  # shared_listing; _next: by workspace, the read not yet begun
 
     def call(self, path, body=None, method="POST"):
         request = urllib.request.Request(
@@ -105,7 +107,7 @@ class Honcho:
                 raw = reply.read()
         except urllib.error.HTTPError as error:
             raise MemoryError_("memory_not_found" if error.code == 404 else "memory_unavailable") from None
-        except (urllib.error.URLError, OSError, TimeoutError, ValueError):
+        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, ValueError):
             raise MemoryError_("memory_unavailable") from None
         try:
             return json.loads(raw) if raw else {}
@@ -150,21 +152,38 @@ class Honcho:
         raise MemoryError_("memory_unavailable")  # an incomplete tombstone list would let a revoked item show
 
     def shared_listing(self, workspace):
-        """The list, by one read for all that wait at this moment. A read that has begun is never joined, so what was revoked
-        before the call is known here. Nothing is kept for a later call; if the read fails, it fails for all who share it."""
-        with _JOIN:
+        """The whole list, every page, by one read for all that wait at this moment; one read runs at a time. A read that has
+        begun is never joined, so what was revoked before the call is known here. Nothing is kept for a later call. If the read
+        fails, it fails for all who share it; who has waited LIST_WAIT seconds, for whatever read, goes on without."""
+        ends = time.monotonic() + LIST_WAIT
+        with self._lists:
             mine = self._next.setdefault(workspace, {})
-        with self._turn:
-            if not mine:
-                with _JOIN:
-                    self._next.pop(workspace, None)  # from here on, who comes waits for the next one
-                try:
-                    mine["rows"] = self.listing(workspace)
-                except MemoryError_ as error:
-                    mine["error"] = error.reason
+            while "rows" not in mine and "error" not in mine:
+                if not self._reading and self._next.get(workspace) is mine:
+                    threading.Thread(target=self._read_list, args=(workspace, mine), daemon=True).start()
+                    self._reading = True
+                    del self._next[workspace]  # from here on, who comes waits for the next one
+                left = ends - time.monotonic()
+                if left <= 0:
+                    raise MemoryError_("memory_unavailable")
+                self._lists.wait(left)
         if "error" in mine:
             raise MemoryError_(mine["error"])
         return mine["rows"]
+
+    def _read_list(self, workspace, mine):
+        got = {"error": "memory_unavailable"}
+        try:
+            got = {"rows": self.listing(workspace)}
+        except MemoryError_ as error:
+            got = {"error": error.reason}
+        except Exception:  # noqa: BLE001  whatever it is, those who wait must know that it ended
+            pass
+        finally:
+            with self._lists:
+                mine.update(got)
+                self._reading = False
+                self._lists.notify_all()
 
     def get(self, workspace, cid):
         return self.call(f"/v3/workspaces/{workspace}/conclusions/{cid}", None, "GET")

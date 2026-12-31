@@ -334,6 +334,16 @@ class Text(unittest.TestCase):
                 self.assertTrue(whole or memories is own)  # texts of 50 memories do not fit one call: what is missing is named
             self.assertEqual(sum(n for query, n in calls if query), 10)
 
+    def test_a_memory_store_that_hangs_ends_at_the_deadline_of_the_search_and_is_named(self):
+        hang = threading.Event()
+        self.addCleanup(hang.set)
+        self.host.memory = lambda caller, question: hang.wait(5) and []
+        began = time.monotonic()
+        with mock.patch.object(text, "END", 0.3):
+            got = text.brain_search(self.host, "pat", "kite")
+        self.assertLess(time.monotonic() - began, 1)
+        self.assertEqual((got["status"], got["could_not_read"]), ("partial", ["memory"]))
+
     def test_right_after_a_start_the_memories_are_there_or_named_and_the_wait_is_short(self):
         embed, model, calls = self.host.embed, ["one"], []
         words = [f"Kite memory {n}" for n in range(25)]

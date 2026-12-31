@@ -886,11 +886,31 @@ def _v8(host, query, allowed, n, records):
     return found
 
 
+def _by(until, read):
+    """read(), or TimeoutError at `until`; a read that was given up ends by its client's own limit."""
+    box = []
+
+    def run():
+        try:
+            box.append((read(), None))
+        except BaseException as problem:  # noqa: BLE001 - raised again below, in the caller's thread
+            box.append((None, problem))
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(max(0, until - time.monotonic()))
+    if not box:
+        raise TimeoutError("read")
+    if box[0][1]:
+        raise box[0][1]
+    return box[0][0]
+
+
 def _memory(host, caller, question, query, allowed, n, until):
     """-> (passages, True when a memory is missing because the model did not answer). The memories are read live each time."""
     score = _ranker(query)
     _stage(host, "memory list")
-    held = [m for m in host.memory(caller, question) if sources.workspace(None, m["text"], default=V7_WS) in allowed]
+    held = [m for m in _by(until, lambda: host.memory(caller, question)) if sources.workspace(None, m["text"], default=V7_WS) in allowed]
     _stage(host, "memory vectors")
     held = held[: min(n, 5)]
     asks = _meanings(host, [m["text"] for m in held], False, until)

@@ -1,3 +1,4 @@
+import http.client
 import importlib.util
 import json
 import sys
@@ -101,6 +102,53 @@ class MemoryOwner(unittest.TestCase):
             with self.assertRaises(self.mh.MemoryError_):
                 self.mh.live_texts(client, "kite")
         self.assertEqual(client.listing.call_count, 2)
+
+    def ten_lists(self, opener):
+        """-> (what each of ten calls at once got, seconds in all) from a store that answers through `opener`."""
+        client = self.mh.Honcho("http://made.up", "none", opener)
+
+        def one(_n):
+            try:
+                return [row["id"] for row in client.shared_listing("personal")]
+            except self.mh.MemoryError_ as error:
+                return error.reason
+
+        started = time.monotonic()
+        with ThreadPoolExecutor(10) as pool:
+            return list(pool.map(one, range(10))), time.monotonic() - started
+
+    def test_nobody_waits_longer_than_his_own_limit_for_a_list_that_hangs(self):
+        hang, asked = threading.Event(), []
+        self.addCleanup(hang.set)
+
+        def opener(_request, timeout):
+            asked.append(timeout)
+            hang.wait(5)
+            raise OSError
+
+        with mock.patch.object(self.mh, "LIST_WAIT", 0.3):
+            got, seconds = self.ten_lists(opener)
+        self.assertEqual((got, len(asked)), (["memory_unavailable"] * 10, 1))
+        self.assertLess(seconds, 1)
+
+    def test_a_list_of_several_pages_is_shared_whole_and_so_is_a_reply_that_was_cut_off(self):
+        for cut in (False, True):
+            asked = []
+
+            def opener(request, timeout):
+                page = int(request.full_url.split("page=")[1].split("&")[0])
+                asked.append(page)
+                time.sleep(0.05)
+                reply = mock.MagicMock()
+                reply.__enter__.return_value.read.return_value = json.dumps({"items": [{"id": f"p{page}"}], "pages": 3}).encode()
+                if cut and page == 2:
+                    reply.__enter__.return_value.read.side_effect = http.client.IncompleteRead(b"{")
+                return reply
+
+            got, _ = self.ten_lists(opener)
+            self.assertEqual(got, ["memory_unavailable" if cut else ["p1", "p2", "p3"]] * 10)
+            pages = [1, 2] if cut else [1, 2, 3]
+            self.assertIn(asked, [pages * reads for reads in (1, 2, 3)])  # one after another, and not one for each call
 
     def run_store(self, text, source):
         client = FakeHoncho()

@@ -37,11 +37,11 @@ def read(data):
 
 
 def _cap():
-    limits = [(resource.RLIMIT_CPU, SECONDS), (resource.RLIMIT_FSIZE, 0)]
+    limits = [(resource.RLIMIT_CPU, SECONDS, SECONDS + 1), (resource.RLIMIT_FSIZE, 0, 0)]  # equal CPU limits: Linux sends SIGKILL
     if sys.platform == "linux":  # macOS does not hold a process to it
-        limits.append((resource.RLIMIT_DATA, MEMORY))
-    for what, most in limits:
-        resource.setrlimit(what, (most, most))
+        limits.append((resource.RLIMIT_DATA, MEMORY, MEMORY))
+    for what, soft, hard in limits:
+        resource.setrlimit(what, (soft, hard))
 
 
 def _pypdf():

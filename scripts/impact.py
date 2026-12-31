@@ -2,10 +2,14 @@
 
   python3 scripts/impact.py <repository folder> <file> [<file> ...]
 
-Change or check now: the files that import it and the files that run or ship it (workflows, deploy files, release lists),
-at most 10, files named together on the command line first. Tests to run: at most 5, tests that import it directly first.
-Each line gives its reason; each list says how many more were left out. A registry or a document is never named for a
-mere mention, and a test is never named for a long chain of imports before the near ones."""
+Change or check now: the files that import it, the files that run or ship it (workflows, deploy files, release lists; also
+by a stage name, `python -m runner stage`), the JSON lists that hold an operation it defines, and the module its functions are
+handed to. For a workflow: what it runs and the JSON lists that hold it. At most 10, files named together on the command line
+first. Tests to run: at most 5, tests that import it directly first. Each line gives its reason; each list says how many more
+were left out. A registry or a document is never named because it mentions a Python file, and a test is never named for a long
+chain of imports before the near ones.
+
+Not seen: files found by a pattern at run time (`glob`), names built at run time, stages started from inside Python."""
 
 import argparse
 import ast
@@ -18,6 +22,7 @@ SKIP = {".git", ".claude", ".worktrees", "node_modules", "venv", ".venv", "__pyc
 SHIP_DIRS = (".github/", "deploy/", "gateway/")  # where a file is run or shipped from
 SHIP_SUFFIX = {".yml", ".yaml", ".sh", ".service", ".timer", ".txt", ".toml", ".cfg"}
 SHIP_NAMES = {"Dockerfile", "Makefile"}
+RUNS = re.compile(r"(?:-m[ \t]+([\w.]+)|python3?[ \t]+([\w./-]+\.py))(?:[ \t]+([\w-]+))?")  # a module or a file, and a stage
 
 
 def _files(root):
@@ -56,7 +61,16 @@ class Repo:
             parts = key.split(".")
             for i in range(1, len(parts) - 1):
                 self.tails.setdefault(".".join(parts[i:]), []).append(f)
-        self._uses = {}
+        self._uses, self._trees, self._names, self._stages = {}, {}, {}, {}
+
+    def tree(self, rel):
+        """The parsed file, or None. Parsed once."""
+        if rel not in self._trees:
+            try:
+                self._trees[rel] = ast.parse(_read(self.root, rel))
+            except (SyntaxError, ValueError):
+                self._trees[rel] = None
+        return self._trees[rel]
 
     def resolve(self, name, frm):
         """The file a dotted import name means when written in `frm`, or None."""
@@ -72,11 +86,7 @@ class Repo:
         """{file: how many names of it `frm` uses}: what it imports directly. Parsed once."""
         if frm in self._uses:
             return self._uses[frm]
-        out, text = {}, _read(self.root, frm)
-        try:
-            tree = ast.parse(text)
-        except (SyntaxError, ValueError):
-            tree = None
+        out, tree, names = {}, self.tree(frm), {}  # names: every imported name -> the file it comes from
         pkg = _key(frm).split(".")
         if not frm.endswith("__init__.py"):
             pkg = pkg[:-1]
@@ -105,11 +115,12 @@ class Repo:
                         aliases[a.asname or a.name] = sub
                     elif f and f != frm:
                         out[f] = out.get(f, 0) + 1
+                        names[a.asname or a.name] = f
         for node in ast.walk(tree) if tree else ():
             if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in aliases:
                 f = aliases[node.value.id]
                 out[f] = out.get(f, 0) + 1
-        self._uses[frm] = out
+        self._uses[frm], self._names[frm] = out, {**names, **aliases}
         return out
 
     def importers(self, target):
@@ -120,8 +131,74 @@ class Repo:
             return {f: 1 for f in self.py if any(n in _read(self.root, f) for n in needles)}
         return {f: u[target] for f in self.py if f != target for u in [self.uses(f)] if target in u}
 
+    def handed(self, target):
+        """{file: the file that does it}: modules that are given `target` or a function of it in a call, to use later."""
+        out = {}
+        for frm in self.importers(target) if target.endswith(".py") else ():
+            names = self._names[frm]
+
+            def passed(node, later=False, names=names):
+                if isinstance(node, ast.Name):
+                    return names.get(node.id) == target
+                if isinstance(node, ast.Call) and not later:  # its result is given, not the function
+                    return any(passed(n) for n in [*node.args, *node.keywords])
+                return any(passed(n, later or isinstance(node, ast.Lambda)) for n in ast.iter_child_nodes(node))
+
+            for node in ast.walk(self.tree(frm)) if not _is_test(frm) else ():
+                if isinstance(node, ast.Call):
+                    root = node.func.value if isinstance(node.func, ast.Attribute) else node.func
+                    to = names.get(root.id) if isinstance(root, ast.Name) else None
+                    if to and to not in (target, frm) and any(passed(n) for n in [*node.args, *node.keywords]):
+                        out.setdefault(to, frm)
+        return out
+
+    def listed(self, target):
+        """{JSON file: the name it holds}: an operation of the target's `OPS` table, or the workflow itself."""
+        names = []
+        for node in (getattr(self.tree(target), "body", ()) if target.endswith(".py") else ()):
+            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "OPS" for t in node.targets):
+                names = [k.value for k in getattr(node.value, "keys", ()) if isinstance(k, ast.Constant)]
+        if target.startswith(SHIP_DIRS) and target.endswith((".yml", ".yaml")):
+            names = [target.rsplit("/", 1)[-1]]
+        found = {}
+        for f in self.files:
+            if f.endswith(".json") and not f.startswith("tests/"):
+                text = _read(self.root, f)
+                hit = [n for n in names if len(str(n)) >= 8 and re.search(f'"{re.escape(n)}(?:"|::)', text)]
+                if hit:
+                    found[f] = hit[0]
+        return found
+
+    def stages(self, runner):
+        """{stage: files} from a table in `runner`: "stage": call("dotted.module") or "stage": function that imports them."""
+        if runner not in self._stages:
+            tree, out = self.tree(runner), {}
+            here = {n.name: n for n in getattr(tree, "body", ()) if isinstance(n, ast.FunctionDef)}
+            for node in ast.walk(tree) if tree else ():
+                for k, v in zip(node.keys, node.values) if isinstance(node, ast.Dict) else ():
+                    files = []
+                    if isinstance(v, ast.Call) and v.args and isinstance(v.args[0], ast.Constant):
+                        files = [self.by_key.get(v.args[0].value)]
+                    elif isinstance(v, ast.Name) and v.id in here:
+                        for n in ast.walk(here[v.id]):
+                            if isinstance(n, ast.ImportFrom) and not n.level:
+                                files += [self.by_key.get(f"{n.module}.{a.name}") or self.by_key.get(n.module) for a in n.names]
+                    if isinstance(k, ast.Constant) and any(files):
+                        out.setdefault(k.value, [f for f in files if f])
+            self._stages[runner] = out
+        return self._stages[runner]
+
+    def runs(self, ship):
+        """The Python files a workflow or deploy file runs; a known stage stands for the runner that starts it."""
+        out = []
+        for mod, path, stage in RUNS.findall(_read(self.root, ship)):
+            f = self.by_key.get(mod) or (path if path in self.py else None)
+            if f:
+                out += self.stages(f).get(stage) or [f]
+        return list(dict.fromkeys(out))
+
     def shippers(self, target):
-        """Files of the workflow, deploy and release folders that name the file, its module or `python -m <module>`."""
+        """Files of the workflow, deploy and release folders that name the file or its module, or run it by a stage name."""
         needles = {target, _key(target)} if target.endswith(".py") else {target}
         out = []
         for f in self.files:
@@ -130,7 +207,7 @@ class Repo:
                 continue
             if "." + f.rsplit(".", 1)[-1] in SHIP_SUFFIX or name in SHIP_NAMES:
                 text = _read(self.root, f)
-                if any(re.search(r"(?<![\w./-])" + re.escape(n) + r"(?![\w/-])", text) for n in needles if n):
+                if any(re.search(r"(?<![\w./-])" + re.escape(n) + r"(?![\w/-])", text) for n in needles if n) or target in self.runs(f):
                     out.append(f)
         return out
 
@@ -151,6 +228,14 @@ def impact(root, targets):
         for f in repo.shippers(t):
             if f not in first:
                 first[f] = ((2, 0), "runs or ships " + t.rsplit("/", 1)[-1])
+        name = t.rsplit("/", 1)[-1]
+        if not t.endswith(".py") and t.startswith(SHIP_DIRS):
+            for f in repo.runs(t):
+                first.setdefault(f, ((2, 1), name + " runs it"))
+        for f, entry in repo.listed(t).items():
+            first.setdefault(f, ((2, 2), f"holds an entry for {entry}"))
+        for f, by in repo.handed(t).items():
+            first.setdefault(f, ((2, 3), f"is given {name} by {by.rsplit('/', 1)[-1]}"))
     many = len(targets) > 1
     for f, hits in direct.items():
         if f in together:

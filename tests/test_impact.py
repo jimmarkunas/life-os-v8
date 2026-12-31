@@ -60,6 +60,39 @@ class ImpactTests(unittest.TestCase):
         self.assertEqual([f for f, _ in out["first"]], ["deploy/run.sh"])
         self.assertEqual([f for f, _ in out["tests"]], ["tests/test_ship.py"])
 
+    def test_an_operation_its_grant_and_the_module_it_is_handed_to(self):  # life-os-v7 #2576
+        files = {
+            "app/threads.py": 'OPS = {"followup_threads": 1}\ndef run(op): ...\n',
+            "app/context.py": "def wire(readers): ...\n",
+            "app/report.py": "def show(rows): ...\n",
+            "app/server.py": "from app import context, report, threads\n"
+            'context.wire({"followup": (lambda: threads.run("x")) if threads else None})\nreport.show(threads.run("x"))\n',
+            "app/ops.json": '[{"name": "followup_threads"}]',
+            "app/access.json": '{"grants": [{"tool": "followup_threads"}]}',
+            "app/other.json": '[{"name": "followup_threads_old"}, "app/threads.py"]',
+        }
+        listed = [f for f, _ in impact(build(files), ["app/threads.py"])["first"]]
+        # not other.json (another operation, a mere mention) and not report.py (it is given a result)
+        self.assertEqual(listed, ["app/access.json", "app/ops.json", "app/context.py", "app/server.py"])
+
+    def test_a_workflow_and_the_stage_it_runs(self):  # life-os-v7 #1697
+        week, goals = ".github/workflows/week.yml", ".github/workflows/goals.yml"
+        files = {
+            "app/week.py": "",
+            "app/goals.py": "",
+            "app/run.py": 'def _goals():\n    from app import goals\nT = {"the-week": lazy("app.week"), "the-goals": _goals}\n',
+            week: "run: python -m app.run the-week --live\n",
+            goals: "run: python -m app.run the-goals\n",
+            "app/jobs.json": '{"week.yml::job": 1}',
+        }
+        root = build(files)
+        for target, expected in (
+            ("app/week.py", [week]),
+            ("app/goals.py", [goals, "app/run.py"]),
+            (week, ["app/week.py", "app/jobs.json"]),
+        ):
+            self.assertEqual([f for f, _ in impact(root, [target])["first"]], expected, target)
+
     def test_runs_on_this_repository(self):
         done = subprocess.run(
             [sys.executable, "scripts/impact.py", ".", "brain/graph.py"], check=False, cwd=ROOT, capture_output=True, text=True

@@ -101,6 +101,17 @@ def loaded(found, source):
     return bool(_time((found.get(mark(f"source:{source}")) or {}).get("good")))
 
 
+def recorded(found, source):
+    """Whether the result says anything, good or damaged, of this source."""
+    return mark(f"source:{source}") in found
+
+
+def named(sources):
+    """"2 sources: a, b": how many, and the first three by name, so that one line says it however many they are."""
+    first = ", ".join(sorted(sources)[:3]) + (", ..." if len(sources) > 3 else "")
+    return f"{len(sources)} source{'s' * (len(sources) != 1)}: {first}"
+
+
 def stale(found, sources, now=None):
     """-> {source: day of its last good load, or None} of those `sources` whose rows cannot be taken as fresh: their last load
     did not work, or the last result is old. None: the result says nothing usable of that source, so its state is unknown."""

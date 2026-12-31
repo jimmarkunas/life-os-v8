@@ -141,8 +141,9 @@ def _namesakes(companies):
 class _Graph:
     """The caller's workspaces, both areas made one: matching records merge by owner and date; V8 breaks ties."""
 
-    def __init__(self, parts, missing, refreshed=None, old=None):
-        """`refreshed`: states.held(). `old`: the day of V7's copy of JFM where it stands in for V8's."""
+    def __init__(self, parts, missing, refreshed=None, old=None, ours=frozenset()):
+        """`refreshed`: states.held(). `old`: the day of V7's copy of JFM where it stands in for V8's. `ours`: the sources of
+        the rows in V8's own area, which its refresh wrote; a source that is only in V7's it never records."""
         self.records, self.links, self.near, self.missing, self.old = {}, {}, {}, missing, old
         for _, records, links in parts:  # V7's area first, so V8's goes on top
             for mine, theirs in ((self.records, records), (self.links, links)):
@@ -154,7 +155,9 @@ class _Graph:
             self.kinds[record["kind"]].append(record)
         self.links = {k: v for k, v in self.links.items() if k[1] in self.records and k[2] in self.records}
         sources = {row.get("source") for row in (*self.records.values(), *self.links.values())} - {None}
-        self.stale = states.stale(refreshed or {}, sources) | ({"jira:jfm": old} if old else {})
+        never = {s for s in sources - ours if not states.recorded(refreshed or {}, s)} - ({"jira:jfm"} if old else set())
+        self.never = sorted(never)  # no refresh failure: only brain_map says it
+        self.stale = states.stale(refreshed or {}, sources - never) | ({"jira:jfm": old} if old else {})
         self.twins = list(_namesakes(self.kinds["Company"]))
         for target, other, sure in self.twins:  # who works at the one works at the other
             for (name, src, dst, *rest), link in list(self.links.items()):
@@ -166,13 +169,13 @@ class _Graph:
 
     def say(self, sources):
         """What to say of an answer that has rows of these sources."""
+        unknown = [s for s, day in self.stale.items() if not day and s in sources]
         return [
             f"jira:jfm rows are V7's old copy of {day}: V8 has not loaded JFM yet" if source == "jira:jfm" and self.old
-            else f"{source} rows are stale: the last good load was {day}" if day
-            else f"{source}: the refresh state is unknown, so its rows may be older than they read"
+            else f"{source} rows are stale: the last good load was {day}"
             for source, day in sorted(self.stale.items())
-            if source in sources
-        ]
+            if day and source in sources
+        ] + ([f"refresh state unknown for {states.named(unknown)}"] if unknown else [])
 
     def around(self, step, rid):
         """-> [(id at the other end, link)] of the kind the step asks for"""
@@ -235,7 +238,7 @@ def _parts(host, caller, scope, may_read):
         loads = _loads(host)
         if not loads:
             raise c.Refused("NOT_LOADED")
-        parts, new, old = [], {}, []
+        parts, new, old, ours = [], {}, [], set()
         for ws in sorted(scope):
             areas = []
             for area in (a for a in c.AREAS if a in loads):
@@ -246,13 +249,15 @@ def _parts(host, caller, scope, may_read):
                         return None
                     held = new[area, ws] = (loads[area], *_read(host, area, ws, check))
                 areas.append(held)
+                if area == c.AREA_V8:
+                    ours |= {row.get("source") for rows in held[1:] for row in rows.values()}
             areas, day = _without_old_jfm(areas, loaded)
             parts += areas
             old += [day] * bool(day)
         check()
         if not new or _loads(host) == loads:
             _CACHE.update(new)
-            return _Graph(parts, len(loads) < len(c.AREAS), refreshed, max(old, default=None))
+            return _Graph(parts, len(loads) < len(c.AREAS), refreshed, max(old, default=None), ours)
     raise c.Refused("SOURCE_UNAVAILABLE")
 
 
@@ -770,6 +775,8 @@ def brain_map(host, caller):
     today = host.today()
     graph = _graph(host, caller, scope)
     fresh = {"as_of": graph.as_of(today), "newest_by_source": graph.fresh(today), "part_not_loaded": graph.missing, "stale": graph.say(graph.stale)}
+    if graph.never:
+        fresh["not_recorded_by_refresh"] = states.named(graph.never)
     answer = {
         "status": "ok",
         "read_first": c.ADVISE + ' Before you rank, choose or advise, open brain_read "saturn" (his judgment rules) and '

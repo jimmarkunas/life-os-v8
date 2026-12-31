@@ -674,8 +674,11 @@ def for_caller(run, answers, client_id, today, access=mcp_access.load, projects=
             # a row kept from an earlier load is no news: its source is named stale, and nothing is raised from it.
             # Where the state of a source is unknown, its rows stay, and it is named
             found = [s for s in detect(records, links, scope, today) if not any(stale.get(e["source"]) for e in s["evidence"])]
-            down = [*down, *(f"{source} (stale, last good load {day})" if day else f"{source} (refresh state unknown)"
-                             for source, day in sorted(stale.items()))]  # fmt: skip
+            down = [*down, *(f"{source} (stale, last good load {day})" for source, day in sorted(stale.items()) if day)]
+            if unknown := [source for source, day in stale.items() if not day]:
+                from brain import states
+
+                down.append(f"refresh state unknown for {states.named(unknown)}")
         except Exception:  # noqa: BLE001  never a message or a value
             found, down = [], [*down, GRAPH]
         # a stored commitment or task cannot be matched to an answered item while its own source is down

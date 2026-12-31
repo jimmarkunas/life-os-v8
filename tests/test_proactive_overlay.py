@@ -209,7 +209,7 @@ class ProactiveOverlay(unittest.TestCase):
         self.assertEqual((answer["status"], answer["items"], answer["not_checked"]),
                          ("partial", [], ["jira:jfm (stale, last good load 2026-12-28)"]))
 
-    def test_each_source_without_a_usable_state_is_named_once_and_its_rows_stay(self):
+    def test_unknown_refresh_states_are_one_line_and_the_rows_stay(self):
         from brain import graph as brain_graph, states
 
         folder = tempfile.mkdtemp()
@@ -217,16 +217,12 @@ class ProactiveOverlay(unittest.TestCase):
         now = datetime.now(timezone.utc).isoformat()
         good = {"state": "readable", "reason": None, "at": now, "good": now}
         entry = lambda source, **kept: json.dumps({states.mark(f"source:{source}"): {**good, **kept}})
-        tasks, mine = {"kind": "Task"}, "fixture:made-up"  # every made-up row carries this source
-        rows = [made.rec("Personal", "Task", "a", "Task a"), made.rec("Personal", "Task", "b", "Task b", source="todoist:made-up")]
-        table = (
-            ("no file", None, {mine, "todoist:made-up"}),
-            ("broken", "{broken", {mine, "todoist:made-up"}),
-            ("empty", "{}", {mine, "todoist:made-up"}),
-            ("others only", entry("other"), {mine, "todoist:made-up"}),
-            ("a damaged entry", entry(mine, at="damaged"), {mine, "todoist:made-up"}),
-            ("mixed", entry(mine), {"todoist:made-up"}),
-        )
+        # seven sources in V8's own area, and one that only V7's holds: the refresh never records that one
+        rows = [made.rec("Personal", "Task", f"t{n}", f"Task {n}", made.V8, source=f"made:s{n}") for n in range(1, 8)]
+        rows.append(made.rec("Personal", "Task", "old", "Old task", source="todoist:made-up"))
+        seven = "7 sources: made:s1, made:s2, made:s3, ..."
+        table = (("no file", None, seven), ("broken", "{broken", seven), ("empty", "{}", seven), ("others only", entry("other"), seven),
+                 ("a damaged entry", entry("made:s1", at="damaged"), seven), ("mixed", entry("made:s1"), "6 sources: made:s2, made:s3, made:s4, ..."))  # fmt: skip
         for case, held, unknown in table:
             path.unlink(missing_ok=True)
             if held is not None:
@@ -235,16 +231,15 @@ class ProactiveOverlay(unittest.TestCase):
             with mock.patch.object(states, "RESULT", str(path)), mock.patch.object(made, "RECORDS", rows), \
                  mock.patch.object(made, "LINKS", []), mock.patch.object(workspace_read, "Reader", lambda *_a, **_k: FakeReader()):
                 host = made.Host("Personal")
-                found = brain_graph.brain_find(host, "caller", json.dumps(tasks))
-                stale = brain_graph.brain_map(host, "caller")["freshness"]["stale"]
+                found = brain_graph.brain_find(host, "caller", '{"kind": "Task"}')
+                fresh = brain_graph.brain_map(host, "caller")["freshness"]
                 briefing = proactive.for_caller(None, lambda: set(), proactive.BRIEFING, TODAY, access=None, brain_host=host)
                 context = self.context(lambda client, today, **_: proactive.for_caller(
                     None, lambda: set(), client, today, access=None, brain_host=host), proactive.BRIEFING)
-            notes = [f"{s}: the refresh state is unknown, so its rows may be older than they read" for s in sorted(unknown)]
-            named = [f"{s} (refresh state unknown)" for s in sorted(unknown)]
-            self.assertEqual((len(found["rows"]), [n for n in found["not_recorded"] if "refresh" in n], stale),
-                             (2, notes, notes), case)
-            self.assertEqual((briefing["not_checked"], context["not_checked"]), (named, named), case)
+            line = f"refresh state unknown for {unknown}"
+            self.assertEqual((len(found["rows"]), [n for n in found["not_recorded"] if "refresh" in n]), (8, [line]), case)
+            self.assertEqual((fresh["stale"], fresh["not_recorded_by_refresh"]), ([line], "1 source: todoist:made-up"), case)
+            self.assertEqual((briefing["not_checked"], context["not_checked"]), ([line], [line]), case)
         brain_graph._CACHE.clear()
 
     def context(self, signals, client):

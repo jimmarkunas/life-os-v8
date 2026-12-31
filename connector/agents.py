@@ -1347,7 +1347,7 @@ def under(parent):
     return str(said.get("code")), ""
 
 
-def not_ready(key, agent):
+def not_ready(key, agent, proving=False):
     """Why no work may start on this ticket now, or "". Released, nothing open that blocks it, and through the Edge Gateway's own ticket check,
     which looks for a line with Jim's quoted approval. All read again before every automatic stage, the first one too: a line that was taken out does
     not count. Nothing here proves that Jim wrote the line, or that the ticket's text is still the one he approved: agents write Jira with his account."""
@@ -1364,6 +1364,8 @@ def not_ready(key, agent):
         return f"the creation date of {key} could not be read"
     if made < datetime.datetime.fromisoformat(CUTOFF):
         return f"{key} was made before the approval check, so nothing shows that Jim approved it; the coordinator must hand on its next step"
+    if proving and seen["status"] == "Done":  # its lines may still be proven; that only reads, and the gateway checks the approval of open tickets alone
+        return ""
     if seen["status"] not in RELEASED:
         return f"{key} is {seen['status']} in Jira, not released"
     for other in seen["blocked_by"]:
@@ -1556,7 +1558,7 @@ def step(task):
                  "its newest commit predates this task's start" if not pr["commits"] or committed(pr["commits"][-1]) < int(task["taken"]) else "")
         if wrong:
             return settle(task, f"stopped: pull request {pr['number']} on branch {pr['headRefName']} does not count: {wrong}", tell="stage")
-        return hand(task, dict(flow, pr=pr["number"], head=pr["headRefOid"], again=False), "review", pr)
+        return hand(task, dict(flow, pr=pr["number"], head=pr["headRefOid"], again=False, lines="", closed=""), "review", pr)
     pr = github("view", str(flow["pr"]))
     if pr is None:
         return settle(task, "waiting: GitHub could not be read", waits=True)
@@ -1611,7 +1613,13 @@ def step(task):
     asked = " ".join(task["text"].split()).casefold()  # a receipt that only repeats the task is none
     told = [(int(number), word) for number, word, receipt in marked(LINE, task["answer"]) if " ".join(receipt.split()).casefold() not in asked]
     lines = range(1, (flow.get("listed") or {}).get("count", 0) + 1)  # one PASS each: a line that is missing or answered twice is open
-    return hand(task, dict(flow, live=live, open=[n for n in lines if [word for number, word in told if number == n] != ["PASS"]]), "close", pr)
+    flow = dict(flow, live=live, open=[n for n in lines if [word for number, word in told if number == n] != ["PASS"]])
+    seen, why = listed_now(ticket)
+    if why:
+        return hold(task, why)
+    if seen["status"] == "Done":  # closed already: nothing more starts on it, so what its closing chat said is judged now
+        return finish(dict(task, answer=flow.get("closed") or f"[ticket {ticket} Done]"), flow)
+    return hand(task, flow, "close", pr)
 
 
 def again(task):
@@ -1634,7 +1642,10 @@ def finish(task, flow):
         return hold(task, why)
     if "listed" not in flow and said[0][1] == "Done" and seen["done_when"]["count"]:  # proven under an older connector: its lines are asked first
         pr = github("view", str(flow["pr"]))
-        return hand(task, dict(flow, lines=flow["live"]), "proof", pr) if pr else settle(task, "waiting: GitHub could not be read", waits=True)
+        if pr is None:
+            return settle(task, "waiting: GitHub could not be read", waits=True)
+        there, live = running(pr, flow["merge"])
+        return hand(task, dict(flow, live=live, lines=flow["live"], closed=task["answer"]), "proof", pr) if there else hold(task, live)
     if seen["status"] != said[0][1]:
         return settle(task, f"stopped: {ticket} is {seen['status']} in Jira, not {said[0][1]}", tell="stage")
     why = unproven(ticket, seen["done_when"], flow)
@@ -1698,7 +1709,7 @@ def hand(task, flow, stage, pr, findings=""):
         return settle(task, f"{last['task']} with {last['name'].upper()}", waits=last["state"] != "answered", then=last["task"])
     if len(before) == TRIES or last and not judge and last["state"] != "sent":  # a builder that began is never started a second time
         return settle(task, f"stopped: {last['name'].upper()} did not finish {last['task']}", tell="stage")
-    if why := not_ready(task["ticket"], flow["builder"]):
+    if why := not_ready(task["ticket"], flow["builder"], stage == "proof" and bool(flow.get("lines") or flow.get("closed"))):
         return hold(task, why)
     lines = ""
     if stage in ("proof", "close"):

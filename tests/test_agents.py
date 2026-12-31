@@ -967,7 +967,7 @@ class Connector(unittest.TestCase):
     def older(self, name):
         """This task as a connector without the lines had left it."""
         task = agents.read(agents.task_path(name))
-        agents.write(agents.task_path(name), dict(task, flow={key: value for key, value in task["flow"].items() if key not in ("listed", "open")}))
+        agents.write(agents.task_path(name), dict(task, flow={key: value for key, value in task["flow"].items() if key not in ("listed", "open", "lines", "closed")}))
 
     def merged(self):
         """Up to the proof, which ORCA-CC1 has."""
@@ -1178,29 +1178,63 @@ class Connector(unittest.TestCase):
         text = agents.read(agents.task_path("proof-7-bbbbbbbbbbbb-1"))["text"]
         self.assertEqual([found for n in range(len(text)) if (found := agents.LINE.match(text, n))], [])
 
-    def test_a_proof_or_close_under_way_when_the_lines_came_is_asked_for_them_once(self):
-        first, asked, close = "proof-7-bbbbbbbbbbbb-1", "proof-7-bbbbbbbbbbbb-lines-1", "close-7-bbbbbbbbbbbb-1"
-        for at, runs, word in ((first, "it runs", "Do not test that again"), (first, "it runs, newer", "test it there again"), (close, "it runs", "Do not test that again")):
-            with self.subTest(at=at, runs=runs):
+    def test_every_stage_that_an_older_connector_left_goes_on_or_says_why_not(self):
+        a, b, c, closed = "a" * 12, "b" * 12, "c" * 12, "LOS8-1 is Done in Jira, not released"
+        built, land, first, asked, close, following = f"review-7-{a}-1", f"land-7-{a}-1", f"proof-7-{b}-1", f"proof-7-{b}-lines-1", f"close-7-{b}-1", f"next-7-{b}"
+        for at, status, runs, goes_on, then in (  # -> the task that starts, or why none does; for a proof of the lines alone, what follows it
+                ("build-1", "In Progress", "1", built, ""), ("build-1", "Done", "1", closed, built), (built, "In Progress", "1", land, ""), (built, "Done", "1", closed, land),
+                (f"fix-7-{a}-1", "In Progress", "1", f"review-7-{c}-1", ""), (f"fix-7-{a}-1", "Done", "1", closed, f"review-7-{c}-1"),
+                (land, "In Progress", "1", first, ""), (land, "Done", "1", closed, first),
+                (first, "In Progress", "1", asked, f"close-7-{b}-lines-1 with"), (first, "In Progress", "2", asked, f"close-7-{b}-lines-1 with"), (first, "Done", "1", asked, "no single next ticket was named"),
+                (close, "In Progress", "1", "stays open as In Progress", ""), (close, "Done", "1", asked, following), (close, "Done", "2", asked, following), (following, "Done", "1", "", "")):
+            with self.subTest(at=at, status=status, runs=runs):
                 self.setUp()
-                self.merged()
-                if at == close:
-                    self.verdict("clean", first, revision="b" * 12)
-                self.older(at)
-                self.runs = (True, runs)
-                if at == first:
-                    self.verdict("clean", first, revision="b" * 12, lines="")
-                else:
-                    self.jira["LOS8-1"]["status"] = "Done"
-                    self.ends(close, "A", "[ticket LOS8-1 Done]")
-                    self.says_why("held: LOS8-1 is Done in Jira, not released")  # no work on a closed ticket
+                with mock.patch.object(agents, "reviewers", return_value=[]) if at == "build-1" else agents.nullcontext():
+                    self.built()
+                steps = {"build-1": lambda: agents.advance(), built: lambda: self.verdict("problems" if at.startswith("fix") else "clean"),
+                         f"fix-7-{a}-1": lambda: (self.pr.update(headRefOid="c" * 40), self.ends(f"fix-7-{a}-1", "A", f"[built 7 {c}]")),
+                         land: lambda: (self.pr.update(state="MERGED", mergeCommit={"oid": self.MERGE}), self.ends(land, "A", "Merged.")),
+                         first: lambda: self.verdict("clean", first, revision=b, lines="" if at == first else "[line 1 PASS] saw one\n[line 2 PASS] saw two"),
+                         close: lambda: self.ends(close, "A", f"[ticket LOS8-1 {self.jira['LOS8-1']['status']}]\n[next LOS8-9]"), following: lambda: self.ends(following, "A", "Nothing to build.")}
+                self.runs = (True, "it runs 1")
+                for name in () if at == "build-1" else (built, f"fix-7-{a}-1") if at.startswith("fix") else (built, land, first, close, following):
+                    if name == at:
+                        break
+                    if name == close:
+                        self.jira["LOS8-1"]["status"] = "Done"
+                    steps[name]()
+                if at not in ("build-1", following):
+                    self.older(at)
+                before = self.tasks()
+                if at != "build-1":
+                    agents.advance()  # open: its chat still works on it
+                    self.assertEqual(self.tasks(), before)
+                self.jira["LOS8-1"]["status"], self.runs = status, (True, f"it runs {runs}")
+                steps[at]()
+                self.says_why(goes_on)
+                if goes_on == closed:  # no work starts on a closed ticket; it goes on when the ticket is open again
+                    self.assertEqual(self.tasks(), before)
                     self.jira["LOS8-1"]["status"] = "In Progress"
                     agents.advance()
-                text = agents.read(agents.task_path(asked))["text"]
-                for part in ("already found clean on: it runs. ", word, "2 lines under Done when"):
-                    self.assertIn(part, text)
-                self.verdict("clean", asked, revision="b" * 12)
-                self.assertEqual(agents.read(agents.task_path("close-7-bbbbbbbbbbbb-lines-1"))["flow"]["open"], [])  # also after an older close
+                    self.assertIn(then, self.tasks())
+                elif goes_on == asked:
+                    text = agents.read(agents.task_path(asked))["text"]
+                    for part in ("already found clean on: it runs 1. ", "Do not test that again" if runs == "1" else "test it there again", "2 lines under Done when"):
+                        self.assertIn(part, text)
+                    self.verdict("clean", asked, revision=b)
+                    self.says_why(then)
+                    self.assertEqual(f"close-7-{b}-lines-1" in self.tasks(), status != "Done")
+                else:
+                    self.assertEqual(len(self.tasks()) - len(before), int(goes_on in self.tasks()) if goes_on else 0)
+
+    def test_an_open_line_of_a_ticket_that_is_done_already_starts_nothing(self):
+        self.proved()
+        self.older("close-7-bbbbbbbbbbbb-1")
+        self.jira["LOS8-1"]["status"] = "Done"
+        self.ends("close-7-bbbbbbbbbbbb-1", "A", "[ticket LOS8-1 Done]\n[next LOS8-9]")
+        self.verdict("clean", "proof-7-bbbbbbbbbbbb-lines-1", revision="b" * 12, lines="[line 1 PASS] saw one")
+        self.says_why("stopped: LOS8-1 is Done in Jira, but that does not count: not proven of its Done when list: line 2")
+        self.assertEqual((len(self.tasks()), agents.due()), (5, []))
 
     def test_a_gateway_that_refuses_the_question_is_waited_for_and_never_a_stop(self):
         self.old_gateway = True

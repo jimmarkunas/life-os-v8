@@ -958,7 +958,7 @@ class Connector(unittest.TestCase):
         if ticket not in self.jira:
             return {}, "source_unavailable"
         now = agents.datetime.datetime.now(agents.zoneinfo.ZoneInfo("America/Chicago")).strftime("%b %d %Y, %I:%M %p CT")
-        return {"key": ticket, "blocked_by": [], "parent": "LOS8-30", "type": "Task", "created": "2026-12-26T09:00:00.000-0600", "open_steps": 0, "provenance": {"source": "jira", "key": ticket, "fetched_at": now}, **self.jira[ticket]}, ""
+        return {"key": ticket, "blocked_by": [], "parent": "LOS8-30", "type": "Task", "created": "2026-12-26T09:00:00.000-0600", "open_steps": 0, **({"done_when": {"count": 2, "sha256": "f" * 64}} if asked else {}), "provenance": {"source": "jira", "key": ticket, "fetched_at": now}, **self.jira[ticket]}, ""
 
     def merged(self):
         """Up to the proof, which ORCA-CC1 has."""
@@ -980,8 +980,8 @@ class Connector(unittest.TestCase):
         self.event("Stop", session, last_assistant_message=f"{said}\n[done {task}]")
         agents.advance()
 
-    def verdict(self, word, task="review-7-aaaaaaaaaaaa-1", session="R", number="7", revision="a" * 12):
-        self.ends(task, session, f"Line 3 is wrong.\n[verdict {number} {revision} {word}]")
+    def verdict(self, word, task="review-7-aaaaaaaaaaaa-1", session="R", number="7", revision="a" * 12, lines="[line 1 PASS] seen\n- [line 2 PASS] seen too"):
+        self.ends(task, session, f"Line 3 is wrong.\n{lines}\n[verdict {number} {revision} {word}]")
 
     def tasks(self):
         return {path.stem: agents.read(path)["name"] for path in (agents.STATE / "tasks").glob("*.json") if path.stem != "build-1"}
@@ -1141,6 +1141,37 @@ class Connector(unittest.TestCase):
             self.verdict("clean", task, revision="b" * 12)
             self.says_why(word)
         self.assertEqual((len(self.tasks()), agents.due()), (4, []))
+
+    def test_a_ticket_closes_only_when_the_proof_passes_every_line_of_its_list(self):
+        listed, close = {"count": 2, "sha256": "f" * 64}, "close-7-bbbbbbbbbbbb-1"
+        for lines, now, word in (
+                ("[line 1 PASS] a\n[line 2 PASS] b", listed, ""), ("[line 1 PASS] a", listed, "line 2"), ("[line 1 FAIL] a\n[line 2 NOT RUN] b", listed, "line 1, 2"),
+                ("[line 1 PASS] a\n[line 2 PASS]", listed, "line 2"), ("[line 1 PASS] a\n[line 1 FAIL] b\n[line 2 PASS] c", listed, "line 1"),
+                ("[line 1 PASS] a\n[line 2 PASS] b", {"count": 2, "sha256": "e" * 64}, "not about the Done when list of LOS8-1 as it is now"),
+                ("[line 1 PASS] a\n[line 2 PASS] b", {"count": 0, "sha256": None, "why": "two_headings"}, "cannot close by itself: it has more than one heading")):
+            for status in ("Done", "In Progress"):
+                with self.subTest(lines=lines, now=now, status=status), mock.patch.object(agents, "send_back") as told:
+                    self.setUp()
+                    self.merged()
+                    proof = agents.read(agents.task_path("proof-7-bbbbbbbbbbbb-1"))["text"]
+                    self.assertIn(f"LOS8-1 has 2 lines under Done when (sha256 {'f' * 64})", proof)
+                    self.verdict("clean", "proof-7-bbbbbbbbbbbb-1", revision="b" * 12, lines=lines)
+                    self.assertEqual("Leave the ticket open" in agents.read(agents.task_path(close))["text"], "line" in word and "as it is" not in word)
+                    self.jira["LOS8-1"].update(status=status, done_when=now)
+                    told.reset_mock()
+                    self.ends(close, "A", f"[ticket LOS8-1 {status}]\n[next LOS8-9]")
+                    self.says_why(word, f"stays open as {status}" if status != "Done" else "does not count" if word else "next-7")
+                    self.assertEqual((len(self.tasks()), sum("-stage" in str(call) for call in told.call_args_list)), (5 if status == "Done" and not word else 4, int(bool(word))))
+
+    def test_a_ticket_without_one_list_is_built_reviewed_merged_and_proven_all_the_same(self):
+        self.built()
+        self.jira["LOS8-1"]["done_when"] = {"count": 0, "sha256": None, "why": "no_heading"}
+        self.verdict("clean", lines="")
+        self.pr.update(state="MERGED", mergeCommit={"oid": self.MERGE})
+        self.ends("land-7-aaaaaaaaaaaa-1", "A", "Merged.")
+        self.assertIn("no lines to answer", agents.read(agents.task_path("proof-7-bbbbbbbbbbbb-1"))["text"])
+        self.verdict("clean", "proof-7-bbbbbbbbbbbb-1", revision="b" * 12, lines="")
+        self.assertIn("Leave the ticket open and say why on it: LOS8-1 cannot close by itself", agents.read(agents.task_path("close-7-bbbbbbbbbbbb-1"))["text"])
 
     def test_only_a_close_that_jira_confirms_starts_the_next_ticket_and_only_a_ready_one(self):
         for status, said, change, word, waits in (

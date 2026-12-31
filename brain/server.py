@@ -16,12 +16,15 @@ import queue
 import re
 import threading
 import time
+from bisect import bisect_right
 from datetime import datetime, timezone
+from itertools import accumulate
 
 from brain import context, graph, text
 from brain.contract import ADVISE_LINE, CODES, LOOKUP_READERS, TOOLS, WORKSPACES, Host, Refused
 
 MAX_REPLY = 60_000  # characters of one answer; a client cuts longer ones, and a cut answer looks whole
+REST = 100_000  # a brain_read `part` from here on is the rest of a cut one: characters already given * REST + the part's number
 INDEX_SECONDS = 4 * 3600
 RETRY_SECONDS = (300, 900, 3600)  # after a failed or partial refresh: the first, the second, every later try
 STATE = {}  # "host", set by wire()
@@ -79,13 +82,41 @@ def run(op, args, state=STATE):
     """One call, and its line in the lookup log."""
     started, answer, status, timed = time.monotonic(), None, "SOURCE_UNAVAILABLE", text.Timed(state.get("host"))
     try:
-        answer = _run(op, args, state, timed)
+        answer = _within(op, args, lambda asked: _run(op, asked, state, timed))
         return answer
     except Refused as refusal:
         status = refusal.reason
         raise
     finally:
         _log(state.get("host"), op, args, answer, status, started, timed)
+
+
+def _within(op, args, run_with):
+    """A brain_read answer that fits one reply. Only its text is cut, never its sources or check: a character outside ASCII takes 6 or 12
+    in JSON. A cut answer names the `part` that goes on at the next character, so nothing is out of reach."""
+    part = args.get("part")
+    if op != "brain_read":
+        return run_with(args)
+    start, number = divmod(part, REST) if isinstance(part, int) and part >= REST else (0, part)
+    answer = run_with({**args, "part": number} if start else args)
+    if not start and len(json.dumps(answer)) <= MAX_REPLY - context.CHECK_ROOM:  # above that _checked may have shortened the check
+        return answer
+    said, number = answer["text"][start:], answer["part"]
+    if not said:
+        raise Refused("BAD_QUERY")
+    plain = {k: v for k, v in answer.items() if k not in ("check", "context")} | ({"starts_at": start} if start else {})
+
+    def give(shown):
+        rest = (start + shown) * REST + number
+        after = f", then part {number + 1}" if number < answer["parts"] else ""
+        cut = {"cut": f"Too long for one reply: the text of part {number} stops early. brain_read the same ref with part {rest} for the rest of it{after}.", "rest": rest}
+        return _checked(op, {**plain, "text": said[:shown], **(cut if shown < len(said) else {})}, None, ref=args["ref"])
+
+    room = MAX_REPLY - 200 - len(json.dumps(give(0)))  # 200: what _checked keeps free, and a longer number
+    shown = bisect_right(list(accumulate(len(json.dumps(c)) - 2 for c in said)), room)
+    if shown < min(len(said), 1000):  # the list of pages below it fills the reply by itself: cutting the text would not help
+        shown = len(said)
+    return answer if shown == len(said) and not start else give(shown)
 
 
 def _run(op, args, state, timed):

@@ -122,6 +122,47 @@ class Server(unittest.TestCase):
         self.assertTrue(0 < cut["shown"] == len(cut["rows"]) < 100 and cut["total"] == 100)
         self.assertEqual(server.fit({"rows": [1]}, "rows"), {"rows": [1]})
 
+    def test_a_part_too_long_for_one_reply_is_cut_and_every_character_can_still_be_read(self):
+        kids = [{"ref": "memory:x", "title": "Дочерняя страница"}] * 40
+        words = "".join(chr(0x400 + n % 256) for n in range(12_000))
+        for name, whole, more in (("one part", words, {}), ("three parts, astral signs", "🙂é\n" * 9_000, {"children": kids}), ("check with a source it could not read", words, {"could_not_read": ["Ж" * 100] * 6})):
+            with self.subTest(name):
+                read, part, seen, cuts = "", 1, [], 0
+                while part:
+                    got = self.read(whole, part, **more)
+                    self.assertLessEqual(len(json.dumps(got)), 60_000)
+                    self.assertEqual(got.get("children"), more.get("children"))
+                    self.assertEqual([c["source"] for c in got["context"]["claims"]], ["memory:made up"])  # its source whole
+                    self.assertTrue(all("first" in held for held in got["check"].values()), got["check"])  # and its check
+                    self.assertEqual(got["check"].get("found_but_left_out", {"count": 0})["count"], got["parts"] - 1)
+                    read, seen = read + got["text"], [*seen, part]
+                    if "rest" in got:
+                        cuts += 1
+                        self.assertIn(f"part {got['part']} stops early. brain_read the same ref with part {got['rest']} for the rest of it", got["cut"])
+                    part = got.get("rest") or (got["part"] + 1 if got["part"] < got["parts"] else 0)
+                self.assertEqual(read, whole)
+                self.assertTrue(cuts and len(seen) < 12, seen)
+
+    def test_an_ordinary_part_is_the_same_as_before(self):
+        for whole in ("Plain English words, \"quoted\".\n" * 900, "short", ""):
+            for part in range(1, max(1, -(-len(whole) // 12_000)) + 1):
+                got = self.read(whole, part)
+                with mock.patch.object(server, "_within", lambda _op, args, run_with: run_with(args)):
+                    self.assertEqual(got, self.read(whole, part))
+                self.assertEqual(got["text"], whole[(part - 1) * 12_000:part * 12_000])
+                self.assertFalse({"cut", "rest", "starts_at"} & {*got})
+        for wrong in (3, 12_000 * server.REST + 1, server.REST + 3):  # no such part, nothing after its last character
+            with self.assertRaises(Refused) as refused:
+                self.read("x" * 24_000, wrong)
+            self.assertEqual(refused.exception.reason, "BAD_QUERY")
+
+    def read(self, whole, part, **more):
+        """brain_read as the gateway calls it, on a made-up original."""
+        original = {"source": "memory", "title": "Made up", "edited": "2026-12-31", "text": whole, **more}
+        with mock.patch.object(server.text, "_allowed", return_value={"Personal"}), mock.patch.object(server.text, "_original", side_effect=lambda *_: dict(original)), \
+             mock.patch.object(server.text, "_seen", side_effect=lambda _host, _ws, _ref, children, _allowed: children), mock.patch.object(server, "_log"):
+            return server.run("brain_read", {"_client": "claude", "ref": "memory:made up", "part": part}, {"host": mock.MagicMock()})
+
     def test_a_failed_refresh_is_tried_again_soon_and_the_goals_hook_keeps_its_four_hours(self):
         waits, hooks, state = [], [], {}
         host = types.SimpleNamespace(after_index=lambda: hooks.append(sum(waits)))

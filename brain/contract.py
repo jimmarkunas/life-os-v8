@@ -265,7 +265,8 @@ MAX_DEPTH, MAX_ROWS = 5, 100
 #            "edited", "score" (0 to 1, by meaning), "checked"?: {"note", "refs": [{"ref", "title"}]}}  <- it names an
 #            employer that a reviewed Career Evidence row holds
 # brain_read answer: {"status": "ok", "ref", "source", "ws", "title", "edited", "text" (at most 12,000), "part", "parts",
-#            "children"?: [{"ref", "title", "status"?, "due"?}]}
+#            "children"?: [{"ref", "title", "status"?, "due"?}], and when its text was cut to fit one reply "cut" (says so) and
+#            "rest" (the `part` that goes on at the next character); such a rest has "starts_at"}
 # brain_find, brain_search and brain_read also give (context.py):
 # "context": {"version", "claims": [CLAIM], "current_goals", "saturn"}; CLAIM = {"claim", "source", "revision", "date", "basis"
 #            ("confirmed" | "inferred" | "unknown"), "owner" (its workspace), "conflicts", "missing", "why_it_matters"}

@@ -84,14 +84,27 @@ class ImpactTests(unittest.TestCase):
             week: "run: python -m app.run the-week --live\n",
             goals: "run: python -m app.run the-goals\n",
             "app/jobs.json": '{"week.yml::job": 1}',
+            "app/config.txt": "WEEK_VIEW flag",
+            "other/config.txt": "OTHER flag",
         }
         root = build(files)
         for target, expected in (
             ("app/week.py", [week]),
             ("app/goals.py", [goals, "app/run.py"]),
-            (week, ["app/week.py", "app/jobs.json"]),
+            (week, ["app/week.py", "app/config.txt", "app/jobs.json"]),
         ):
             self.assertEqual([f for f, _ in impact(root, [target])["first"]], expected, target)
+
+    def test_a_link_out_of_the_folder_is_not_read_and_a_table_name_is_never_printed(self):
+        table = 'OPS = {"private_marker": 1}\n'
+        outside = build({"secret.py": table, "secret.json": '{"tool": "private_marker"}'})
+        root = build({"app/real.py": table, "app/ops.json": '{"tool": "private_marker"}'})
+        (root / "app/linked.py").symlink_to(outside / "secret.py")
+        (root / "app/linked.json").symlink_to(outside / "secret.json")
+        with self.assertRaises(SystemExit) as stopped:
+            impact(root, ["app/linked.py"])
+        self.assertEqual(str(stopped.exception), "not a file of the repository: app/linked.py")
+        self.assertEqual(impact(root, ["app/real.py"])["first"], [("app/ops.json", "holds an entry for real.py")])
 
     def test_runs_on_this_repository(self):
         done = subprocess.run(
@@ -99,6 +112,7 @@ class ImpactTests(unittest.TestCase):
         )
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("tests/test_brain_graph.py", done.stdout)
+        self.assertIn("\nNot seen: files found only by a pattern", done.stdout)
 
 
 if __name__ == "__main__":

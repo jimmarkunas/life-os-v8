@@ -4,12 +4,10 @@
 
 Change or check now: the files that import it, the files that run or ship it (workflows, deploy files, release lists; also
 by a stage name, `python -m runner stage`), the JSON lists that hold an operation it defines, and the module its functions are
-handed to. For a workflow: what it runs and the JSON lists that hold it. At most 10, files named together on the command line
+handed to. For a workflow: what it runs, the config.txt beside that, and the JSON lists that hold it. At most 10, files named together on the command line
 first. Tests to run: at most 5, tests that import it directly first. Each line gives its reason; each list says how many more
 were left out. A registry or a document is never named because it mentions a Python file, and a test is never named for a long
-chain of imports before the near ones.
-
-Not seen: files found by a pattern at run time (`glob`), names built at run time, stages started from inside Python."""
+chain of imports before the near ones. A link that leads out of the folder is not read."""
 
 import argparse
 import ast
@@ -18,6 +16,7 @@ import re
 import sys
 
 FIRST_MAX, TESTS_MAX = 10, 5
+NOT_SEEN = "files found only by a pattern at run time (glob), names built at run time, stages started from inside Python"
 SKIP = {".git", ".claude", ".worktrees", "node_modules", "venv", ".venv", "__pycache__", "site-packages", "build", "dist", ".tox"}
 SHIP_DIRS = (".github/", "deploy/", "gateway/")  # where a file is run or shipped from
 SHIP_SUFFIX = {".yml", ".yaml", ".sh", ".service", ".timer", ".txt", ".toml", ".cfg"}
@@ -28,7 +27,7 @@ RUNS = re.compile(r"(?:-m[ \t]+([\w.]+)|python3?[ \t]+([\w./-]+\.py))(?:[ \t]+([
 def _files(root):
     for p in sorted(root.rglob("*")):
         rel = p.relative_to(root)
-        if p.is_file() and not SKIP & set(rel.parts):
+        if not SKIP & set(rel.parts) and p.is_file() and p.resolve().is_relative_to(root):
             yield rel.as_posix()
 
 
@@ -153,20 +152,19 @@ class Repo:
         return out
 
     def listed(self, target):
-        """{JSON file: the name it holds}: an operation of the target's `OPS` table, or the workflow itself."""
+        """JSON files that hold an operation of the target's `OPS` table, or the workflow itself."""
         names = []
         for node in (getattr(self.tree(target), "body", ()) if target.endswith(".py") else ()):
             if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "OPS" for t in node.targets):
                 names = [k.value for k in getattr(node.value, "keys", ()) if isinstance(k, ast.Constant)]
         if target.startswith(SHIP_DIRS) and target.endswith((".yml", ".yaml")):
             names = [target.rsplit("/", 1)[-1]]
-        found = {}
+        found = []
         for f in self.files:
             if f.endswith(".json") and not f.startswith("tests/"):
                 text = _read(self.root, f)
-                hit = [n for n in names if len(str(n)) >= 8 and re.search(f'"{re.escape(n)}(?:"|::)', text)]
-                if hit:
-                    found[f] = hit[0]
+                if any(len(str(n)) >= 8 and re.search(f'"{re.escape(n)}(?:"|::)', text) for n in names):
+                    found.append(f)
         return found
 
     def stages(self, runner):
@@ -232,8 +230,11 @@ def impact(root, targets):
         if not t.endswith(".py") and t.startswith(SHIP_DIRS):
             for f in repo.runs(t):
                 first.setdefault(f, ((2, 1), name + " runs it"))
-        for f, entry in repo.listed(t).items():
-            first.setdefault(f, ((2, 2), f"holds an entry for {entry}"))
+                notes = f.rpartition("/")[0] + "/config.txt"
+                if notes in repo.files:
+                    first.setdefault(notes, ((2, 2), "settings of code that " + name + " runs"))
+        for f in repo.listed(t):
+            first.setdefault(f, ((2, 2), "holds an entry for " + name))
         for f, by in repo.handed(t).items():
             first.setdefault(f, ((2, 3), f"is given {name} by {by.rsplit('/', 1)[-1]}"))
     many = len(targets) > 1
@@ -291,6 +292,7 @@ def main(argv=None):
             print("  none")
         if out[left]:
             print(f"  ... {out[left]} more left out")
+    print("Not seen: " + NOT_SEEN)
     return 0
 
 

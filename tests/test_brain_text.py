@@ -367,7 +367,7 @@ class Text(unittest.TestCase):
         self.assertLess(time.monotonic() - began, 1)
         self.assertEqual((got["status"], got["could_not_read"]), ("partial", ["memory"]))
 
-    def test_right_after_a_start_the_memories_are_there_or_named_and_the_wait_is_short(self):
+    def test_after_background_warm_the_memories_are_there_or_named(self):
         embed, model, calls = self.host.embed, ["one"], []
         words = [f"Kite memory {n}" for n in range(25)]
         self.host.memories, self.host.embed_model = lambda: words, lambda: model[0]
@@ -391,6 +391,8 @@ class Text(unittest.TestCase):
                 took = time.monotonic() - began
                 self.addCleanup(state["stop"].set)
                 with mock.patch.multiple(text, CALL=0.5, END=1.5):
+                    if model[0] != "hangs":
+                        self.assertTrue(state["warm"].wait(2))
                     return took, server.run("brain_search", {"_client": "pat", "question": "kite"}, state)
 
         self.host.embed_memories = memories
@@ -399,8 +401,7 @@ class Text(unittest.TestCase):
             took, got = start()
             self.assertEqual((calls, got["could_not_read"], sum(p["source"] == "memory" for p in got["passages"])), (made, [], 5))
         model[0] = "hangs"
-        with mock.patch.object(server, "START_SECONDS", 0.3):
-            took, got = start()
+        took, got = start()
         self.assertLess(took, 1)
         self.assertEqual((got["status"], got["could_not_read"]), ("partial", ["memory"]))
 

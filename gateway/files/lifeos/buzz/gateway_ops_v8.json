@@ -69,6 +69,29 @@
    "kind": "read",
    "summary": "Today's briefing alone, for the command center: at most three sourced things worth raising, and the sources that could not be read.",
    "parameters": {}
+  },
+  {
+    "name": "jira_ticket",
+    "kind": "read",
+    "summary": "The canonical Jira record of one ticket as ids only: its key, status word, the tickets it blocks, the tickets that block it, its parent key, type, creation date and open_steps; never any text. With done_when=yes also the number of lines in its Done when list and a hash of them, or why there is no such list. Or ask before making a LOS8 ticket: give proposed (and no ticket) as JSON text with type, summary, description, parent, components and fix_versions; the answer is allow or refuse with a code, one sentence, the ticket to reuse and similar keys. Read only, with provenance.",
+    "parameters": {
+      "ticket": {
+        "type": "str",
+        "required": false
+      },
+      "proposed": {
+        "type": "str",
+        "required": false
+      },
+      "done_when": {
+        "type": "str",
+        "required": false
+      },
+      "workspace": {
+        "type": "str",
+        "required": false
+      }
+    }
   }
  ]
 }

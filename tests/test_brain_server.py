@@ -45,7 +45,7 @@ class Server(unittest.TestCase):
         adapter.Client = Client
         platform = mock.MagicMock()
         platform.limits = types.SimpleNamespace(
-            NOTION_GAP_SECONDS=0.4, NOTION_CALLS_TO_SPEED_UP=100, NOTION_RATE_SLOWDOWN=2.0
+            NOTION_GAP_SECONDS=0.4, NOTION_GAP_MAX_SECONDS=3.2, NOTION_RATE_SLOWDOWN=2.0
         )
         modules = {f"lifeos{name}": mock.MagicMock() for name in ("", ".platform", ".platform.clock", ".platform.gate", ".platform.graph", ".platform.notion")}
         modules["lifeos.platform"] = platform
@@ -60,6 +60,30 @@ class Server(unittest.TestCase):
         self.assertEqual(len(request_clients), 3)
         self.assertGreater(peak[0], 1)
         self.assertTrue(all(b - a >= 0.39 for a, b in zip(started, started[1:])), started)
+
+        # a limit slows every client once, 20 good calls undo it, and the client that met it does not bring it back
+        client, limited = reader._notion, [True]
+        reader._pace_notion = lambda box: None
+
+        def call(*_args):
+            if limited.pop() if limited else False:
+                client._client._gap *= 2
+                raise RuntimeError("NOTION_RATE_LIMITED")
+            return {}
+
+        client.call = call
+        timed = server.text.Timed(types.SimpleNamespace(notion=reader.notion, notion_pace=reader.notion_pace))
+        timed.spent = {"page": 1.0}
+        with self.assertRaises(RuntimeError):
+            timed.notion("pages/a")
+        with mock.patch.object(server, "_WAITING") as waiting:
+            server._log(object(), "brain_read", {}, {"ref": None, "status": "ok"}, "ok", time.monotonic(), timed)
+        line = json.loads(waiting.put_nowait.call_args[0][0][1])
+        self.assertEqual((line["notion"], line["notion_gap_ms"], line["notion_limits"]), (1, [400, 800], 1))
+        for _ in range(20):
+            reader.notion("pages/a")
+        reader._heed(client)
+        self.assertEqual(reader.notion_pace(), (0.4, 1))
 
     def test_a_long_answer_says_it_is_cut(self):
         whole = {"status": "ok", "rows": [{"name": "x" * 900}] * 100, "total": 100}

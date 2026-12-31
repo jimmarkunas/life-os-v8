@@ -155,6 +155,9 @@ def _log(host, op, args, answer, status, started, timed):
             }
             if timed.spent:
                 line |= {"stages": {k: round(v * 1000) for k, v in timed.spent.items()}, "notion": timed.requests}
+                if getattr(timed, "pace", None):  # the gap before and after; limits that any Notion read of the gateway met meanwhile
+                    (before, had), (after, has) = timed.pace, timed.notion_pace()
+                    line |= {"notion_gap_ms": [round(before * 1000), round(after * 1000)], "notion_limits": has - had}
                 parallel = getattr(timed, "parallel_stages", None)
                 if isinstance(parallel, set) and parallel:
                     line["parallel_stage_sums"] = sorted(parallel)

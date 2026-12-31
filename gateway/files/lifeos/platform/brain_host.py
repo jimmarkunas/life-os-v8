@@ -24,6 +24,7 @@ from lifeos.platform.notion.notion_adapter import Client
 
 TENANT = {"personal": "Personal", "bytalos": "Bytalos", "tgp": "TGP"}
 GRANT = "brain_find"
+CALLS_TO_SPEED_UP = 20  # so many Notion answers in a row undo one slowdown
 STATE = {}
 QUERY = re.compile(r"/data_sources/[0-9a-f-]{32,36}/query")
 NOT_A_READ = re.compile(
@@ -131,7 +132,7 @@ class Readers:
             return client
 
         self._notion_pace_lock, self._notion_next = threading.Lock(), 0.0
-        self._notion_gap, self._notion_smooth = limits.NOTION_GAP_SECONDS, 0
+        self._notion_gap, self._notion_smooth, self._notion_limits = limits.NOTION_GAP_SECONDS, 0, 0
         self._notion_factory, self._notion_local = make_notion, threading.local()
         self._notion = make_notion()
         self._notion_local.client = self._notion
@@ -144,13 +145,26 @@ class Readers:
             self._notion_local.client = client
         return client
 
+    def notion_pace(self):
+        """-> (seconds between two Notion requests now, how often Notion has limited this gateway since it started)."""
+        return self._notion_gap, self._notion_limits
+
+    def _heed(self, client):
+        """With the lock held. V7's client doubles its own gap when Notion limits it; that slows all clients here. Its gap is
+        then set to the shared one, or an old slowdown it still holds would come back after the shared gap was undone. It is
+        kept below the most, so that a limit at the slowest pace shows as well."""
+        inner = getattr(client, "_client", None)
+        if inner is None:
+            return
+        if inner._gap > getattr(inner, "v8_gap", limits.NOTION_GAP_SECONDS):
+            self._notion_gap, self._notion_smooth = max(self._notion_gap, inner._gap), 0
+            self._notion_limits += 1
+        inner._gap = inner.v8_gap = min(self._notion_gap, limits.NOTION_GAP_MAX_SECONDS / limits.NOTION_RATE_SLOWDOWN)
+
     def _pace_notion(self, client_box):
         """Pace every V7 request attempt, including retries, across all of this gateway's Notion clients."""
         with self._notion_pace_lock:
-            client = client_box.get("client")
-            local_gap = getattr(getattr(client, "_client", None), "_gap", self._notion_gap)
-            if local_gap > self._notion_gap:
-                self._notion_gap, self._notion_smooth = local_gap, 0
+            self._heed(client_box.get("client"))
             now = time.monotonic()
             wait = self._notion_next - now
             if wait > 0:
@@ -162,15 +176,16 @@ class Readers:
         client = self._notion_client()
         try:
             answer = client.call_once(method, path, body) if once else client.call(method, path, body)
-        except Exception:
+        except Exception as error:
             with self._notion_pace_lock:
-                local_gap = getattr(getattr(client, "_client", None), "_gap", self._notion_gap)
-                if local_gap > self._notion_gap:
-                    self._notion_gap, self._notion_smooth = local_gap, 0
+                self._heed(client)
+                if str(error) in ("NOTION_HTTP_429", "NOTION_HTTP_529"):  # given up at once: V7 did not change its gap
+                    self._notion_smooth = 0
+                    self._notion_limits += 1
             raise
         with self._notion_pace_lock:
             self._notion_smooth += 1
-            if self._notion_smooth >= limits.NOTION_CALLS_TO_SPEED_UP:
+            if self._notion_smooth >= CALLS_TO_SPEED_UP:
                 self._notion_gap = max(self._notion_gap / limits.NOTION_RATE_SLOWDOWN, limits.NOTION_GAP_SECONDS)
                 self._notion_smooth = 0
         return answer

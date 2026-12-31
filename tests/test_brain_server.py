@@ -290,6 +290,12 @@ class Lookups(unittest.TestCase):
         finally:
             server._WAITING.join()  # the line is written by its own thread
 
+    def test_brain_map_hides_global_partial_without_a_visible_failed_row(self):
+        state = {"host": self.host, "index": {"status": "partial", "failure": "drive", "as_of": "now"}}
+        with mock.patch.object(server.text, "failed_rows", return_value={}):
+            got = server.run("brain_map", {"_client": "claude"}, state)
+        self.assertEqual(got["text_index"], {"as_of": "now"})
+
     def lines(self):
         return [json.loads(x) for x in self.path.read_text().splitlines()]
 

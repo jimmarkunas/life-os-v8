@@ -117,8 +117,8 @@ class Fake:
             record_id=lambda n: f"{n['ws']}/{n['kind']}:{n['key']}",
             link_id=lambda e: f"{e['ws']}/{e['type']}|{e['src']}|{e['dst']}|{e['true_from']}|{e['source']}",
             LOAD_BUMP="bump", READ_AREA_NODES="rn", READ_AREA_LINKS="rl",
-            NODE_WRITE={k: "w:" + k for k in ("Company", "Industry", "Project", "Task", "Commitment", "Decision", "Meeting", "Person", "Skill")},
-            LINK_WRITE={k: "l:" + k for k in ("IN_INDUSTRY", "PART_OF", "BLOCKS", "ATTENDED")},
+            NODE_WRITE={k: "w:" + k for k in ("Company", "Industry", "Project", "Task", "Commitment", "Decision", "Meeting", "Person", "Skill", "Page")},
+            LINK_WRITE={k: "l:" + k for k in ("IN_INDUSTRY", "PART_OF", "BLOCKS", "ATTENDED", "DOCUMENTED_IN", "REPLACES", "OWES")},
             LINK_FIELDS=("ws", "true_from", "true_until", "seen_on", "source", "source_version", "basis", "confidence", "suppressed"),
         )  # fmt: skip
         self.totals = ("tn", "tl")

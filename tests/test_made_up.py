@@ -28,6 +28,8 @@ class MadeUp(unittest.TestCase):
         self.assertEqual((task["status"], task["conflicts"][0]["value"]), ("Done", "To Do"))
         found = made_up.ask({"tool": "brain_search", "question": "the made-up kite is blue"})["answer"]
         self.assertEqual((found["status"], found["passages"][0]["source"]), ("ok", "memory"))
+        [old] = [p for p in made_up.ask({"tool": "brain_search", "question": "KITE-1 status"})["answer"]["passages"] if p["ref"] == f"drive:{made_up.OLD}"]
+        self.assertEqual((old["text"], old["edited"]), ("KITE-1 status: To Do", "2026-01-05"))
         self.assertEqual(made_up.ask({"tool": "brain_map"})["answer"]["kinds"]["Task"]["count"], {"Personal": 1})
 
     def test_a_real_ref_and_the_lookup_log_are_unknown(self):

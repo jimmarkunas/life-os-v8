@@ -18,13 +18,14 @@ from pathlib import Path
 
 SECONDS = 20
 LIST, TABLE = "a" * 32, "b" * 32  # the made-up source list
-LONG, PLAIN = "madeup-long-non-latin-0001", "madeup-long-english-0001"  # every line is numbered, so that a gap shows
+LONG, PLAIN, OLD = "madeup-long-non-latin-0001", "madeup-long-english-0001", "madeup-old-task-note-0001"  # every line is numbered, so that a gap shows
 _FOREIGN = str.maketrans("0123456789 ", "٠١٢٣٤٥٦٧٨٩\u00a0")  # so that no character of that text is ASCII
 FILES = {
     LONG: ("Made-up kite notes, not Latin", "".join(f"Строка {n:04} — воздушный змей летит над морем… " for n in range(1, 601)).translate(_FOREIGN)),
     PLAIN: ("Made-up kite notes, English", "\n".join(f"Line {n:04}: the made-up kite flies over the sea." for n in range(1, 601))),
+    OLD: ("Made-up old note on a task", "KITE-1 status: To Do"),  # older than the task's owner record, which says Done
 }
-TASK = {"id": "Personal/Task:00000000000000aa", "kind": "Task", "ws": "Personal", "key": "made-up", "name": "Mend the made-up kite"}
+TASK = {"id": "Personal/Task:00000000000000aa", "kind": "Task", "ws": "Personal", "key": "KITE-1", "name": "Mend the made-up kite"}
 RECORDS = {  # area -> the same record: an old copy, and the one that now holds
     "gi4-real-v1": {**TASK, "status": "To Do", "source": "todoist:made-up", "source_version": "2026-01-05"},
     "v8-brain-v1": {**TASK, "status": "Done", "source": "jira:made-up", "source_version": "2026-03-09"},
@@ -102,7 +103,7 @@ class Host:
 
     def drive(self, file_id):
         title, text = FILES[file_id]
-        return {"title": title, "edited": "2026-03-09", "text": text}
+        return {"title": title, "edited": "2026-01-05" if file_id == OLD else "2026-03-09", "text": text}
 
     def jira(self, path, params):
         return {"issues": [], "isLast": True}

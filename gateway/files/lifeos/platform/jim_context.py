@@ -986,12 +986,18 @@ def run(op, args, state):
 
 def wire(environ, state, sources):
     """Fill the state from the sources the gateway already holds: the Notion read client and fetcher, the people graph, the Todoist reader, the Followup read and the Jira search."""
+    brain = state.get("host")
+    if brain is None:
+        from lifeos.platform import brain_host
+
+        brain = brain_host.STATE.get("host")
     state.update(sources)
     state["zone"] = CT
     state["commitments_on"] = followup_threads.switched_on(environ)
     honcho = memory_honcho.client_from_env(environ)
     state["signals"] = graph_proactive.wire(
-        environ, lambda: memory_honcho.live_codes(honcho, graph_proactive.FEEDBACK) if honcho else None
+        environ, lambda: memory_honcho.live_codes(honcho, graph_proactive.FEEDBACK) if honcho else None,
+        brain_host=brain,
     )
     state["ids"] = lambda name: configured_id(name, environ)
     state.setdefault("people_table", lambda since: read_people_table(since, environ))

@@ -90,9 +90,9 @@ def load_ops():
     return ops
 
 
-def approval_result(content, ticket_key, public_key, events):
+def approval_result(content, ticket_key, public_key, events, created=1):
     ticket, ops = load(), load_ops()
-    event = signed_event(content)
+    event = signed_event(content, created=created)
 
     class Relay:
         def _query(self, _community, query):
@@ -138,12 +138,43 @@ class TicketRecord(unittest.TestCase):
     def test_quote_marked_yes_does_not_prove_approval(self):
         event = signed_event("Yes for LOS8-41 — quoted from the earlier message")
         self.assertEqual(approval_result(event["content"], "LOS8-41", event["pubkey"], [event]),
-                         {"proven": False, "reason": "other_ticket"})
+                         {"proven": False, "reason": "not_exact"})
 
     def test_one_signed_event_naming_two_tickets_proves_neither(self):
         event = signed_event("Yes for LOS8-41 and LOS8-46")
         self.assertEqual(approval_result(event["content"], "LOS8-41", event["pubkey"], [event]),
-                         {"proven": False, "reason": "other_ticket"})
+                         {"proven": False, "reason": "not_exact"})
+
+    def test_exact_grammar_and_withdrawal_order_table(self):
+        spaced_approval = signed_event(" Yes: LOS8-41 ", created=5)
+        self.assertEqual(approval_result(spaced_approval["content"], "LOS8-41", spaced_approval["pubkey"],
+                                         [spaced_approval], created=5),
+                         {"proven": True, "reason": None})
+        approval = signed_event("Yes: LOS8-41", created=5)
+        for text_value in ("Yes: LOS8-41 if tests pass", "Yes would be fine for LOS8-41 if I were sure",
+                           "Yes: LOS8-41 and LOS8-46", "Yes: LOS8-41 — quoted from the earlier message"):
+            with self.subTest(content=text_value):
+                event = signed_event(text_value, created=5)
+                self.assertEqual(approval_result(event["content"], "LOS8-41", event["pubkey"], [event], created=5),
+                                 {"proven": False, "reason": "not_exact"})
+
+        for withdrawal_text in ("Revoke LOS8-41, cancel it", "No, stop LOS8-41"):
+            with self.subTest(withdrawal=withdrawal_text):
+                later = signed_event(withdrawal_text, created=6)
+                self.assertEqual(approval_result("Yes: LOS8-41", "LOS8-41", approval["pubkey"],
+                                                  [approval, later], created=5),
+                                 {"proven": False, "reason": "withdrawn"})
+
+        same_second = next(signed_event(f"No, stop LOS8-41 {i}", created=5)
+                           for i in range(100) if signed_event(f"No, stop LOS8-41 {i}", created=5)["id"] < approval["id"])
+        self.assertEqual(approval_result("Yes: LOS8-41", "LOS8-41", approval["pubkey"],
+                                         [approval, same_second], created=5),
+                         {"proven": False, "reason": "withdrawn"})
+
+        unreadable = {"pubkey": approval["pubkey"], "created_at": 6, "id": "malformed"}
+        self.assertEqual(approval_result("Yes: LOS8-41", "LOS8-41", approval["pubkey"],
+                                         [approval, unreadable], created=5),
+                         {"proven": False, "reason": "withdrawn"})
 
     def test_buzz_read_reports_each_approval_event_reason_with_made_up_signers(self):
         ticket, ops = load(), load_ops()
@@ -153,10 +184,10 @@ class TicketRecord(unittest.TestCase):
             "workspace": {"type": "str", "required": False}}}
         overlay = json.loads(ops.ADDED.read_text())["operations"]
         registry = ops.bind_read({"jira_ticket": ("frozen", {}, lambda *_: None)}, {"operations": [frozen, *overlay]})
-        approval = signed_event("Yes to all three for LOS8-41")
-        wrong_ticket = signed_event("Yes for LOS8-42")
+        approval = signed_event("Yes: LOS8-41")
+        wrong_ticket = signed_event("Yes: LOS8-42")
         contradicted = signed_event("Yes for LOS8-41, but I withdraw approval")
-        withdrawal = signed_event("I withdraw approval for LOS8-41", created=2)
+        withdrawal = signed_event("Revoke LOS8-41, cancel it", created=2)
         other_key = f"{mul(4, G)[0]:064x}"
 
         class Relay:
@@ -196,7 +227,7 @@ class TicketRecord(unittest.TestCase):
             ("no_event", pubkey, None, Relay()),
             ("not_his_key", other_key, approval["id"], Relay([approval])),
             ("other_ticket", pubkey, wrong_ticket["id"], Relay([wrong_ticket])),
-            ("other_ticket", pubkey, contradicted["id"], Relay([contradicted])),
+            ("not_exact", pubkey, contradicted["id"], Relay([contradicted])),
             ("withdrawn", pubkey, approval["id"], Relay([approval, withdrawal])),
             ("unreadable", pubkey, approval["id"], Relay(broken=True)),
         )

@@ -63,21 +63,10 @@ def _event(event):
     return {"id": event_id_, "pubkey": pubkey, "created_at": created, "content": content, "sig": sig}
 
 
-def _has_ticket(content, ticket):
-    return bool(re.search(rf"(?<![A-Z0-9-]){re.escape(ticket)}(?![A-Z0-9-])", content, re.IGNORECASE))
-
-
-def _only_ticket(content, ticket):
-    """An approval must name exactly one Jira-like ticket key, and it must be this ticket."""
-    keys = re.findall(r"(?<![A-Z0-9-])[A-Z][A-Z0-9]+-\d+(?![A-Z0-9-])", content, re.IGNORECASE)
-    return len(keys) == 1 and keys[0].casefold() == ticket.casefold()
-
-
-def _yes(content, ticket):
-    quoted_or_reported = re.search(r"['\"“”‘’]|\b(?:quote[sd]?|reported|forwarded)\b", content, re.IGNORECASE)
-    return (_only_ticket(content, ticket) and not quoted_or_reported
-            and re.match(r"^[ \t]*yes\b", content, re.IGNORECASE)
-            and not re.search(r"\b(?:no|not|never|withdraw\w*)\b", content, re.IGNORECASE))
+def _approval_ticket(content):
+    """Return the ticket from the sole accepted approval grammar, otherwise None."""
+    match = re.fullmatch(r"[ \t]*yes: ([A-Z][A-Z0-9]+-\d+)[ \t]*", content, re.IGNORECASE)
+    return match.group(1).upper() if match else None
 
 
 def _signed(event, key):
@@ -89,11 +78,28 @@ def _later_withdrawal(relay, key, ticket, approved):
     if not isinstance(rows, list) or len(rows) >= 1000:
         raise ValueError
     for raw in rows:
-        event = _event(raw)
-        if event is None or event["pubkey"] != key or (event["created_at"], event["id"]) <= (approved["created_at"], approved["id"]):
+        if not isinstance(raw, dict) or raw.get("pubkey") != key:
             continue
-        if _signature(key, event["id"], event["sig"]) and _has_ticket(event["content"], ticket) and re.search(r"\bwithdraw\w*\b", event["content"], re.IGNORECASE):
+        created = raw.get("created_at")
+        if not isinstance(created, int) or isinstance(created, bool) or created < approved["created_at"]:
+            continue
+        if raw.get("id") == approved["id"]:
+            continue
+        event = _event(raw)
+        if event is None:
             return True
+        if event["created_at"] == approved["created_at"]:
+            # Same-second ordering is not reliable, even when the event id sorts first.
+            if (_signature(key, event["id"], event["sig"])
+                    and _approval_ticket(event["content"]) != ticket.upper()
+                    and re.search(rf"(?<![A-Z0-9-]){re.escape(ticket)}(?![A-Z0-9-])",
+                                  event["content"], re.IGNORECASE)):
+                return True
+            continue
+        if event["created_at"] > approved["created_at"] and _signature(key, event["id"], event["sig"]):
+            if _approval_ticket(event["content"]) != ticket.upper() and re.search(
+                    rf"(?<![A-Z0-9-]){re.escape(ticket)}(?![A-Z0-9-])", event["content"], re.IGNORECASE):
+                return True
     return False
 
 
@@ -122,7 +128,10 @@ def verify(relay, public_key, ticket, event_id_):
         return {"proven": False, "reason": "unreadable"}
     if not _signed(event, key):
         return {"proven": False, "reason": "not_his_key"}
-    if not _yes(event["content"], ticket):
+    approval_ticket = _approval_ticket(event["content"])
+    if approval_ticket is None:
+        return {"proven": False, "reason": "not_exact"}
+    if approval_ticket.casefold() != ticket.casefold():
         return {"proven": False, "reason": "other_ticket"}
     try:
         if _later_withdrawal(relay, key, ticket, event):

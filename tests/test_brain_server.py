@@ -107,8 +107,9 @@ class Server(unittest.TestCase):
                 raise got
             return got
 
-        with mock.patch.object(server.text, "index", side_effect=index):
+        with mock.patch.object(server.text, "index", side_effect=index), mock.patch.object(server.text, "_recent", side_effect=OSError) as ahead:
             server._index(host, state)
+        self.assertEqual(ahead.call_args_list, [mock.call(host, frozenset(server.WORKSPACES))] * len(hooks))  # and its failure stops nothing
         self.assertEqual(seen[1:3], ["rate_limited", "database"])
         self.assertEqual(waits, [300, 900, 3600, 3600, 3600, 2400, 3600, 14400, 14400])
         self.assertEqual(hooks[:2], [0, 14400])
@@ -142,6 +143,34 @@ class Server(unittest.TestCase):
                              ("ask_sources", {"_client": "unknown"}), ("ask_sources", {"_client": "holder", "out": long})):  # fmt: skip
                 self.assertIs(ask(op, args, {}), args.get("out", old))
             self.assertIs(host.pointing(lambda *_: old, {})("ask_sources", {"_client": "holder"}, {}), old)  # no brain running
+
+    def test_questions_go_to_the_model_in_one_call_and_come_back_in_order(self):
+        path = pathlib.Path(__file__).parents[1] / "gateway/files/lifeos/platform/brain_host.py"
+        spec = importlib.util.spec_from_file_location("made_up_embedding_host", path)
+        module, names = importlib.util.module_from_spec(spec), ("", ".platform", ".platform.clock", ".platform.gate", ".platform.graph")
+        names += (".platform.notion", ".platform.notion.notion_adapter")
+        with mock.patch.dict(sys.modules, {f"lifeos{n}": mock.MagicMock() for n in names}):
+            with mock.patch.object(pathlib.Path, "read_text", return_value='{"operations": []}'):
+                spec.loader.exec_module(module)
+        waiting, calls = [0], []
+        module.graph_connected = types.SimpleNamespace(_TURN=threading.Condition(), _QUESTIONS=waiting, MODEL="made-up", DIMENSIONS=2)
+        rows = [{"index": 1, "embedding": [3, 4]}, {"index": 0, "embedding": [1, 2]}]
+
+        def call(path, body):
+            calls.append((path, body, waiting[0]))
+            return {"data": rows}
+
+        host = object.__new__(module.Host)
+        host._embed = types.SimpleNamespace(_call=call)
+        self.assertEqual(host.embed_questions(["kite", "sail"]), [[1.0, 2.0], [3.0, 4.0]])
+        sent = {"model": "made-up", "input": ["search_query: kite", "search_query: sail"]}
+        self.assertEqual(calls, [("/v1/embeddings", sent, 1)])  # documents wait meanwhile
+        self.assertEqual(host.embed_memories(["kite", "sail"]), [[1.0, 2.0], [3.0, 4.0]])
+        self.assertEqual(calls[1][1]["input"], ["search_document: kite", "search_document: sail"])
+        rows.pop()
+        with self.assertRaises(ValueError):
+            host.embed_questions(["kite", "sail"])
+        self.assertEqual(waiting, [0])
 
     def test_memory_history_never_returns_a_revoked_version(self):
         path = pathlib.Path(__file__).parents[1] / "gateway/files/lifeos/platform/brain_host.py"

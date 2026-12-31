@@ -24,7 +24,7 @@ def load():
         "_commitment_answer",
         "_with_overdue_signal",
     }
-    values = {"LABELS", "NOTE", "_NAME", "_OWES", "_STEP_OWNER", "_NOBODY", "PARTY_NOTE"}
+    values = {"LABELS", "DIRECTIONS", "LISTS", "NOTE", "_NAME", "_OWES", "_STEP_OWNER", "_NOBODY", "PARTY_NOTE"}
     body = [
         node
         for node in tree.body
@@ -82,7 +82,7 @@ class CommitmentView(unittest.TestCase):
             datetime(2026, 12, 31, tzinfo=timezone.utc),
         )
         jira = source(
-            "Jira", owed_by_jim=[{"key": "JFM-1", "text": "sample", "due": "2026-12-30", "kind": "ticket"}]
+            "Jira", own_work=[{"key": "JFM-1", "text": "sample", "due": "2026-12-30", "kind": "ticket"}]
         )
         todoist = source(
             "Todoist", owed_by_jim=[{"task_id": "task-0", "text": "sample", "due": None}], owed_to_jim=[]
@@ -97,7 +97,7 @@ class CommitmentView(unittest.TestCase):
         old = answer["followup"]["owed_by_jim"]["items"][0]
         self.assertTrue({"id", "next_move", "checkpoint_due"} <= set(old))
         self.assertEqual(answer["todoist"]["owed_by_jim"]["items"][0]["text"], "sample")
-        self.assertEqual(answer["jira"]["owed_by_jim"]["items"][0]["text"], "sample")
+        self.assertEqual(answer["jira"]["own_work"]["items"][0]["text"], "sample")
         self.assertEqual(old["date_basis"], "unknown")
         self.assertEqual(answer["overdue"]["items"][0]["kind"], "ticket")
 
@@ -222,10 +222,10 @@ class CommitmentView(unittest.TestCase):
         tasks = JIM._todoist({"todoist": lambda: {"tasks": rows}}, now)
         followup = JIM._followup({"followup": lambda: {"threads": threads}}, now)
         ticket = {"key": "JFM-1", "text": "Send the plan to Pat", "party": {"name": "unknown", "basis": "unknown"}}
-        merged = JIM._commitment_answer(tasks, followup, source("Jira", owed_by_jim=[ticket]), TODAY)["merged"]
+        merged = JIM._commitment_answer(tasks, followup, source("Jira", own_work=[ticket]), TODAY)["merged"]
         party = {
             item.get("task_id") or item.get("key") or item.get("thread_id"): (item["party"]["name"], item["party"]["basis"])
-            for direction in ("owed_by_jim", "owed_to_jim")
+            for direction in ("owed_by_jim", "owed_to_jim", "own_work")
             for item in merged[direction]["items"]
         }
         unknown = ("unknown", "unknown")
@@ -234,8 +234,20 @@ class CommitmentView(unittest.TestCase):
             "th2": ("Pat", "guess"), "th3": ("Pat", "guess"),
             **dict.fromkeys(("t3", "t4", "t5", "t6", "t7", "JFM-1"), unknown),
         })  # fmt: skip
-        self.assertEqual(merged["owed_by_jim"]["party_basis"], {"source": 1, "guess": 1, "unknown": 5})
+        self.assertEqual(merged["owed_by_jim"]["party_basis"], {"source": 1, "guess": 1, "unknown": 4})
         self.assertIn("ticket", merged["party_note"])
+
+    def test_a_ticket_is_own_work_until_a_source_says_who_is_owed_and_is_shown_once(self):
+        ticket = lambda n: {"key": f"JFM-{n}", "text": "sample", "due": "2026-12-30", "source": ["Jira"]}
+        thread = lambda n, name, basis: {
+            "thread_id": f"th{n}", "due": None, "kind": "promise", "source": ["Followup threads"],
+            "source_refs": [f"https://jira.example/browse/JFM-{n}"], "party": {"name": name, "basis": basis},
+        }  # fmt: skip
+        threads = source("Followup", owed_by_jim=[thread(2, "Pat", "source"), thread(3, "Pat", "guess")], owed_to_jim=[thread(4, "unknown", "unknown")])
+        answer = JIM._commitment_answer(source("Todoist", owed_by_jim=[], owed_to_jim=[]), threads, source("Jira", own_work=[ticket(n) for n in (1, 2, 3, 4)]), TODAY)
+        keys = {name: [i.get("key") for i in answer["merged"][name]["items"]] for name in ("owed_by_jim", "owed_to_jim", "own_work")}
+        self.assertEqual(keys, {"owed_by_jim": ["JFM-2"], "owed_to_jim": ["JFM-4"], "own_work": ["JFM-1", "JFM-3"]})
+        self.assertEqual((answer["overdue"]["count"], [i["key"] for i in answer["overdue"]["items"]]), (4, ["JFM-2", "JFM-4", "JFM-1"]))
 
     def test_overdue_also_reaches_signals(self):
         overdue = {"count": 1, "items": [{"kind": "task", "due": "2026-12-30"}]}

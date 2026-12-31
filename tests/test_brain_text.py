@@ -13,7 +13,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
-from brain import load, text
+from brain import load, server, text
 from brain.contract import SOURCES_TITLE, Refused
 
 LIST, TABLE, GUIDE, OLD, KID, BELOW, DB, ROW, MAP = (str(n) * 32 for n in range(1, 10))
@@ -174,6 +174,10 @@ class Text(unittest.TestCase):
         self.assertEqual(text.failed_rows(self.host, "pat", got), {"failed_rows": [guide], "failed_total": 1})
         self.assertEqual(text.failed_rows(self.host, "bea", got), {"failed_rows": [guide, drive], "failed_total": 2})
         self.assertEqual(text.failed_rows(self.host, "all", got), {"failed_rows": [guide, drive, unknown], "failed_total": 3})
+        for said, shown in (("scan_no_text", "scan_no_text"), ("kite file", "drive")):  # only a known word goes out
+            self.host.drive.side_effect.detail = {"file": said}
+            with mock.patch("brain.sources.SOURCES_MARK", MARK), mock.patch.object(load, "workspaces", rule, create=True):
+                self.assertIn((3, shown, "Bytalos"), text.index(self.host)["could_not_read"])
         many = text.failed_rows(self.host, "pat", {"could_not_read": [(n, "notion", "Personal") for n in range(30)]})
         self.assertEqual((len(many["failed_rows"]), many["failed_total"]), (20, 30))
 
@@ -186,6 +190,24 @@ class Text(unittest.TestCase):
         self.assertEqual((got["status"], got["could_not_read"]), ("partial", ["memory"]))
         with self.assertRaises(Refused):
             text.brain_search(self.host, "pat", "kite", workspace="TGP")
+
+    def served(self, **args):
+        return server.run("brain_search", {"_client": "pat", "question": "kite", **args}, {"host": self.host})
+
+    def test_what_was_found_and_left_out_is_named(self):
+        self.host.memory = lambda caller, question: []
+        every = self.served(limit=20)
+        self.assertNotIn("found_but_left_out", every["check"])
+        with mock.patch.object(text, "_turns", side_effect=lambda own, rest: sorted(own + rest, key=lambda p: p["score"])):
+            got = self.served(limit=1)  # the weakest is shown, so each other one is as near
+        left, shown = got["check"]["found_but_left_out"], got["passages"][0]["ref"]
+        self.assertTrue(left["count"] == len(left["first"]) >= 1)
+        self.assertLessEqual({x["ref"] for x in left["first"]}, {p["ref"] for p in every["passages"]})
+        self.assertTrue(all(x["name"] and x["date"] != "unknown" for x in left["first"]), shown)
+
+    def test_a_source_that_failed_is_named_in_the_check(self):
+        got = self.served()
+        self.assertEqual((got["status"], got["check"]["could_not_read"]), ("partial", {"count": 1, "first": ["memory"]}))
 
     def test_ten_searches_at_once_each_have_their_live_memories_and_the_model_answers_one_at_a_time(self):
         text._VECTORS.clear()
@@ -206,12 +228,115 @@ class Text(unittest.TestCase):
         for got in found:
             self.assertEqual((got["status"], sum(p["source"] == "memory" for p in got["passages"])), ("ok", 4))
         self.assertEqual(len(asked), 14)
+        batches, held = [], threading.Event()
+
+        def together(texts):  # the first call holds the model until the other nine wait
+            batches.append(len(texts))
+            held.wait(2)
+            return [embed(t, True) for t in texts]
+
+        self.host.embed_questions = together
+        with ThreadPoolExecutor(10) as pool:
+            first = pool.submit(text._meaning, self.host, "kite 0", True, time.monotonic() + 5)
+            while not batches:
+                time.sleep(0.001)
+            rest = [pool.submit(text._meaning, self.host, f"kite {n}", True, time.monotonic() + 5) for n in range(1, 10)]
+            while len(text._ASKING) < 9:
+                time.sleep(0.001)
+            held.set()
+            self.assertEqual([f.result() for f in (first, *rest)], [embed(f"kite {n}", True) for n in range(10)])
+        self.assertEqual(batches, [1, 9])
         live[:] = [{"text": "Kite memory corrected", "source": "memory", "day": "2027-03-02"}]  # one corrected, the rest revoked
         self.assertEqual([p["text"] for p in search(11)["passages"] if p["source"] == "memory"], ["Kite memory corrected"])
+        model = ["one"]
+        self.host.embed_model = lambda: model[0]
         self.host.memories = lambda: [f"Old {n}" for n in range(9)]
         with mock.patch.object(text, "VECTORS", 3):
             text.warm(self.host)
         self.assertEqual(len(text._VECTORS), 3)
+        self.host.memories = lambda: ["Old 1", "Old 2"]  # the third is revoked
+        text.warm(self.host)
+        text._VECTORS.clear()  # a restart: no model call for what is kept, and nothing of the revoked one
+        del asked[:]
+        text.warm(self.host)
+        self.assertEqual((asked, set(text._VECTORS)), ([], {hashlib.sha256(t.encode()).digest() for t in ("Old 1", "Old 2")}))
+        for restart in (True, False):  # another model: its own vectors, after a restart and while it runs
+            model[0] += " more"
+            if restart:
+                text._VECTORS.clear()
+                text._MADE_BY[0] = ""
+            del asked[:]
+            text.warm(self.host)
+            self.assertEqual(asked, ["Old 1", "Old 2"])
+        self.host.memories = mock.Mock(side_effect=OSError)
+        with self.assertRaises(OSError):
+            text.warm(self.host)
+        with sqlite3.connect(f"{self.host.folder}/text.sqlite") as db:  # a list that failed deletes nothing
+            self.assertEqual(db.execute("SELECT model, count(*) FROM meant GROUP BY model").fetchall(), [(model[0], 2)])
+
+    def test_kept_vectors_never_pass_their_limit_and_a_pass_that_stops_deletes_nothing_listed(self):
+        text._VECTORS.clear()
+        text._MADE_BY[0] = ""
+        embed, down = self.host.embed, []
+
+        def model(value, query):
+            if value in down:
+                raise OSError
+            return embed(value, query)
+
+        def kept():
+            with sqlite3.connect(f"{self.host.folder}/text.sqlite") as db:
+                return {k for k, in db.execute("SELECT key FROM meant")}
+
+        keys = lambda *names: {hashlib.sha256(n.encode()).digest() for n in names}
+        self.host.embed, self.host.embed_model = model, lambda: "one"
+        with mock.patch.object(text, "VECTORS", 6):
+            self.host.memories = lambda: [f"Old {n}" for n in range(6)]
+            text.warm(self.host)
+            down[:] = [f"New {n}" for n in range(4)]
+            self.host.memories = lambda: ["Fresh", *down, "Old 4", "Old 5"]  # it stops before the two old ones
+            with self.assertRaises(OSError):
+                text.warm(self.host)
+            self.assertEqual((kept(), set(text._VECTORS)), (keys("Fresh", "Old 4", "Old 5"),) * 2)
+            down.clear()
+            self.host.memories = lambda: [f"More {n}" for n in range(5)] + ["Fresh", "Old 4", "Old 5"]  # more than the limit
+            text.warm(self.host)
+            self.assertEqual((len(kept()), len(text._VECTORS)), (6, 6))
+        with mock.patch.object(text, "VECTORS", 2):  # a file above the limit: neither memory nor the file stays so
+            text._VECTORS.clear()
+            self.host.memories = mock.Mock(side_effect=OSError)
+            with self.assertRaises(OSError):
+                text.warm(self.host)
+            self.assertEqual(len(text._VECTORS), 2)
+            self.host.memories = lambda: [f"More {n}" for n in range(5)]
+            text.warm(self.host)
+            self.assertEqual((len(kept()), len(text._VECTORS)), (2, 2))
+
+    def test_ten_cold_searches_with_a_slow_model_have_their_memories_or_name_them(self):
+        embed, scale = self.host.embed, 0.1  # one second is 0.1 here: a call takes 3 of them
+
+        def slow(query):
+            def call(texts):
+                calls.append((query, len(texts)))
+                time.sleep(3 * scale)
+                return [embed(t, query) for t in texts]
+            return call
+
+        self.host.embed_questions, self.host.embed_memories = slow(True), slow(False)
+        self.host.embed = lambda value, query: slow(query)([value])[0]
+        same = [{"text": f"Kite memory {n}", "source": "memory", "day": ""} for n in range(5)]
+        own = lambda caller, question: [{**m, "text": f"{m['text']} of {question} " + "wind " * 60} for m in same]
+        for memories in (lambda caller, question: same, own):
+            text._VECTORS.clear()
+            calls, self.host.memory = [], memories
+            limits = {"TURN": text.TURN * scale, "END": text.END * scale, "CALL": text.CALL * scale}
+            with mock.patch.multiple(text, **limits), ThreadPoolExecutor(10) as pool:
+                found = list(pool.map(lambda n: text.brain_search(self.host, "pat", f"kite {n}", limit=20), range(10)))
+            for got in found:
+                whole = sum(p["source"] == "memory" for p in got["passages"]) == 5
+                self.assertEqual((got["status"], got["could_not_read"]), ("ok", []) if whole else ("partial", ["memory"]))
+                self.assertTrue(whole or memories is own)  # texts of 50 memories do not fit one call: what is missing is named
+            self.assertEqual(sum(n for query, n in calls if query), 10)
 
     def test_a_model_that_hangs_costs_its_own_call_only_and_what_is_missing_is_named(self):
         text._VECTORS.clear()
@@ -312,6 +437,29 @@ class Text(unittest.TestCase):
         self.assertEqual((mine["ws"], "KITE" in mine["text"], "page changed" in mine["text"]), ("Personal", False, True))
         self.host.blocks[GUIDE] = [para("Now for TGP.")]  # since the index pass
         self.assertNotIn("page changed", text.brain_read(self.host, "pat", "recent")["text"])
+
+    def test_recent_reads_the_text_of_a_page_again_only_when_it_was_edited(self):
+        self.change("UPDATE doc SET edited = '2027-03-07' WHERE ref = ?", f"notion:{GUIDE}")
+        notion, edited, paths = self.host.notion, ["2027-03-07T08:00:00.000Z"], []
+
+        def live(path, body=None):
+            paths.append(path)
+            got = notion(path, body)
+            return {**got, "last_edited_time": edited[0]} if path == f"pages/{GUIDE}" else got
+
+        self.host.notion = live
+        at = lambda minute: mock.patch.object(text.time, "time", return_value=1804406400.0 + 60 * minute)  # minutes after 08:00
+
+        def ask(minute):
+            del paths[:]
+            with at(minute):
+                said = text.brain_read(self.host, "pat", "recent")["text"]
+            return "page changed" in said, any(p.startswith("blocks/") for p in paths)
+
+        self.assertEqual([ask(1), ask(1)], [(True, True)] * 2)  # it may still change within the minute Notion gives
+        self.assertEqual([ask(5), ask(6)], [(True, True), (True, False)])
+        self.host.blocks[GUIDE], edited[0] = [para("Now for TGP.")], "2027-03-07T08:07:00.000Z"
+        self.assertEqual([ask(12), ask(13)], [(False, True), (False, False)])
 
     def test_recent_checks_live_entries_in_parallel_and_keeps_other_results(self):
         for ref, day in ((GUIDE, "2027-03-09"), (KID, "2027-03-07")):

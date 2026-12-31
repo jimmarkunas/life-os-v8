@@ -427,6 +427,10 @@ def _row(graph, node, rid, today, room):
     return row
 
 
+def _brief(record):  # of a record that was found and is not shown
+    return {k: record[k] for k in ("id", "name", "source_version") if k in record}
+
+
 def _order(record):  # by date when it has one, then by name
     return next((record[f] for f in DATES[:3] if f in record), "~"), _fold(record.get("name", "~")), record["id"]
 
@@ -624,6 +628,7 @@ def brain_find(host, caller, query):
         tick = _clock()  # the seconds are for the analysis, not for the read before it
         rows = _analyze(graph, ask, today, notes, tick)
         answer = {"status": "ok" if rows else "empty", "total": len(rows), "rows": rows[: ask.get("limit")]}
+        answer["beyond"] = [_brief(r) for r in rows[len(answer["rows"]) :]]
         answer = _finish(host, caller, scope, graph, today, notes, answer)
         tick()
         return answer
@@ -640,6 +645,7 @@ def brain_find(host, caller, query):
     answer = {"status": "ok" if found else "empty", "total": len(found), "rows": []}
     if found and not ask["count"]:
         shown = found[: ask["limit"]]
+        answer["beyond"] = [_brief(r) for r in found[len(shown) :]]
         rooms = [[max(5, SHOWN // len(shown)), 0] for _ in shown]
         answer["rows"] = [_row(graph, ask, r["id"], today, room) for r, room in zip(shown, rooms)]
         for row in (r for r in answer["rows"] if r["id"] in ways):
@@ -717,7 +723,8 @@ def brain_map(host, caller):
         "the rule and its exceptions, the state and date when the source has them. When a link's basis is inferred, say "
         "so and never state it as a fact. A promise can also be an open ticket that someone is waiting on. An open task "
         "is progress on a goal only when it serves the goal's stated focus. For proof, say what he himself did and name "
-        "the source that shows it. If the same record has conflicting source values, show both values with source and date.",
+        "the source that shows it. If the same record has conflicting source values, show both values with source and date. "
+        'Each answer has a "check": name in your answer what it lists.',
         "workspaces": sorted(scope),
         "kinds": {kind: _kind(records, kind) for kind, records in graph.kinds.items()},
         "links": {

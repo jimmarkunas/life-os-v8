@@ -264,6 +264,11 @@ MAX_DEPTH, MAX_ROWS = 5, 100
 #            employer that a reviewed Career Evidence row holds
 # brain_read answer: {"status": "ok", "ref", "source", "ws", "title", "edited", "text" (at most 12,000), "part", "parts",
 #            "children"?: [{"ref", "title", "status"?, "due"?}]}
+# brain_find, brain_search and brain_read also give (context.py):
+# "context": {"version", "claims": [CLAIM], "current_goals", "saturn"}; CLAIM = {"claim", "source", "revision", "date", "basis"
+#            ("confirmed" | "inferred" | "unknown"), "owner" (its workspace), "conflicts", "missing", "why_it_matters"}
+# "check":   what the answer must not pass over; a part with nothing in it is left out: {"found_but_left_out", "sources_disagree",
+#            "inferred_not_confirmed", "could_not_read": {"count", "first": [...]}, "claims_not_listed": int}
 # brain_read opens a notion:, drive: or jira: ref only when it is known: held in a text index, named in the source list (or
 # below a page of it), or the source of a graph record the caller may see. Any other id is UNKNOWN_REF: the same logins can
 # reach pages about health, money and keys, and those must stay closed.
@@ -323,10 +328,12 @@ class Host(Protocol):
     def scope(self, caller: str) -> frozenset: ...  # the caller's workspaces now, from live grants; Refused when none
     def aura(self, statement: str, **params) -> list: ...  # rows as dicts; only STATEMENTS
     def embed(self, text: str, query: bool) -> list: ...  # 768 numbers, made on Oracle; raises when it is down
+    def embed_questions(self, texts: list) -> list: ...  # the vectors of several questions from one model call; optional
+    def embed_model(self) -> str: ...  # names the model now, another name for a changed one; optional, else no vector is kept
     def sections(self) -> str: ...  # path of V7's Notion section file (SQLite; open it read-only); see text.py
     # Notion paths start after /v1, as "/pages/<id>"; events carry Chicago times as "YYYY-MM-DD 09:00 AM", whole days a date only.
     def notion(self, path: str, body: dict | None = None) -> dict: ...  # GET, or POST for search and database query
-    def drive(self, file_id: str) -> dict: ...  # {"title", "edited", "text"}; a sheet comes one row a line, see DRIVE_ROWS
+    def drive(self, file_id: str) -> dict: ...  # {"title", "edited", "text"}; a sheet comes one row a line, see DRIVE_ROWS; an error's detail may say in `file` why there is no text
     def jira(self, path: str, params: dict) -> dict: ...  # GET /rest/api/3/...
     def calendar(self, start: str, end: str) -> list: ...  # [{"title", "start", "end", "where", "people", "ws"}]
     def memory(self, caller: str, what: str) -> list: ...  # [{"text", "source", "day", "id"}], live ones only

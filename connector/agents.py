@@ -83,8 +83,7 @@ VERDICT = re.compile(r"\[verdict ([0-9]+) ([0-9a-f]{12}) (clean|problems|held)\]
 BUILT = re.compile(r"\[built ([0-9]+) ([0-9a-f]{12})[0-9a-f]*\]")
 CLOSED = re.compile(r"\[ticket ([A-Z][A-Z0-9]{1,9}-[0-9]{1,6}) ([A-Za-z][A-Za-z ]{1,30})\]")
 NEXT = re.compile(r"\[next (" + DELIVERED + r"[0-9]{1,6})\]")
-CHECKED_FROM = 41  # LOS8-41 is the first ticket made after Dec 25 2026, 1 PM CT; the Edge Gateway never looks for Jim's approval on an older one
-CLOSED_AS = ("Done", "Cancelled")
+CUTOFF = "2026-12-25T19:00:00+00:00"  # 1 PM CT, as the Edge Gateway's ticket check: it never looks for Jim's approval on a ticket made earlier
 RELEASED = ("Agent Go", "In Progress")  # as the Edge Gateway's own dispatch check
 FRESH = 300  # seconds an answer about Jira counts as read now
 ON_MAC = {"connector/agents.py": "v8_agents.py", "connector/start-agent": "start-agent", "connector/install-connector": "install-connector"}  # -> ~/.lifeos/bin
@@ -1313,14 +1312,21 @@ def under(parent):
 
 def not_ready(key, agent):
     """Why no work may start on this ticket now, or "". Released, nothing open that blocks it, and through the Edge Gateway's own ticket check,
-    which looks for Jim's quoted approval. All read again each time: a yes that was taken back does not count."""
+    which looks for a line with Jim's quoted approval. All read again before every automatic stage, the first one too: a line that was taken out does
+    not count. Nothing here proves that Jim wrote the line, or that the ticket's text is still the one he approved: agents write Jira with his account."""
     if not key.startswith(DELIVERED):
         return f"{key} is not a {DELIVERED[:-1]} ticket"
-    if int(key[len(DELIVERED):]) < CHECKED_FROM:
-        return f"{key} is older than the approval check, so nothing shows that Jim approved it; the coordinator must hand on its next step"
     seen, why = ticket_now(key)
     if why:
         return why
+    if seen.get("type") != "Task":  # the ticket check asks Jim's approval of a task only
+        return f"{key} is a {seen.get('type') or 'ticket of unknown type'}, and nobody checks its approval; the coordinator must hand on its next step"
+    try:  # the date, not the number: a ticket moved here has a new number and its old date
+        made = datetime.datetime.strptime(seen["created"], "%Y-%m-%dT%H:%M:%S.%f%z")
+    except (KeyError, TypeError, ValueError):
+        return f"the creation date of {key} could not be read"
+    if made < datetime.datetime.fromisoformat(CUTOFF):
+        return f"{key} was made before the approval check, so nothing shows that Jim approved it; the coordinator must hand on its next step"
     if seen["status"] not in RELEASED:
         return f"{key} is {seen['status']} in Jira, not released"
     for other in seen["blocked_by"]:
@@ -1330,18 +1336,10 @@ def not_ready(key, agent):
     said, why = edge("agent_dispatch", agent=agent, ticket=key, idempotency_key=f"check-{key}", mode="check", text="Check only.")
     if (said.get("state"), said.get("ticket")) != ("checked", key):
         return f"the ticket check did not pass {key} ({why or 'no clear answer'})"
-    # It also passes a ticket when it could not read Jira's whole list or did not find the ticket there, and it asks no approval of a sub-task.
+    # It also passes a ticket when it could not read Jira's whole list or did not find the ticket there.
     code, why = under(key)
     if code != "ticket_one_owner":
         return f"nothing shows that the approval of {key} was looked at ({why or code})"
-    code, why = under(seen.get("parent"))
-    if code == "ticket_one_owner":
-        return f"{key} is a sub-task, and the ticket check asks no approval of one; the coordinator must hand on its next step"
-    if code != "ticket_no_parent":
-        return f"nothing shows whether {key} is a sub-task ({why or code})"
-    above, why = ticket_now(seen["parent"])  # a closed task gets the same answer as an epic
-    if why or above["status"] in CLOSED_AS:
-        return f"nothing shows whether {key} is a sub-task ({why or seen['parent'] + ' is ' + above['status']})"
     return ""
 
 

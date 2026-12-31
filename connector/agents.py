@@ -1064,6 +1064,17 @@ def closing_marks(said):
     return marks
 
 
+def misplaced_mark(said, task):
+    """The same for a mark that follows the last sentence on its line, as VSC-CX1 wrote it: the turn is over, so the task is too. Else None."""
+    lines = said.rstrip().splitlines()
+    while lines and (not lines[-1].strip() or lines[-1].startswith("Sources:")):
+        lines.pop()
+    found = re.fullmatch(r"(?!\s*>)(.*[.!?][)*`]*)\s+\*{0,2}\[done " + re.escape(task) + r"\]\*{0,2}\.?\s*", lines[-1]) if lines else None
+    if not found or found[1].count("`") % 2 or sum(bool(re.match(r"\s*(`{3,}|~{3,})", line)) for line in lines) % 2:
+        return None
+    return len(lines) - 1, task, "\n".join([*lines[:-1], found[1]]) + "\n\n(Its closing mark was not on a line of its own; the task was ended all the same.)"
+
+
 def hook(kind, event, me):
     """One lifecycle event from the chat itself. -> what to print, usually nothing."""
     session, what = str(event.get("session_id") or ""), event.get("hook_event_name")
@@ -1154,7 +1165,7 @@ def hook(kind, event, me):
             for path, task in records:
                 if task.get("session") != session or task.get("state") not in ("taken", "stopped"):
                     continue
-                mark = next((one for one in marks if one[1] == task["task"]), None)
+                mark = next((one for one in marks if one[1] == task["task"]), None) or misplaced_mark(said, task["task"])
                 if not mark and (task["state"] == "stopped" or not is_open(task)):
                     continue
                 ended = mark
@@ -1444,11 +1455,18 @@ def step(task):
         found = github("list", "--state", "open", "--base", "main", "--search", f"{ticket} in:title")
         if found is None:
             return settle(task, "waiting: GitHub could not be read", waits=True)
-        mine = [pr for pr in found if re.match(ticket + r"(?!\d)", pr["title"]) and pr["headRefName"].startswith(ticket + "/")
-                and marked(BUILT, task["answer"]) == [(str(pr["number"]), pr["headRefOid"][:12])] and not pr["isCrossRepository"] and not pr["isDraft"] and pr["commits"] and committed(pr["commits"][-1]) >= int(task["taken"])]
-        if len(mine) != 1:
-            return settle(task, "stopped: GitHub shows no open pull request of this ticket with one [built] line's revision, committed in this task", tell="stage")
-        return hand(task, dict(flow, pr=mine[0]["number"], head=mine[0]["headRefOid"]), "review", mine[0])
+        built = marked(BUILT, task["answer"])
+        pr = next((pr for pr in found if len(built) == 1 and str(pr["number"]) == built[0][0]), None)
+        if pr is None:
+            return settle(task, f"stopped: GitHub shows no open pull request with {ticket} in its title for this answer's one [built] line", tell="stage")
+        wrong = ("its title does not start with the ticket" if not re.match(ticket + r"(?!\d)", pr["title"]) else
+                 f"a branch name must start with {ticket}/ or {ticket}-" if not re.match(ticket + "[/-]", pr["headRefName"]) else
+                 f"its newest commit is {pr['headRefOid'][:12]}, not {built[0][1]}" if pr["headRefOid"][:12] != built[0][1] else
+                 "it comes from another repository" if pr["isCrossRepository"] else "it is a draft" if pr["isDraft"] else
+                 "its newest commit is older than this task" if not pr["commits"] or committed(pr["commits"][-1]) < int(task["taken"]) else "")
+        if wrong:
+            return settle(task, f"stopped: pull request {pr['number']} on branch {pr['headRefName']} does not count: {wrong}", tell="stage")
+        return hand(task, dict(flow, pr=pr["number"], head=pr["headRefOid"]), "review", pr)
     pr = github("view", str(flow["pr"]))
     if pr is None:
         return settle(task, "waiting: GitHub could not be read", waits=True)

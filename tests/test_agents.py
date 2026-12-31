@@ -100,6 +100,18 @@ class Connector(unittest.TestCase):
         self.assertEqual(agents.reply("task-1")[0], "answered vsc-cx1 task-1\nResult A.")
         self.assertEqual(agents.reply("task-2")[0], "answered vsc-cx1 task-2\nResult B.")
 
+    def test_a_mark_behind_the_last_sentence_ends_the_task_and_says_so(self):
+        self.event("SessionStart")
+        self.send("task-1")
+        agents.take("task-1", "A")
+        for said in ("I will end with [done task-1]", "> It works. [done task-1]", "It works. `So. [done task-1]", "It works. [done task-1]\nNow the tests."):
+            self.event("Stop", last_assistant_message=said)
+            self.assertEqual(agents.read(agents.task_path("task-1"))["state"], "taken", said)
+        self.event("Stop", last_assistant_message="PASS.\nInstalled `v8_agents.py`; see comment 20288. [done task-1]")  # VSC-CX1, Dec 31
+        said = agents.reply("task-1")[0]
+        self.assertTrue(said.startswith("answered vsc-cx1 task-1\nPASS.\nInstalled `v8_agents.py`; see comment 20288.\n"), said)
+        self.assertIn("not on a line of its own", said)
+
     def test_an_old_or_repeated_task_never_runs(self):
         self.event("SessionStart")
         self.send("task-1")
@@ -1036,6 +1048,14 @@ class Connector(unittest.TestCase):
                 self.setUp()
                 self.built(**change)
                 self.assertEqual((self.tasks(), agents.due()), ({}, []))
+
+    def test_a_branch_may_have_a_hyphen_after_its_own_ticket_and_a_stop_names_it(self):
+        self.built(headRefName="LOS8-1-commitment-party")  # as pull request 131
+        self.assertEqual(len(self.tasks()), 1)
+        self.setUp()
+        self.built(headRefName="LOS8-10-other")
+        self.assertEqual(self.tasks(), {})
+        self.says_why("on branch LOS8-10-other", "must start with LOS8-1/ or LOS8-1-")
 
     def test_a_reviewer_is_independent_and_one_that_never_starts_is_replaced(self):
         self.built(commits=[{"committedDate": "2099-01-01T00:00:00Z", "authors": [{"name": "ORCA-CC1"}]}])

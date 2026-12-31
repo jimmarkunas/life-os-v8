@@ -31,6 +31,7 @@ _EVIDENCE = frozenset(("Employer or client", "Role and level", "Industry", "Prog
 # two tables that career.py loads, under the source names V7 gives them, so that both areas hold one and the same record
 CAREER = {"skills": "notion:skills-and-tools", "evidence": "notion:career-evidence"}
 NO_ROUTE = "other / unknown"
+FOLLOWUPS = "followup:personal"  # V7's name for the store, so that both areas hold one and the same promise
 COMMITMENT_TYPES = ("Commitment", "Milestone")  # a dated promise: this ticket type only, never a guess from words
 _NUMBER = (
     r"(?:\d[\d.,]*|(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|forty|fifty"
@@ -47,6 +48,7 @@ _MONEY = (
 _JIRA_REF = re.compile(r"^jira:project ([A-Z][A-Z0-9]+)$")
 _META = ("name", "day", "decided")  # a `meta` row keeps its title, its day and its workspace only
 _SPLIT, _DAY = re.compile(r"[,;/\n]+"), re.compile(r"^20\d\d-\d\d-\d\d$")
+_SUPERSEDED = re.compile(r"\bsuperseded by\b", re.IGNORECASE)
 _SOURCE = re.compile(r"^[a-z]+:[A-Za-z0-9][A-Za-z0-9._/#-]{0,119}$")
 _OWN = re.compile(
     r"own product \(([^)]*)\)", re.IGNORECASE
@@ -122,8 +124,9 @@ def check_link(link, records):
 
 # ------------------------------------------------------------------------------------------------ the rows
 class _Build:
-    def __init__(self, v7, label, day, notes):
+    def __init__(self, v7, label, day, notes, pages=()):
         self.v7, self.label, self.day, self.notes = v7, label, day, notes
+        self.pages = dict(pages)  # {page id: (workspace, title)} of the source list: the only pages a link may name
         self.records, self.links = {}, {}
 
     def node(self, kind, ws, key, **fields):
@@ -210,13 +213,30 @@ def _jira(rows, build, rules=()):
 
 
 def _decisions(rows, build, _rules=()):
-    """TGP when anything of the row names TGP, else Bytalos. A row with a money amount never enters the graph."""
+    """TGP when anything of the row names TGP, else Bytalos. A row with a money amount never enters the graph. Links only
+    where the row itself holds one: to a page of the source list, and to the row that superseded it. None for TGP."""
+    ids = {}
     for r in rows:
         if _MONEY.search(f"{r.get('title')} {r.get('all')}") or not r.get("id"):
             continue
         ws = sources.workspace(None, r.get("title"), r.get("all"), default="Bytalos")
-        build.node("Decision", ws, build.v7.id_key("decision", r["id"]), name=_text(r.get("title")),
-                   decided=_day(r.get("day")), status=_text(r.get("status"), 40))  # fmt: skip
+        ids[r["id"].replace("-", "")] = rid = build.node(
+            "Decision", ws, build.v7.id_key("decision", r["id"]), name=_text(r.get("title")),
+            decided=_day(r.get("day")), status=_text(r.get("status"), 40))  # fmt: skip
+        for page in dict.fromkeys(r.get("cites") or ()) if ws != "TGP" else ():
+            listed, title = build.pages.get(page, (None, None))
+            if listed == ws:  # V8's own copy of the page, under the ref that opens it
+                build.link("DOCUMENTED_IN", rid, build.node("Page", ws, build.v7.id_key("page", page), name=title, source=f"notion:{page}"))
+            else:
+                build.notes["cited_page_not_listed"] += 1
+    for r in rows:
+        old, new = ids.get(str(r.get("id")).replace("-", "")), r.get("superseded_by") or ()
+        if old and new and str(r.get("status")).strip().lower() == "superseded" and not old.startswith("TGP/"):
+            other = ids.get(new[0]) if len(new) == 1 else None  # two rows named: which one replaced it is not said
+            if other and other != old and other.split("/")[0] == old.split("/")[0]:
+                build.link("REPLACES", other, old)
+            else:
+                build.notes["superseded_by_no_row_here"] += 1
 
 
 def _meetings(rows, build, _rules=()):
@@ -249,6 +269,17 @@ def _prop(p):
     if kind == "people":
         return [o.get("name", "") for o in value or ()]
     return (value or {}).get("start", "") if kind == "date" else str(value) if kind in ("number", "url") else ""
+
+
+def _mentions(p):
+    """[(where in the text, page id without dashes)] of the pages a text cell links to; a linked database is none."""
+    out, at = [], 0
+    for part in p.get("rich_text") or ():
+        mention = part.get("mention") or {}
+        if mention.get("type") == "page":
+            out.append((at, mention["page"]["id"].replace("-", "")))
+        at += len(part.get("plain_text", ""))
+    return out
 
 
 def _words(value):
@@ -308,7 +339,8 @@ def _database(readers, source_id):
     for page in _pages(readers, source_id):
         props = {n: _prop(p) for n, p in page["properties"].items()}
         title = next((props[n] for n, p in page["properties"].items() if p.get("type") == "title"), "")
-        out.append({"id": page["id"], "props": props, "title": title})
+        mentions = {n: _mentions(p) for n, p in page["properties"].items()}
+        out.append({"id": page["id"], "props": props, "title": title, "mentions": mentions})
     return out
 
 
@@ -367,7 +399,10 @@ def _read(name, ref, readers):
                      markets=p.get("Markets", ""))  # fmt: skip
         elif name == "decisions":
             r.update(day=p.get("Decision Date", ""), category=p.get("Category", ""), status=p.get("Status", ""),
-                     text=" ".join(flat(p.get(c, "")) for c in ("Decision", "Rationale", "Implications")))  # fmt: skip
+                     text=" ".join(flat(p.get(c, "")) for c in ("Decision", "Rationale", "Implications")),
+                     cites=[i for _, i in r["mentions"].get("Evidence / Links", ())])  # fmt: skip
+            said = [(_SUPERSEDED.search(flat(p[c])), found) for c, found in r["mentions"].items() if found]
+            r["superseded_by"] = sorted({i for at, found in said if at for where, i in found if where >= at.end()})
         else:
             r.update(
                 day=p.get("Meeting date", ""), ws=p.get("Filed to") or p.get("File as", ""), status=p.get("Status", "")
@@ -401,6 +436,8 @@ def _collect(readers, v7, day, listing, extra=None):
     table, rules = listing
     notes, done, failed = Counter(), {}, {}
     uses = {r["ref"].strip("` "): r["use"].strip().lower() for r in table}
+    pages = {ref.split(":", 1)[1].replace("-", ""): (r["workspace"].strip(), _text(r["what"]))
+             for r in table if (ref := r["ref"].strip("` ")).startswith("notion:") and uses[ref] in ("load", "text")}  # fmt: skip
     for ref, use in uses.items():
         if not ref.startswith(("jira:", "notiondb:")) or use not in ("load", "meta"):
             continue
@@ -412,7 +449,7 @@ def _collect(readers, v7, day, listing, extra=None):
                 continue
             if name in CAREER:
                 continue  # career.py reads it
-            build = _Build(v7, label, day, notes)
+            build = _Build(v7, label, day, notes, pages)
             BUILDERS[name](_read(name, ref, readers), build, rules)
             records, links = _checked(build.records, notes), build.links
             if use == "meta":  # title, day and workspace only
@@ -454,6 +491,8 @@ def _merge(done, held=None, notes=None):
     records, links, fresh = dict((held or ({}, {}))[0]), dict((held or ({}, {}))[1]), set()
     for recs, lks in done.values():
         for rid, rec in recs.items():
+            if rid in records and set(rec) <= set(_COMMON):
+                continue  # the bare end of a link (commitments.py): it never takes the place or the source of a full row
             if rid not in fresh and "claimed" in records.get(rid, {}) and "claimed" not in rec:
                 continue  # his skills table could not be read: another source of the same skill does not undo his claim
             records[rid] = {**records[rid], **rec} if rid in fresh else rec
@@ -513,13 +552,14 @@ def load(driver, collected, v7):
     holds is hidden. -> counts: records, links, written, hidden, held, failed, notes."""
     done, failed, notes, uses = collected
     have_nodes, have_links = _area(driver, v7)
-    now = Counter(n["source"] for n in have_nodes.values() if not n.get("suppressed"))
+    # a page is no source's own row: it is the end of a decision's link, and stays as long as that link does
+    now = Counter(n["source"] for n in have_nodes.values() if not n.get("suppressed") and n["kind"] != "Page")
     keep = set(failed)
     career = lambda label: label.startswith(("notion:", "drive:"))
     broken = any(career(ref) for ref in failed)  # pages below a page that failed are not known, so nothing of career is hidden
     for label, was in now.items():
         if label in done:
-            if len(done[label][0]) * 2 < was:
+            if len(done[label][0]) * 2 < was and label != FOLLOWUPS:  # promises may all be kept in one day
                 failed[label] = "EMPTY_SOURCE"
                 keep.add(label)
         elif label not in keep and career(label) and uses.get(label, "load") == "load":
@@ -529,11 +569,15 @@ def load(driver, collected, v7):
             elif broken:
                 keep.add(label)
                 notes["career_not_tried"] += 1
+    held_links = {i: e for i, e in have_links.items()
+                  if (e["source"] in keep or (broken and career(e["source"]))) and not e.get("suppressed")}  # fmt: skip
+    out = {ref.replace("-", "") for ref, use in uses.items() if use == "out"}
+    cited = {e["dst"] for e in held_links.values() if e["type"] == "DOCUMENTED_IN"}
     held = (
-        {i: n for i, n in have_nodes.items() if n["source"] in keep and not n.get("suppressed")},
-        {i: e for i, e in have_links.items()
-         if (e["source"] in keep or (broken and career(e["source"]))) and not e.get("suppressed")},
-    )
+        {i: n for i, n in have_nodes.items() if not n.get("suppressed")
+         and (n["source"] in keep or (i in cited and n["kind"] == "Page" and n["source"] not in out))},
+        held_links,
+    )  # fmt: skip
     records, links = _merge(done, held, notes)
     want_nodes = {i: {**n, "suppressed": False} for i, n in records.items()}
     want_links = {i: {**e, "suppressed": False} for i, e in links.items()}
@@ -594,15 +638,33 @@ def _people(collected, readers, table, driver, v7):
         failed[people.SOURCE] = "SOURCE_UNAVAILABLE"
 
 
+def _commitments(collected, table, driver, v7, day):
+    """Who owes whom, from the follow-up store: one more source, switched by its row in the source list. A failure of any
+    kind keeps the rows last loaded for it."""
+    from brain import commitments
+
+    done, failed, notes, _ = collected
+    if not commitments.listed(table):
+        return
+    try:
+        build = _Build(v7, FOLLOWUPS, day, notes)
+        commitments.build(build, driver)
+        done[FOLLOWUPS] = (_checked(build.records, notes), build.links)
+    except (Exception, SystemExit) as error:  # noqa: BLE001 - V7's login loader ends with SystemExit
+        notes["followups:" + commitments.reason(error)] += 1
+        failed[FOLLOWUPS] = "SOURCE_UNAVAILABLE"
+
+
 def refresh(readers, career, login=None, day=None, v7=None):
     """The refresh job's call. Reads the source list once, gives its rows to career.rows(readers, rows) and builds the rows
     of this file; written when `login` = (uri, user, password) is given.
     -> counts per source, kind and workspace, and the load's own counts when written. Nothing else leaves it."""
     v7 = v7 or _v7()
-    listing = sources.read(readers)
-    collected = _collect(readers, v7, day or readers.today(), listing, career.rows(readers, listing[0]))
+    listing, day = sources.read(readers), day or readers.today()
+    collected = _collect(readers, v7, day, listing, career.rows(readers, listing[0]))
     driver = _store(login, v7) if login else None
     _people(collected, readers, listing[0], driver, v7)
+    _commitments(collected, listing[0], driver, v7, day)
     done, failed, notes, _ = collected
     counts = {"sources": {k: [len(r), len(e)] for k, (r, e) in done.items()}}
     if driver:
@@ -612,6 +674,7 @@ def refresh(readers, career, login=None, day=None, v7=None):
     shown = {e["dst"] for e in links.values() if e["type"] == "DEMONSTRATES"}
     counts["claimed skills"] = {"all": len(claimed), "no experience": len(claimed - shown)}
     counts["people"] = {f: sum(f in r for r in records.values() if r["kind"] == "Person") for f in FIELDS["Person"]}
+    counts["links"] = dict(sorted(Counter(f"{e['ws']} {e['type']} {e['basis']}" for e in links.values()).items()))
     for key, name in (("kind", "kinds"), ("ws", "workspaces")):
         counts[name] = {
             k: sum(r[key] == k for r in records.values()) for k in sorted({r[key] for r in records.values()})

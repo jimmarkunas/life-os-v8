@@ -4,6 +4,7 @@ WHO DOES WHAT
   graph.py   brain_map and brain_find          text.py    brain_search and brain_read
   load.py    companies, TGP and Bytalos        career.py  resumes, CVs and matrices
   people.py  job title and connected day, from the LinkedIn export
+  commitments.py  who owes whom, from the follow-up store
   server.py  registers the four tools with the gateway through `Host`
 
 RULES FOR ALL
@@ -14,8 +15,9 @@ RULES FOR ALL
 - Every fact carries `source`, a date and `ws`. What is not known is said, never filled in.
 - Refuse with `Refused(code)`, a fixed word from CODES. Never put a value, name or provider message in an error or a log.
 - Public repository: no real names, titles, ids, addresses or test questions in code, tests, commits or PRs.
-- Standard library only. `brain/` never imports lifeos; the gateway hands it a `Host`. (load.py, career.py and people.py run in
-  the refresh job on Oracle, where the lifeos package is installed; only those may import it, inside functions.)
+- Standard library only. `brain/` never imports lifeos; the gateway hands it a `Host`. (load.py, career.py, people.py
+  and commitments.py run in the refresh job on Oracle, where the lifeos package is installed; only those may import it,
+  inside functions.)
 """
 
 from __future__ import annotations
@@ -160,7 +162,8 @@ LOOKUP_READERS = ("claude",)
 
 # ---------------------------------------------------------------------------------------------- the source list
 # What V8 indexes and loads besides V7's sources is ONE Notion table Jim can edit. Columns: Ref, What, Workspace, Use.
-# Ref: notion:<page id> (with the pages below it), notiondb:<data source id> (its rows), drive:<file id>, jira:project <KEY>.
+# Ref: notion:<page id> (with the pages below it), notiondb:<data source id> (its rows), drive:<file id>, jira:project <KEY>,
+# followup:personal (always "meta": commitments.py takes who owes whom from it, and no words).
 # Use: "load" (into the graph and the text index), "text" (index only), "meta" (title, date and people only), "people" (the
 # LinkedIn export: people.py takes two facts from it and no tool opens it), "out" (never read, and removed when it was held). Below the table are rules for single sources; follow them. It is found by its title below
 # the V8 master page and proven by its mark: the first 16 characters of the sha256 of its id without dashes.

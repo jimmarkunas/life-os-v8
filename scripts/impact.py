@@ -3,10 +3,10 @@
   python3 scripts/impact.py <repository folder> <file> [<file> ...]
 
 Change or check now: the files that import it, the files that run or ship it (workflows, deploy files, release lists; also
-by a stage name, `python -m runner stage`), the JSON lists that hold an operation it defines, and the module its functions are
-handed to. For a workflow: what it runs, the config.txt beside that, and the JSON lists that hold it. At most 10, files named together on the command line
-first. Tests to run: at most 5, tests that import it directly first. Each line gives its reason; each list says how many more
-were left out. A registry or a document is never named because it mentions a Python file, and a test is never named for a long
+by a stage name, `python -m runner stage`), the JSON lists that hold an operation it defines or three names of another of its
+tables, and the module its functions are handed to. For a workflow: what it runs, the config.txt beside that, and the JSON lists
+that hold it. Every such file is listed, files named together on the command line first. Tests to run: at most 5, tests that
+import it directly first, and how many more were left out. Each line gives its reason. A registry or a document is never named because it mentions a Python file, and a test is never named for a long
 chain of imports before the near ones. A link that leads out of the folder is not read."""
 
 import argparse
@@ -15,7 +15,7 @@ import pathlib
 import re
 import sys
 
-FIRST_MAX, TESTS_MAX = 10, 5
+TESTS_MAX = 5
 NOT_SEEN = "files found only by a pattern at run time (glob), names built at run time, stages started from inside Python"
 SKIP = {".git", ".claude", ".worktrees", "node_modules", "venv", ".venv", "__pycache__", "site-packages", "build", "dist", ".tox"}
 SHIP_DIRS = (".github/", "deploy/", "gateway/")  # where a file is run or shipped from
@@ -152,18 +152,21 @@ class Repo:
         return out
 
     def listed(self, target):
-        """JSON files that hold an operation of the target's `OPS` table, or the workflow itself."""
-        names = []
+        """JSON files that hold an operation of the target's `OPS` table, three names of another of its tables, or the workflow itself."""
+        tables = []  # (names, how many of them a file must hold)
         for node in (getattr(self.tree(target), "body", ()) if target.endswith(".py") else ()):
-            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "OPS" for t in node.targets):
-                names = [k.value for k in getattr(node.value, "keys", ()) if isinstance(k, ast.Constant)]
+            if isinstance(node, ast.Assign):
+                ids = [t.id for t in node.targets if isinstance(t, ast.Name) and t.id.isupper()]
+                names = {str(k.value) for k in getattr(node.value, "keys", ()) if isinstance(k, ast.Constant)}
+                if ids:
+                    tables.append(([n for n in names if len(n) >= 8], 1 if "OPS" in ids else 3))
         if target.startswith(SHIP_DIRS) and target.endswith((".yml", ".yaml")):
-            names = [target.rsplit("/", 1)[-1]]
+            tables = [([target.rsplit("/", 1)[-1]], 1)]
         found = []
         for f in self.files:
             if f.endswith(".json") and not f.startswith("tests/"):
                 text = _read(self.root, f)
-                if any(len(str(n)) >= 8 and re.search(f'"{re.escape(n)}(?:"|::)', text) for n in names):
+                if any(sum(bool(re.search(f'"{re.escape(n)}(?:"|::)', text)) for n in names) >= least for names, least in tables):
                     found.append(f)
         return found
 
@@ -211,7 +214,7 @@ class Repo:
 
 
 def impact(root, targets):
-    """-> {first: [(file, reason)], tests: [(file, reason)], first_left, tests_left}."""
+    """-> {first: [(file, reason)], tests: [(file, reason)], tests_left}."""
     repo = Repo(pathlib.Path(root).resolve())
     targets = [t for t in dict.fromkeys(targets)]
     missing = [t for t in targets if t not in set(repo.files)]
@@ -271,8 +274,7 @@ def impact(root, targets):
                 tests[f] = ((1, 1, -len(via)), "imports " + via[0].rsplit("/", 1)[-1] + ", which uses a changed file")
     ordered = sorted(tests.items(), key=lambda kv: (kv[1][0], kv[0]))
     return {
-        "first": [(f, v[1]) for f, v in shown[:FIRST_MAX]],
-        "first_left": max(0, len(shown) - FIRST_MAX),
+        "first": [(f, v[1]) for f, v in shown],
         "tests": [(f, v[1]) for f, v in ordered[:TESTS_MAX]],
         "tests_left": max(0, len(ordered) - TESTS_MAX),
     }
@@ -284,14 +286,14 @@ def main(argv=None):
     ap.add_argument("files", nargs="+", help="file paths relative to the folder")
     args = ap.parse_args(argv)
     out = impact(args.root, args.files)
-    for title, key, left in (("change or check now", "first", "first_left"), ("tests to run", "tests", "tests_left")):
+    for title, key in (("change or check now", "first"), ("tests to run", "tests")):
         print(f"{title}:")
         for f, why in out[key]:
             print(f"  {f}: {why}")
         if not out[key]:
             print("  none")
-        if out[left]:
-            print(f"  ... {out[left]} more left out")
+        if key == "tests" and out["tests_left"]:
+            print(f"  ... {out['tests_left']} more left out")
     print("Not seen: " + NOT_SEEN)
     return 0
 

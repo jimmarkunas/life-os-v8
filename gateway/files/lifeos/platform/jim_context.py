@@ -50,6 +50,7 @@ TITLE_CHARS = 120
 OWED_LIMIT = 15  # dated items of one list, nearest or most overdue first
 JIRA_OWED_SHOWN = 30  # dated Jira tickets shown, nearest or most overdue first
 JIRA_OWED_READ = 100  # one page of Jira
+MERGED_OWED_SHOWN = 100
 QUARTER_TITLE = re.compile(r"^Q([1-4]) (20[0-9]{2})\b")
 LABELS = {"owed-by-jim": "owed_by_jim", "owed-to-jim": "owed_to_jim"}
 MACHINE_PAGE = "Jim Astro Data (Machine)"
@@ -525,6 +526,7 @@ def _todoist(state, now):
                         "party": {"name": "unknown", "basis": "unknown"},
                         "due": due_date,
                         "date_basis": "source" if due_date else "unknown",
+                        "kind": "task",
                         "source": ["Todoist"],
                         "source_refs": [],
                     }
@@ -536,7 +538,7 @@ def _todoist(state, now):
         "truncated": bool(got.get("truncated")) or any(len(items) > OWED_LIMIT for items in out.values()),
         "left_out": held,
         **{
-            name: {"count": len(items), "items": sorted(items, key=lambda i: i["due"] or "9999")[:OWED_LIMIT]}
+            name: {"count": len(items), "items": sorted(items, key=lambda i: i["due"] or "9999")}
             for name, items in out.items()
         },
     }
@@ -553,11 +555,16 @@ def _followup(state, now):
     except Exception:  # noqa: BLE001
         return _unknown(source)
     out = {"status": "ok", "source": source, "freshness_ct": got.get("freshness_ct"), "fetched_ct": _ct(now)}
+    out["truncated"] = bool(got.get("truncated")) or any(
+        sum(t.get("direction") == direction for t in threads) > LIMIT
+        for direction in ("owed_by_jim", "owed_to_jim")
+    )
     for direction in ("owed_by_jim", "owed_to_jim"):
         found = [t for t in threads if t.get("direction") == direction]
         out[direction] = {
             "count": len(found),
-            "items": [_followup_item(t) for t in found[:LIMIT]],
+            "items": [_followup_item(t) for t in found],
+            "truncated": bool(got.get("truncated")) or len(found) > LIMIT,
         }
     return out
 
@@ -569,7 +576,10 @@ def _followup_item(thread):
         "next_move": thread["next_move"],
         "party": _thread_party(thread),
         "due": due,
-        "date_basis": (thread.get("date_basis") or "source") if due else "unknown",
+        "date_basis": (thread.get("date_basis") or "unknown") if due else "unknown",
+        "kind": "promise",
+        "id": thread["id"],
+        "checkpoint_due": due,
         "source": ["Followup threads"],
         "source_refs": list(thread.get("source_refs") or []),
     }
@@ -593,9 +603,16 @@ def _source_has_id(source_refs, ident):
         if not isinstance(ref, str):
             continue
         parts = urlsplit(unquote(ref))
-        if token in parts.path.strip("/").split("/") or token in parts.fragment.split("/"):
+        last_path_segment = parts.path.strip("/").split("/")[-1]
+        if last_path_segment == token or last_path_segment.endswith(f"-{token}"):
             return True
-        if any(value == token and re.search(r"(?:id|key)$", name, re.I) for name, value in parse_qsl(parts.query)):
+        id_fields = {
+            "id", "task_id", "taskid", "key", "issue_key", "issuekey", "ticket_key", "ticketkey", "selectedissue"
+        }
+        if any(
+            value == token and name.casefold().replace("-", "_") in id_fields
+            for name, value in parse_qsl(parts.query)
+        ):
             return True
     return False
 
@@ -627,6 +644,7 @@ def _commitments(todoist, followup, jira, today):
         item["date_basis"] = item.get("date_basis") or ("source" if item.get("due") else "unknown")
         item["source"] = list(item.get("source") or [])
         item["source_refs"] = list(item.get("source_refs") or [])
+        item["kind"] = "ticket" if id_field == "key" else "task"
         ident = item.get(id_field)
         for thread_index, thread in enumerate(((followup or {}).get(direction) or {}).get("items") or []):
             if _source_has_id(thread.get("source_refs"), ident):
@@ -634,6 +652,10 @@ def _commitments(todoist, followup, jira, today):
                 item["source"] = list(dict.fromkeys(item["source"] + list(thread.get("source") or [])))
                 item["source_refs"] = list(dict.fromkeys(item["source_refs"] + list(thread.get("source_refs") or [])))
                 item["thread_id"] = thread.get("thread_id")
+                item["checkpoint_due"] = thread.get("due")
+                if not item.get("due") and thread.get("due"):
+                    item["due"] = thread["due"]
+                    item["date_basis"] = thread.get("date_basis") or "unknown"
                 item["next_move"] = thread.get("next_move")
                 matched_threads.add((direction, thread_index))
                 break
@@ -664,6 +686,7 @@ def _commitments(todoist, followup, jira, today):
                 overdue_items.append(
                     {
                         "direction": direction,
+                        "kind": item.get("kind") or "promise",
                         "due": due,
                         "source": item.get("source") or [],
                         "task_id": item.get("task_id"),
@@ -671,12 +694,65 @@ def _commitments(todoist, followup, jira, today):
                         "thread_id": item.get("thread_id"),
                     }
                 )
-    overdue_items.sort(key=lambda item: (str(item["due"]), str(item.get("task_id") or item.get("key") or item.get("thread_id") or "")))
+    overdue_items.sort(
+        key=lambda item: (
+            str(item["due"]),
+            str(item.get("task_id") or item.get("key") or item.get("thread_id") or ""),
+        )
+    )
     return {
         "source_status": source_status,
         **{direction: {"count": len(items), "items": items} for direction, items in by_direction.items()},
         "overdue": {"count": len(overdue_items), "items": overdue_items[:LIMIT]},
     }
+
+
+def _visible_source(part, limit):
+    """Keep full counts and legacy source fields while limiting only displayed items."""
+    if not isinstance(part, dict):
+        return part
+    result = dict(part)
+    cut = False
+    for direction in ("owed_by_jim", "owed_to_jim"):
+        group = part.get(direction)
+        if not isinstance(group, dict):
+            continue
+        items = list(group.get("items") or [])
+        cut = cut or len(items) > limit or bool(group.get("truncated"))
+        result[direction] = {**group, "items": items[:limit]}
+    result["truncated"] = bool(part.get("truncated")) or cut
+    return result
+
+
+def _commitment_answer(todoist, followup, jira, today):
+    merged = _commitments(todoist, followup, jira, today)
+    result = {
+        "todoist": _visible_source(todoist, OWED_LIMIT),
+        "followup": _visible_source(followup, LIMIT),
+        "merged": {
+            **{
+                direction: {
+                    **group,
+                    "items": group["items"][:MERGED_OWED_SHOWN],
+                    "truncated": len(group["items"]) > MERGED_OWED_SHOWN
+                    or any(status.get("truncated") for status in merged["source_status"].values()),
+                }
+                for direction, group in merged.items()
+                if direction in ("owed_by_jim", "owed_to_jim")
+            },
+            "source_status": merged["source_status"],
+        },
+        "overdue": merged["overdue"],
+    }
+    if jira is not None:
+        result["jira"] = _visible_source(jira, JIRA_OWED_SHOWN)
+    return result
+
+
+def _with_overdue_signal(signals, overdue):
+    if isinstance(signals, dict):
+        return {**signals, "overdue": overdue}
+    return signals
 
 
 def _jira_owed(state, now):
@@ -699,6 +775,7 @@ def _jira_owed(state, now):
             "party": {"name": "unknown", "basis": "unknown"},
             "due": row["due"],
             "date_basis": "source",
+            "kind": "ticket",
             "source": ["Jira"],
             "source_refs": [],
         }
@@ -711,7 +788,11 @@ def _jira_owed(state, now):
         "fetched_ct": _ct(now),
         "truncated": len(items) > JIRA_OWED_SHOWN or len(rows) >= JIRA_OWED_READ,
         "left_out": len(dated) - len(items) + max(0, len(items) - JIRA_OWED_SHOWN),
-        "owed_by_jim": {"count": len(items), "items": items[:JIRA_OWED_SHOWN]},
+        "owed_by_jim": {
+            "count": len(items),
+            "items": items,
+            "truncated": len(items) > JIRA_OWED_SHOWN or len(rows) >= JIRA_OWED_READ,
+        },
     }
 
 
@@ -768,14 +849,16 @@ def run(op, args, state):
     if signals:
         started = time.monotonic()
         listed_tickets = list(got["projects"].get("projects") or [])
-        jira_owed = got.get("jira_owed") or {}
+        jira_owed = _visible_source(got.get("jira_owed"), JIRA_OWED_SHOWN) or {}
         listed_tickets.extend((jira_owed.get("owed_by_jim") or {}).get("items") or [])
         got["signals"] = signals(args["_client"], now.astimezone(CT).date(), listed_tickets)
         timing["signals"] = round(time.monotonic() - started, 2)
     vision, text = got["goals"]
-    commitments = _commitments(
+    commitments = _commitment_answer(
         got["todoist"], got["followup"], got.get("jira_owed"), now.astimezone(CT).date()
     )
+    if isinstance(got.get("signals"), dict):
+        got["signals"] = _with_overdue_signal(got["signals"], commitments["overdue"])
     return {
         "goals": vision,
         "location": _location(now, text, got["pointers"]),

@@ -11,14 +11,76 @@ from unittest import mock
 PATH = pathlib.Path(__file__).parents[1] / "gateway/files/lifeos/platform/jira/jira_ticket.py"
 
 
+def load():
+    names = ("lifeos", "lifeos.platform", "lifeos.platform.jira")
+    spec = importlib.util.spec_from_file_location("made_up_ticket", PATH)
+    ticket = importlib.util.module_from_spec(spec)
+    with mock.patch.dict(sys.modules, {name: mock.MagicMock() for name in names}):
+        spec.loader.exec_module(ticket)
+    return ticket
+
+
+def text(words):
+    return {"type": "text", "text": words}
+
+
+def heading(words, level=2):
+    return {"type": "heading", "attrs": {"level": level}, "content": [text(words)]}
+
+
+def bullets(*lines):
+    return {"type": "bulletList", "content": [{"type": "listItem", "content": [{"type": "paragraph", "content": [text(line)]}]} for line in lines]}
+
+
+def boxes(*lines, state="TODO"):
+    return {"type": "taskList", "content": [{"type": "taskItem", "attrs": {"localId": state, "state": state}, "content": [text(line)]} for line in lines]}
+
+
 class TicketRecord(unittest.TestCase):
+    def test_only_a_caller_that_asks_gets_the_count_and_hash_of_the_lines_and_never_their_words(self):
+        ticket, sent = load(), []
+
+        def ask(*content, **more):
+            fields = {"status": {"name": "Agent Go"}, "description": {"type": "doc", "content": list(content)}}
+
+            def opener(request, timeout):
+                sent.append(request.full_url.partition("?fields=")[2])
+                return io.BytesIO(json.dumps({"key": "LOS8-50", "fields": fields}).encode())
+
+            return ticket.run("jira_ticket", {"ticket": "LOS8-50", **more}, {"read": ticket.reader("https://jira.invalid", "a", "b", opener)})
+
+        listed = (heading("Steps"), boxes("a step"), heading("Done when"), bullets("secret one", "two"), heading("Limits"), bullets("none"))
+        self.assertNotIn("done_when", ask(*listed))
+        got = ask(*listed, done_when="yes")
+        self.assertEqual(sent, [ticket.FIELDS, ticket.FIELDS + ",description"])
+        self.assertEqual((got["done_when"]["count"], {*got["done_when"]}), (2, {"count", "sha256"}))
+        self.assertNotIn("secret", str(got))
+        with self.assertRaises(ticket.TicketError):
+            ask(*listed, done_when="no")
+
+    def test_bullets_and_checkboxes_under_done_when_count_and_steps_do_not(self):
+        def read(*content):
+            return load().done_when({"type": "doc", "content": list(content)})
+
+        done = heading("Done when")
+        one = read(done, boxes("a", "b"))
+        self.assertEqual(one["count"], 2)
+        self.assertEqual(one, read(done, boxes("a", "b", state="DONE")))  # a tick changes no line
+        self.assertEqual(one, read(done, bullets("a", "b"), heading("Next"), bullets("c")))
+        self.assertNotEqual(one["sha256"], read(done, boxes("a", "b, less"))["sha256"])
+        self.assertEqual(read(done, bullets("a"), heading("More", 3), boxes("b"))["count"], 2)  # a lower heading is still under it
+        nested = boxes("a", "b")
+        nested["content"].insert(1, boxes("under a"))
+        self.assertEqual(read(done, nested)["count"], 2)
+        self.assertNotEqual(read(done, nested)["sha256"], one["sha256"])
+        words = {"type": "paragraph", "content": [text("Done when: it works")]}
+        for why, content in {"no_heading": (heading("Steps"), boxes("a"), words), "no_list": (done, words, heading("Steps"), boxes("a")),
+                             "two_headings": (done, bullets("a"), done, bullets("b"))}.items():
+            self.assertEqual(read(*content), {"count": 0, "sha256": None, "why": why})
+        self.assertEqual(load().done_when(None)["why"], "no_heading")
+
     def test_type_and_creation_date_come_with_the_one_read_and_no_text(self):
-        names = ("lifeos", "lifeos.platform", "lifeos.platform.jira")
-        spec = importlib.util.spec_from_file_location("made_up_ticket", PATH)
-        ticket = importlib.util.module_from_spec(spec)
-        with mock.patch.dict(sys.modules, {name: mock.MagicMock() for name in names}):
-            spec.loader.exec_module(ticket)
-        sent = []
+        ticket, sent = load(), []
 
         def read(**fields):
             body = {"key": "LOS8-50", "fields": {"summary": "private words", "description": "more", "status": {"name": "Agent Go"}, **fields}}

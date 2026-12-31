@@ -355,6 +355,20 @@ class LoadTest(unittest.TestCase):
         records, _ = load._merge({"jira:project LOS8": ({rid: fresh}, {})}, ({rid: old}, {}))
         self.assertEqual(records[rid], fresh)
 
+    def test_same_source_held_replacement_is_independent_of_two_source_order(self):
+        rid = "Personal/Task:fixture"
+        held = {"kind": "Task", "ws": "Personal", "key": "fixture", "source": "jira:project LOS8",
+                "source_version": "2026-12-20", "name": "Old title", "status": "Blocked", "due": "2026-12-21"}
+        jira = {"kind": "Task", "ws": "Personal", "key": "fixture", "source": "jira:project LOS8",
+                "source_version": "2026-12-31", "status": "To Do"}
+        todoist = {**jira, "source": "todoist:personal", "source_version": "2026-12-30", "name": "Fresh title",
+                   "status": "Done"}
+        for order in ((todoist, jira), (jira, todoist)):
+            done = {row["source"]: ({rid: row}, {}) for row in order}
+            records, _ = load._merge(done, ({rid: held}, {}))
+            self.assertEqual((records[rid].get("due"), records[rid]["name"]), (None, "Fresh title"))
+            self.assertEqual([conflict["field"] for conflict in records[rid]["conflicts"]], ["status"])
+
     def test_conflicts_are_stored_as_json_strings_read_back_and_removed_when_resolved(self):
         rid = "Personal/Task:fixture"
         jira = {"kind": "Task", "ws": "Personal", "key": "fixture", "source": "jira:project LOS8",

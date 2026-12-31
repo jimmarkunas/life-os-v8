@@ -509,18 +509,23 @@ def _merge(done, held=None, notes=None):
     """Keep held rows when a source failed; merge matching ids by owner/date with the later reader as fallback.
     A link that is not allowed, or has an end that is not here, is left out and counted; it never stops the load."""
     notes = Counter() if notes is None else notes
-    records, links, fresh = dict((held or ({}, {}))[0]), dict((held or ({}, {}))[1]), set()
+    held_records, held_links = (held or ({}, {}))
+    replace_ids = set()
+    for source, (recs, _) in done.items():
+        for rid, rec in recs.items():
+            old = held_records.get(rid)
+            if old and old.get("source") == source and not set(rec) <= set(_COMMON):
+                if not ("claimed" in old and "claimed" not in rec):
+                    replace_ids.add(rid)
+    records = {rid: rec for rid, rec in held_records.items() if rid not in replace_ids}
+    links, fresh = dict(held_links), set()
     for recs, lks in done.values():
         for rid, rec in recs.items():
             if rid in records and set(rec) <= set(_COMMON):
                 continue  # the bare end of a link (commitments.py): it never takes the place or the source of a full row
             if rid not in fresh and "claimed" in records.get(rid, {}) and "claimed" not in rec:
                 continue  # his skills table could not be read: another source of the same skill does not undo his claim
-            previous = records.get(rid)
-            if rid not in fresh and previous and previous.get("source") == rec.get("source"):
-                records[rid] = dict(rec)  # a fresh row replaces its held version, including fields it removed
-            else:
-                records[rid] = merge_versions(previous, rec) if previous else rec
+            records[rid] = merge_versions(records[rid], rec) if rid in records else rec
             fresh.add(rid)
         links.update(lks)
     good = {}

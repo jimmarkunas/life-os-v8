@@ -8,6 +8,7 @@ AREA_V8 is ever written. A link whose end is not a record of the load is dropped
 source list (sources.py) says which Notion tables and which Jira project to read. A source that fails to read keeps the rows
 last loaded for it and is named in the counts; a source the list no longer holds is hidden. The area is never emptied."""
 
+import http.client
 import re
 import types
 from collections import Counter
@@ -603,18 +604,24 @@ def load(driver, collected, v7):
 
 
 def _store(login, v7):
-    """A driver that sends only the fixed statements of the load and the two database totals."""
+    """A driver that sends only the fixed statements of the load and the two database totals. A read whose answer was cut off
+    on its way is asked once more: V7's driver lets that error through. A write is never repeated."""
     from lifeos.platform.graph.graph_aura import HttpDriver
 
     gw = v7.gw
+    reads = frozenset({gw.READ_AREA_NODES, gw.READ_AREA_LINKS, *v7.totals})
 
     class Store(HttpDriver):
         def __init__(self, uri, user, password):
             super().__init__(uri, user, password, read_only=False)
-            self._allowed = frozenset({gw.LOAD_BUMP, gw.READ_AREA_NODES, gw.READ_AREA_LINKS, *v7.totals,
-                                       *gw.NODE_WRITE.values(), *gw.LINK_WRITE.values()})  # fmt: skip
+            self._allowed = reads | {gw.LOAD_BUMP, *gw.NODE_WRITE.values(), *gw.LINK_WRITE.values()}
 
         def _run(self, text, params):
+            try:
+                return super()._run(text, params).data()
+            except http.client.IncompleteRead:
+                if text not in reads:
+                    raise
             return super()._run(text, params).data()
 
     return Store(*login)

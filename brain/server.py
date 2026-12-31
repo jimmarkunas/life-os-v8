@@ -98,7 +98,16 @@ def _run(op, args, state, timed):
                 shown.pop("failure", None)  # it may be about a workspace this caller cannot see
                 if not failed:
                     shown["status"] = "ok"
-            return {**graph.brain_map(host, caller), "text_index": {**shown, **failed}}
+            answer = graph.brain_map(host, caller)
+            try:
+                rows, numbers = text.source_rows(host, caller)
+            except Refused:
+                raise
+            except Exception:  # noqa: BLE001  the map is still true without them
+                rows, numbers = [], {}
+            for row in failed.get("failed_rows", ()):
+                row["row"] = numbers.get(row["row"], "unknown")
+            return {**answer, "sources": rows or "unknown", "text_index": {**shown, **failed}}
         if op == "brain_find":
             return fit({**graph.brain_find(host, caller, given["query"]), "advise": ADVISE_LINE}, "rows")
         if op == "brain_search":

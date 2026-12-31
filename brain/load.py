@@ -9,11 +9,12 @@ source list (sources.py) says which Notion tables and which Jira project to read
 last loaded for it and is named in the counts; a source the list no longer holds is hidden. The area is never emptied."""
 
 import http.client
+import os
 import re
 import types
 from collections import Counter
 
-from brain import sources
+from brain import sources, states
 from brain.contract import AREA_V7, AREA_V8, FIELDS, KINDS, LINKS, WORKSPACES, merge_versions
 
 MAX_RECORDS, MAX_LINKS = 45000, 90000
@@ -440,10 +441,11 @@ def _checked(records, notes):
     return out
 
 
-def _collect(readers, v7, day, listing, extra=None):
+def _collect(readers, v7, day, listing, extra=None, labels=None):
     """-> (done, failed, notes, uses): done {source: (records, links)}, failed {source: code}, notes counts by name, uses
     {ref: use} of the source list. `listing` is sources.read(readers), read once by the caller. `extra` is career.py's
-    (records, links, failed), every row carrying its ref as `source`. A source that builds no rows is failed."""
+    (records, links, failed), every row carrying its ref as `source`. A source that builds no rows is failed.
+    `labels`, when given, is filled with {ref: the source name of its rows} for the tables that career.py reads."""
     table, rules = listing
     notes, done, failed = Counter(), {}, {}
     uses = {r["ref"].strip("` "): r["use"].strip().lower() for r in table}
@@ -459,6 +461,8 @@ def _collect(readers, v7, day, listing, extra=None):
                 failed[label] = "UNKNOWN_REF"
                 continue
             if name in CAREER:
+                if labels is not None:
+                    labels[ref] = CAREER[name]
                 continue  # career.py reads it
             build = _Build(v7, label, day, notes, pages)
             BUILDERS[name](_read(name, ref, readers), build, rules)
@@ -675,17 +679,29 @@ def _commitments(collected, table, driver, v7, day):
 def refresh(readers, career, login=None, day=None, v7=None):
     """The refresh job's call. Reads the source list once, gives its rows to career.rows(readers, rows) and builds the rows
     of this file; written when `login` = (uri, user, password) is given.
-    -> counts per source, kind and workspace, and the load's own counts when written. Nothing else leaves it."""
+    -> counts per source, kind and workspace, and the load's own counts when written. Only the state of each row of the
+    source list leaves it too: when written by the service, for the gateway (states.py)."""
+    from brain import people
+
     v7 = v7 or _v7()
     listing, day = sources.read(readers), day or readers.today()
-    collected = _collect(readers, v7, day, listing, career.rows(readers, listing[0]))
+    labels, tops = {}, {}
+    collected = _collect(readers, v7, day, listing, career.rows(readers, listing[0], tops), labels)
     driver = _store(login, v7) if login else None
     _people(collected, readers, listing[0], driver, v7)
     _commitments(collected, listing[0], driver, v7, day)
-    done, failed, notes, _ = collected
+    done, failed, notes, uses = collected
     counts = {"sources": {k: [len(r), len(e)] for k, (r, e) in done.items()}}
     if driver:
         counts["load"] = load(driver, collected, v7)
+        labels = {ref: people.SOURCE if use == "people" else _label(ref) for ref, use in uses.items()} | labels
+        found = states.of_refresh(uses, done, failed, labels, tops)
+        counts["states"] = dict(Counter(state for state, _ in found.values()))
+        if folder := os.environ.get("STATE_DIRECTORY", "").split(":")[0]:
+            try:
+                states.write(found, folder)
+            except OSError:  # the load itself is done; the gateway then says how old the last result is
+                notes["states_not_written"] += 1
     records, links = _merge(done, None, notes)
     claimed = {i for i, r in records.items() if r.get("claimed") == "yes"}
     shown = {e["dst"] for e in links.values() if e["type"] == "DEMONSTRATES"}

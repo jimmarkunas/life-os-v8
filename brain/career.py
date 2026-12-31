@@ -3,7 +3,8 @@
 rows(readers, table) -> (records, links, failed). `table` is the source list as refresh() has read it (dicts with ref, what,
 workspace, use); `readers` are the Host's raw readers (notion(path) is the Notion API, drive(id) gives {title, edited, text},
 a sheet one row a line as DRIVE_ROWS). Only Personal rows with Use load are read, a page's row with the pages below it.
-`failed` are the refs not read or cut off by a limit; load.py keeps the career rows it did not try.
+`failed` are the refs not read or cut off by a limit; load.py keeps the career rows it did not try. `tops`, when given, is
+filled with {ref of each page or file tried: the ref of the list's row it belongs to}, for states.py.
 
 Facts (Experience, Company, Skill, Outcome) come only from tables with named columns, never from prose. A page or file with text
 makes one Evidence record (its ref and title); it supports a fact only where the exact employer or skill name (3 letters or more)
@@ -167,17 +168,18 @@ def _read_drive(readers, ident):
     return {"title": doc.get("title"), "edited": doc.get("edited"), "text": "\n".join(lines), "tables": tables}
 
 
-def _documents(readers, table):
+def _documents(readers, table, tops):
     """-> (documents, refs not read or cut off by a limit). A page's load row always includes the pages below it."""
     mine = [r for r in table if r["workspace"].strip().lower() == "personal" and r["use"].strip().lower() == "load"]
-    queue = [(r["ref"].strip("` "), 0) for r in mine]
+    queue = [(ref := r["ref"].strip("` "), 0, ref) for r in mine]
     docs, seen, failed = [], set(), []
     while queue:
-        ref, depth = queue.pop(0)
+        ref, depth, top = queue.pop(0)
         kind, _, ident = ref.partition(":")
         if ref in seen or kind not in SOURCE_KINDS:
             continue
         seen.add(ref)
+        tops[ref] = top
         if len(docs) >= MAX_DOCS or depth > MAX_DEPTH:
             failed.append(ref)  # cut off by a limit: load.py keeps its last rows
             continue
@@ -189,7 +191,7 @@ def _documents(readers, table):
         day = str(doc.get("edited") or "")[:10]
         docs.append({"ref": ref, "title": _ok(doc.get("title")), "text": str(doc.get("text") or ""),
                      "tables": doc.get("tables") or [], "day": day if re.fullmatch(r"\d{4}-\d\d-\d\d", day) else readers.today()})  # fmt: skip
-        queue += [("notion:" + str(c).removeprefix("notion:"), depth + 1) for c in doc.get("children") or []]
+        queue += [("notion:" + str(c).removeprefix("notion:"), depth + 1, top) for c in doc.get("children") or []]
     return docs, failed
 
 
@@ -401,8 +403,8 @@ def _same(a, b):
     )
 
 
-def rows(readers, table):
-    docs, failed = _documents(readers, table)
+def rows(readers, table, tops=None):
+    docs, failed = _documents(readers, table, {} if tops is None else tops)
     claims, evidenced, unread = _databases(readers, table)
     failed += unread
     facts = [f for n, doc in enumerate(docs) for t in doc["tables"] for f in _facts(doc, t, n)]

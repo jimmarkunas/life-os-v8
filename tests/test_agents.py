@@ -957,8 +957,17 @@ class Connector(unittest.TestCase):
             return ({"state": "checked", "ticket": ticket}, "") if ticket in self.passes else ({}, "ticket_check_failed")
         if ticket not in self.jira:
             return {}, "source_unavailable"
+        if asked and self.old_gateway:
+            return {}, "invalid_argument"
         now = agents.datetime.datetime.now(agents.zoneinfo.ZoneInfo("America/Chicago")).strftime("%b %d %Y, %I:%M %p CT")
         return {"key": ticket, "blocked_by": [], "parent": "LOS8-30", "type": "Task", "created": "2026-12-26T09:00:00.000-0600", "open_steps": 0, **({"done_when": {"count": 2, "sha256": "f" * 64}} if asked else {}), "provenance": {"source": "jira", "key": ticket, "fetched_at": now}, **self.jira[ticket]}, ""
+
+    old_gateway = False
+
+    def older(self, name):
+        """This task as a connector without the lines had left it."""
+        task = agents.read(agents.task_path(name))
+        agents.write(agents.task_path(name), dict(task, flow={key: value for key, value in task["flow"].items() if key not in ("listed", "open")}))
 
     def merged(self):
         """Up to the proof, which ORCA-CC1 has."""
@@ -980,7 +989,7 @@ class Connector(unittest.TestCase):
         self.event("Stop", session, last_assistant_message=f"{said}\n[done {task}]")
         agents.advance()
 
-    def verdict(self, word, task="review-7-aaaaaaaaaaaa-1", session="R", number="7", revision="a" * 12, lines="[line 1 PASS] seen\n- [line 2 PASS] seen too"):
+    def verdict(self, word, task="review-7-aaaaaaaaaaaa-1", session="R", number="7", revision="a" * 12, lines="[line 1 PASS] saw one\n- [line 2 PASS] saw two"):
         self.ends(task, session, f"Line 3 is wrong.\n{lines}\n[verdict {number} {revision} {word}]")
 
     def tasks(self):
@@ -1145,10 +1154,11 @@ class Connector(unittest.TestCase):
     def test_a_ticket_closes_only_when_the_proof_passes_every_line_of_its_list(self):
         listed, close = {"count": 2, "sha256": "f" * 64}, "close-7-bbbbbbbbbbbb-1"
         for lines, now, word in (
-                ("[line 1 PASS] a\n[line 2 PASS] b", listed, ""), ("[line 1 PASS] a", listed, "line 2"), ("[line 1 FAIL] a\n[line 2 NOT RUN] b", listed, "line 1, 2"),
-                ("[line 1 PASS] a\n[line 2 PASS]", listed, "line 2"), ("[line 1 PASS] a\n[line 1 FAIL] b\n[line 2 PASS] c", listed, "line 1"),
-                ("[line 1 PASS] a\n[line 2 PASS] b", {"count": 2, "sha256": "e" * 64}, "not about the Done when list of LOS8-1 as it is now"),
-                ("[line 1 PASS] a\n[line 2 PASS] b", {"count": 0, "sha256": None, "why": "two_headings"}, "cannot close by itself: it has more than one heading")):
+                ("[line 1 PASS] saw one\n[line 2 PASS] saw two", listed, ""), ("[line 1 PASS] saw one", listed, "line 2"), ("[line 1 FAIL] saw one\n[line 2 NOT RUN] saw two", listed, "line 1, 2"),
+                ("[line 1 PASS] saw one\n[line 2 PASS]", listed, "line 2"), ("[line 1 PASS] saw one\n[line 1 FAIL] saw two\n[line 2 PASS] saw two", listed, "line 1"),
+                ("[line 1 PASS] what you  saw and where. Evidence on the ticket counts\n[line 2 PASS] saw two", listed, "line 1"),
+                ("[line 1 PASS] saw one\n[line 2 PASS] saw two", {"count": 2, "sha256": "e" * 64}, "not about the Done when list of LOS8-1 as it is now"),
+                ("[line 1 PASS] saw one\n[line 2 PASS] saw two", {"count": 0, "sha256": None, "why": "two_headings"}, "cannot close by itself: it has more than one heading")):
             for status in ("Done", "In Progress"):
                 with self.subTest(lines=lines, now=now, status=status), mock.patch.object(agents, "send_back") as told:
                     self.setUp()
@@ -1162,6 +1172,57 @@ class Connector(unittest.TestCase):
                     self.ends(close, "A", f"[ticket LOS8-1 {status}]\n[next LOS8-9]")
                     self.says_why(word, f"stays open as {status}" if status != "Done" else "does not count" if word else "next-7")
                     self.assertEqual((len(self.tasks()), sum("-stage" in str(call) for call in told.call_args_list)), (5 if status == "Done" and not word else 4, int(bool(word))))
+
+    def test_the_task_itself_holds_no_answer_to_a_line(self):
+        self.merged()
+        text = agents.read(agents.task_path("proof-7-bbbbbbbbbbbb-1"))["text"]
+        self.assertEqual([found for n in range(len(text)) if (found := agents.LINE.match(text, n))], [])
+
+    def test_a_proof_or_close_under_way_when_the_lines_came_is_asked_for_them_once(self):
+        first, asked, close = "proof-7-bbbbbbbbbbbb-1", "proof-7-bbbbbbbbbbbb-lines-1", "close-7-bbbbbbbbbbbb-1"
+        for at, runs, word in ((first, "it runs", "Do not test that again"), (first, "it runs, newer", "test it there again"), (close, "it runs", "Do not test that again")):
+            with self.subTest(at=at, runs=runs):
+                self.setUp()
+                self.merged()
+                if at == close:
+                    self.verdict("clean", first, revision="b" * 12)
+                self.older(at)
+                self.runs = (True, runs)
+                if at == first:
+                    self.verdict("clean", first, revision="b" * 12, lines="")
+                else:
+                    self.jira["LOS8-1"]["status"] = "Done"
+                    self.ends(close, "A", "[ticket LOS8-1 Done]")
+                    self.says_why("held: LOS8-1 is Done in Jira, not released")  # no work on a closed ticket
+                    self.jira["LOS8-1"]["status"] = "In Progress"
+                    agents.advance()
+                text = agents.read(agents.task_path(asked))["text"]
+                for part in ("already found clean on: it runs. ", word, "2 lines under Done when"):
+                    self.assertIn(part, text)
+                self.verdict("clean", asked, revision="b" * 12)
+                self.assertEqual(agents.read(agents.task_path("close-7-bbbbbbbbbbbb-lines-1"))["flow"]["open"], [])  # also after an older close
+
+    def test_a_gateway_that_refuses_the_question_is_waited_for_and_never_a_stop(self):
+        self.old_gateway = True
+        self.built()
+        self.verdict("clean")
+        self.pr.update(state="MERGED", mergeCommit={"oid": self.MERGE})
+        self.ends("land-7-aaaaaaaaaaaa-1", "A", "Merged.")
+        for last, following in (("land-7-aaaaaaaaaaaa-1", "proof-7-bbbbbbbbbbbb-1"), ("proof-7-bbbbbbbbbbbb-1", "close-7-bbbbbbbbbbbb-1"), ("close-7-bbbbbbbbbbbb-1", f"next-7-{'b' * 12}")):
+            self.old_gateway = True
+            if last.startswith("proof"):
+                self.verdict("clean", last, revision="b" * 12)
+            elif last.startswith("close"):
+                self.jira["LOS8-1"]["status"] = "Done"
+                self.ends(last, "A", "[ticket LOS8-1 Done]\n[next LOS8-9]")
+            self.says_why("held: the live Edge Gateway cannot read a Done when list yet")
+            task = agents.read(agents.task_path(last))
+            agents.write(agents.task_path(last), dict(task, last_turn_at=task["last_turn_at"] - 2 * agents.TAKEN_MAX))  # two days later
+            agents.advance()
+            self.assertNotIn(following, self.tasks())
+            self.old_gateway = False
+            agents.advance()
+            self.assertIn(following, self.tasks())
 
     def test_a_ticket_without_one_list_is_built_reviewed_merged_and_proven_all_the_same(self):
         self.built()
@@ -1253,6 +1314,9 @@ class Connector(unittest.TestCase):
         with mock.patch.object(agents.Path, "home", return_value=home), mock.patch.object(agents, "ran", return_value=json.dumps(answer)) as ran:
             self.assertEqual(agents.live_gateway(), (revision, ""))
         self.assertEqual(json.loads(ran.call_args.kwargs["input"])["params"], {"name": "buzz_capabilities", "arguments": {}})
+        no = {"ok": False, "contract": "1.0", "error": "invalid_argument", "unexpected": ["done_when"], "allowed": "ticket?, proposed?, workspace?"}  # as release 40c7951 said it
+        with mock.patch.object(agents.Path, "home", return_value=home), mock.patch.object(agents, "ran", return_value=json.dumps({"result": {"isError": True, "content": [{"text": json.dumps(no)}]}})):
+            self.assertIn("cannot read a Done when list yet", agents.listed_now("LOS8-1")[1])
 
     def test_a_merged_gateway_change_waits_for_its_release_and_an_early_proof_is_asked_once_more(self):
         first, second, gateway = "proof-7-bbbbbbbbbbbb-1", "proof-7-bbbbbbbbbbbb-again-1", {"files": [{"path": "brain/text.py"}]}

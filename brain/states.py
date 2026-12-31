@@ -20,7 +20,6 @@ RESULT = "/var/lib/lifeos-graph-refresh/brain-sources.json"
 OLD = timedelta(hours=9)  # two passes of four hours, and one hour: a state older than that says nothing of today
 STATES = ("readable", "empty", "partial", "unavailable")  # what a read can end with
 GOOD = ("readable", "empty")  # the read itself worked
-UNKNOWN = "the refresh state is unknown, so a row may be older than it reads"  # no result can be read at all
 _WORD = re.compile(r"[a-z_]{1,40}")
 
 
@@ -103,12 +102,15 @@ def loaded(found, source):
 
 
 def stale(found, sources, now=None):
-    """-> {source: day of its last good load} of those `sources` whose rows are kept from an earlier load: their last load
-    did not work, or the last result is old. A source that the refresh says nothing of is not in it."""
+    """-> {source: day of its last good load, or None} of those `sources` whose rows cannot be taken as fresh: their last load
+    did not work, or the last result is old. None: the result says nothing usable of that source, so its state is unknown."""
     now, out = now or datetime.now(timezone.utc), {}
     for source in sources:
         entry = found.get(mark(f"source:{source}"))
-        if entry and (said := _shown(entry, now))["state"] not in GOOD:
+        said = _shown(entry, now)
+        if entry is None or said.get("reason") in ("result_is_damaged", "no_result_yet"):
+            out[source] = None
+        elif said["state"] not in GOOD:
             out[source] = said["last_good_read"][:10]
     return out
 

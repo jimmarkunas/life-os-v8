@@ -97,7 +97,7 @@ def _brain_rows(host, caller, own):
         {"type": key[0], "src": key[1], "dst": key[2], **link}
         for key, link in graph.links.items()
     ]
-    return list(graph.records.values()), links, scope, graph.stale, graph.unknown
+    return list(graph.records.values()), links, scope, graph.stale
 
 
 def _seen(item):
@@ -670,11 +670,12 @@ def for_caller(run, answers, client_id, today, access=mcp_access.load, projects=
         try:
             if brain_host is None:
                 raise gi.Refused("SOURCE_UNAVAILABLE")
-            records, links, scope, stale, unknown = _brain_rows(brain_host, client_id, own)
-            # a row kept from an earlier load is no news: its source is named stale, and nothing is raised from it
-            found = [s for s in detect(records, links, scope, today) if not any(e["source"] in stale for e in s["evidence"])]
-            down = [*down, *(f"{source} (stale, last good load {day})" for source, day in sorted(stale.items()))]
-            down += ["refresh state (unknown)"] * unknown
+            records, links, scope, stale = _brain_rows(brain_host, client_id, own)
+            # a row kept from an earlier load is no news: its source is named stale, and nothing is raised from it.
+            # Where the state of a source is unknown, its rows stay, and it is named
+            found = [s for s in detect(records, links, scope, today) if not any(stale.get(e["source"]) for e in s["evidence"])]
+            down = [*down, *(f"{source} (stale, last good load {day})" if day else f"{source} (refresh state unknown)"
+                             for source, day in sorted(stale.items()))]  # fmt: skip
         except Exception:  # noqa: BLE001  never a message or a value
             found, down = [], [*down, GRAPH]
         # a stored commitment or task cannot be matched to an answered item while its own source is down

@@ -1,9 +1,13 @@
+import ast
 import importlib.util
+import json
 import sys
 import tempfile
+import time
 import types
 import unittest
-from datetime import date
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -187,7 +191,7 @@ class ProactiveOverlay(unittest.TestCase):
         def rows(_host, _caller, _own):
             if not graph:
                 raise OSError
-            return [], [], {"Personal"}, dict(stale), False
+            return [], [], {"Personal"}, dict(stale)
 
         def answered():
             if answers is None:
@@ -205,22 +209,57 @@ class ProactiveOverlay(unittest.TestCase):
         self.assertEqual((answer["status"], answer["items"], answer["not_checked"]),
                          ("partial", [], ["jira:jfm (stale, last good load 2026-12-28)"]))
 
-    def test_a_missing_or_broken_refresh_state_is_said_once_and_the_rows_stay(self):
+    def test_each_source_without_a_usable_state_is_named_once_and_its_rows_stay(self):
         from brain import graph as brain_graph, states
 
-        broken = Path(tempfile.mkdtemp(), "state.json")
-        broken.write_text("{broken")
-        for path in (f"{broken}.not-there", str(broken)):
+        folder = tempfile.mkdtemp()
+        path = Path(folder, Path(states.RESULT).name)
+        now = datetime.now(timezone.utc).isoformat()
+        good = {"state": "readable", "reason": None, "at": now, "good": now}
+        entry = lambda source, **kept: json.dumps({states.mark(f"source:{source}"): {**good, **kept}})
+        tasks, mine = {"kind": "Task"}, "fixture:made-up"  # every made-up row carries this source
+        rows = [made.rec("Personal", "Task", "a", "Task a"), made.rec("Personal", "Task", "b", "Task b", source="todoist:made-up")]
+        table = (
+            ("no file", None, {mine, "todoist:made-up"}),
+            ("broken", "{broken", {mine, "todoist:made-up"}),
+            ("empty", "{}", {mine, "todoist:made-up"}),
+            ("others only", entry("other"), {mine, "todoist:made-up"}),
+            ("a damaged entry", entry(mine, at="damaged"), {mine, "todoist:made-up"}),
+            ("mixed", entry(mine), {"todoist:made-up"}),
+        )
+        for case, held, unknown in table:
+            path.unlink(missing_ok=True)
+            if held is not None:
+                path.write_text(held)
             brain_graph._CACHE.clear()
-            with mock.patch.object(states, "RESULT", path), mock.patch.object(workspace_read, "Reader", lambda *_a, **_k: FakeReader()):
+            with mock.patch.object(states, "RESULT", str(path)), mock.patch.object(made, "RECORDS", rows), \
+                 mock.patch.object(made, "LINKS", []), mock.patch.object(workspace_read, "Reader", lambda *_a, **_k: FakeReader()):
                 host = made.Host("Personal")
-                found = brain_graph.brain_find(host, "caller", '{"kind": "Task"}')
+                found = brain_graph.brain_find(host, "caller", json.dumps(tasks))
                 stale = brain_graph.brain_map(host, "caller")["freshness"]["stale"]
                 briefing = proactive.for_caller(None, lambda: set(), proactive.BRIEFING, TODAY, access=None, brain_host=host)
-            self.assertTrue(found["rows"])
-            self.assertEqual((found["not_recorded"].count(states.UNKNOWN), stale), (1, [states.UNKNOWN]))
-            self.assertEqual((briefing["status"], briefing["not_checked"]), ("partial", ["refresh state (unknown)"]))
+                context = self.context(lambda client, today, **_: proactive.for_caller(
+                    None, lambda: set(), client, today, access=None, brain_host=host), proactive.BRIEFING)
+            notes = [f"{s}: the refresh state is unknown, so its rows may be older than they read" for s in sorted(unknown)]
+            named = [f"{s} (refresh state unknown)" for s in sorted(unknown)]
+            self.assertEqual((len(found["rows"]), [n for n in found["not_recorded"] if "refresh" in n], stale),
+                             (2, notes, notes), case)
+            self.assertEqual((briefing["not_checked"], context["not_checked"]), (named, named), case)
         brain_graph._CACHE.clear()
+
+    def context(self, signals, client):
+        """jim_context's own `run` for the daily briefing: the reads beside the graph give nothing and work."""
+        tree = ast.parse((SOURCE.parents[1] / "jim_context.py").read_text())
+        body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "run"]
+        ok = lambda *_: {"status": "ok", "source": "made up"}
+        scope = {name: ok for name in ("_vision", "_pointers", "_people", "_todoist", "_followup", "_projects", "_jira_owed")}
+        scope |= {"OPS": {"daily_briefing"}, "BRIEFING_PARTS": ("todoist", "followup", "projects", "jira_owed"), "CT": timezone.utc,
+                  "datetime": datetime, "timezone": timezone, "time": time, "ThreadPoolExecutor": ThreadPoolExecutor,
+                  "graph_proactive": proactive, "_commitment_answer": lambda *_: {"late": [], "overdue": {}},
+                  "_briefing_input": lambda late, dated, today: ([], []), "_visible_source": lambda *_: None,
+                  "JIRA_OWED_SHOWN": 30, "_ct": str}  # fmt: skip
+        exec(compile(ast.Module(body=body, type_ignores=[]), "jim_context", "exec"), scope)
+        return scope["run"]("daily_briefing", {}, {"signals": signals, "now": lambda: datetime(2026, 12, 29, tzinfo=timezone.utc)})
 
     def test_daily_briefing_uses_the_merged_brain_graph_and_names_a_failed_read(self):
         from brain import graph as brain_graph
@@ -228,7 +267,7 @@ class ProactiveOverlay(unittest.TestCase):
         current = record("Task", "current", "Current JFM task", source="jira:jfm", status="To Do")
         stale = record("Task", "stale", "Old V7 JFM task", source="jira:jfm", status="To Do")
         rows_seen = []
-        snapshot = types.SimpleNamespace(records={current["id"]: current}, links={}, stale={}, unknown=False)
+        snapshot = types.SimpleNamespace(records={current["id"]: current}, links={}, stale={})
         host = types.SimpleNamespace(scope=lambda _caller: {"Personal"}, aura=lambda *_a, **_k: [],
                                      today=lambda: TODAY.isoformat())
         reader = FakeReader()

@@ -542,6 +542,18 @@ class Connector(unittest.TestCase):
             asleep.clear()
             self.assertIn("You are APP-CC1.", str(self.event("SessionStart", "one", "claude")))
 
+    def test_a_closed_chat_that_lost_its_name_still_gets_its_task_when_it_opens_again(self):
+        self.app_chats()
+        self.assertEqual(self.send("task-1", "LOS8-1", "app-cc1"), "sent app-cc1 task-1")
+        agents.write(agents.STATE / "windows" / "app-cc1.json", dict(agents.window("app-cc1"), began="ended"))
+        self.assertIn("You are APP-CC1.", self.says("three", "You are APP-CC1"))
+        opens = lambda _: self.event("SessionStart", "one", "claude")  # noqa: E731  the naming hook runs beside the waiting one
+        with mock.patch.object(agents.time, "sleep", side_effect=opens):
+            self.assertIn("(task task-1, LOS8-1) go", str(agents.wait({"session_id": "one"})))
+        self.event("Stop", "one", "claude", last_assistant_message="fine\n[done task-1]")
+        self.assertEqual(agents.reply("task-1")[0], "answered app-cc1-former task-1\nfine")
+        self.assertEqual(agents.window("app-cc1")["session"], "three")
+
     def test_an_app_name_moves_only_by_jims_word_or_when_he_archives_the_chat(self):
         self.app_chats()
         for name in ("app-cc1", "app-cc2"):

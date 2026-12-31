@@ -315,8 +315,7 @@ def claim(name, session, said=True):
     old = window(name)
     if old and old["session"] != session:
         relabel(old["session"], f"{name}-former")
-        if live(old):
-            write(former(old["session"]), dict(old, name="", was=name))
+        write(former(old["session"]), dict(old, name="", was=name))  # also when it is closed: it may open again with a task or an answer waiting
     if said:
         (STATE / PENDING).unlink(missing_ok=True)  # his newest word counts
 
@@ -1005,6 +1004,8 @@ def hook(kind, event, me):
                 if app:
                     told = no_name(session, by, "" if name or by is None else what)  # unknown: told when the app has it
                 if not name:
+                    if app and (was := read(former(session))):  # open again under a new process: its open task and its answers still reach it
+                        write(former(session), dict(was, pid=host, began=ps("lstart", host), program=ps("comm", host)))
                     return told
                 if app:
                     claim(name, session, wanted)
@@ -1218,7 +1219,7 @@ def wait(event, pause=1):
     session = str(event.get("session_id") or "")
     mine = locked(f"wait-{re.sub(r'[^A-Za-z0-9-]', '', session)}", wait=False)
     for _ in range(10):  # the hook that takes the name runs beside this one
-        if chat_of(session):
+        if live(chat_of(session)):  # a chat that opens again still has the record of its ended process for a moment
             break
         time.sleep(pause)
     looks = 0

@@ -8,6 +8,7 @@ import threading
 import time
 import types
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 from brain import server
@@ -15,6 +16,51 @@ from brain.contract import Refused
 
 
 class Server(unittest.TestCase):
+    def test_gateway_notion_clients_are_thread_local_and_share_attempt_pacing(self):
+        path = pathlib.Path(__file__).parents[1] / "gateway/files/lifeos/platform/brain_host.py"
+        spec = importlib.util.spec_from_file_location("made_up_paced_host", path)
+        host_module = importlib.util.module_from_spec(spec)
+        lock, active, peak, started, clients = threading.Lock(), [0], [0], [], []
+
+        class Client:
+            def __init__(self, _environ, clock, **_kwargs):
+                self.clock, self._client = clock, types.SimpleNamespace(_gap=0.4)
+                clients.append(self)
+
+            def call(self, *_args):
+                self.clock()  # V7's local gap check.
+                self.clock()  # The V8 shared gate immediately before each request attempt.
+                with lock:
+                    started.append(time.monotonic())
+                    active[0] += 1
+                    peak[0] = max(peak[0], active[0])
+                try:
+                    time.sleep(0.45)
+                finally:
+                    with lock:
+                        active[0] -= 1
+                return {}
+
+        adapter = types.ModuleType("lifeos.platform.notion.notion_adapter")
+        adapter.Client = Client
+        platform = mock.MagicMock()
+        platform.limits = types.SimpleNamespace(
+            NOTION_GAP_SECONDS=0.4, NOTION_CALLS_TO_SPEED_UP=100, NOTION_RATE_SLOWDOWN=2.0
+        )
+        modules = {f"lifeos{name}": mock.MagicMock() for name in ("", ".platform", ".platform.clock", ".platform.gate", ".platform.graph", ".platform.notion")}
+        modules["lifeos.platform"] = platform
+        modules["lifeos.platform.notion.notion_adapter"] = adapter
+        with mock.patch.dict(sys.modules, modules):
+            with mock.patch.object(pathlib.Path, "read_text", return_value='{"operations": []}'):
+                spec.loader.exec_module(host_module)
+        reader = host_module.Readers("synthetic", {}, ("", ""))
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            list(pool.map(reader.notion, ("pages/a", "pages/b", "pages/c")))
+        request_clients = {id(client) for client in clients if client is not reader._notion}
+        self.assertEqual(len(request_clients), 3)
+        self.assertGreater(peak[0], 1)
+        self.assertTrue(all(b - a >= 0.39 for a, b in zip(started, started[1:])), started)
+
     def test_a_long_answer_says_it_is_cut(self):
         whole = {"status": "ok", "rows": [{"name": "x" * 900}] * 100, "total": 100}
         cut = server.fit(whole, "rows")
@@ -267,6 +313,15 @@ class Lookups(unittest.TestCase):
         server.graph.brain_find.return_value = {"status": "ok", "rows": [{"id": f"Personal/Task:{n:016x}"} for n in range(30)]}
         self.call("brain_find", query="q")
         self.assertEqual(len(self.lines()[-1]["refs"]), 20)
+
+    def test_parallel_stage_sums_are_labeled_in_the_lookup_line(self):
+        self.stub(server.text, "Timed", return_value=types.SimpleNamespace(
+            spent={"page": 0.3, "blocks": 0.6, "recent": 0.2}, requests=3, parallel_stages={"page", "blocks"}
+        ))
+        self.call("brain_read", ref=self.page)
+        line = self.lines()[-1]
+        self.assertEqual(line["parallel_stage_sums"], ["blocks", "page"])
+        self.assertEqual(line["notion"], 3)
 
     def test_only_the_newest_lines_are_kept(self):
         self.path.write_text("".join(json.dumps({"t": str(n)}) + "\n" for n in range(5000)))

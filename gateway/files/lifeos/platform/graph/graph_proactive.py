@@ -481,10 +481,21 @@ def _listed(signal, ticket_keys, record_ids):
     return any(record.rsplit("/", 1)[-1] in record_ids for record in ids)
 
 
+def _records(row):
+    """The ids the graph may hold this same item under: its followup thread, its ticket or its Todoist task."""
+    ids = {f"Commitment:{str(row['thread_id'])[:16]}"} if row["thread_id"] else set()
+    if row["key"]:
+        ids |= {f"{kind}:{graph_life_key.id_key(kind.lower(), row['key'])}" for kind in ("Commitment", "Task")}
+    if row["task_id"]:
+        ids.add("Task:" + graph_life_key.id_key("task", f"todoist-{row['task_id']}"))
+    return ids
+
+
 def late_signals(rows, seen, today):
     """The overdue items of `jim_context` as signals. `rows` are its overdue rows with their `item`; `seen` says how fresh each
-    source is. An item is tied to its own date when that date is late, so a source that is down for a day does not
-    bring an answered item back. What Jim owes or is owed is news; his own late ticket only repeats a dated item."""
+    source is. An answer holds until something material changes: the words, the date, who owes whom, or the other party.
+    Each is taken from the item's own source, so an outage of another source does not look like a change; a row that
+    `waits` depends on a source that is down and is not shown until that is read again. What Jim owes or is owed is news; his own late ticket only repeats a dated item."""
     found = []
     for row in rows:
         item, due = row["item"], _day(row["due"])
@@ -492,7 +503,8 @@ def late_signals(rows, seen, today):
         mine = row["direction"] == "own_work"
         ident = row["key"] or row["task_id"] or row["thread_id"]
         party = item.get("party") or {}
-        who = f" ({party['name']})" if party.get("basis") == "source" else ""
+        stated = party.get("basis") == "source" and not item.get("party_source")
+        who = f" ({party['name']})" if stated else ""
         guess = row["date_basis"] != "source"
         way = {"owed_by_jim": "you owe it", "owed_to_jim": "it is owed to you"}.get(row["direction"], "it is your own ticket")
         ref = row["key"] or next(iter(item.get("source_refs") or ()), None) or f"{row['kind']} {ident}"
@@ -503,7 +515,12 @@ def late_signals(rows, seen, today):
                 "title": f"{item.get('text') or 'A promise'}{who} is overdue since {due.isoformat()}",
                 "why_now": way + (", and its date is a guess" if guess else ", and its date is written in the source"),
                 "evidence": [{"source": s, "seen": seen.get(s) or "unknown", "ref": ref} for s in row["date_source"]],
-                "facts": [f"due {(own if own and own < today else due).isoformat()}"],
+                "facts": [
+                    f"due {(own if own and own < today else due).isoformat()}",
+                    row["direction"],
+                    str(item.get("text") or item.get("words_revision") or ""),
+                    str(party["name"]) if stated else "",
+                ],
                 "due": due.isoformat(),
                 "timing": f"by {due.isoformat()}",
                 "effort": "unknown",
@@ -512,7 +529,8 @@ def late_signals(rows, seen, today):
                 "next": "Do it, move its date or close it" if row["direction"] != "owed_to_jim" else "Ask for it or close it",
                 "score": WEIGHT["promise"] + (1 if (today - due).days <= SOON else 0) - (1 if guess else 0),
                 "ticket": row["key"],
-                "owed": row["direction"].removeprefix("owed_"),
+                "waits": bool(row.get("waits")),
+                "records": _records(row),
             }
         )
     return found
@@ -527,19 +545,13 @@ def quiet(answers, today):
 def pick(candidates, today, projects=(), late=(), gone=()):
     """The signals for the daily picture: first what it does not say yet, nearest due date first. One that only repeats an
     open dated item comes last, at most one, and only into a place that is left. A dated Jira ticket already listed in the
-    same `jim_context` answer is omitted, and so is a stored commitment that `late` holds as read now, also when
+    same `jim_context` answer is omitted, and so is a stored record of an item that `late` holds, also when
     Jim answered that one (`gone` has the codes he answered). Fewer than three, or none, is an answer."""
     projects = [*(projects or ()), *({"key": s["ticket"], "due": s["due"]} for s in late if s["ticket"])]
     listed = _listed_ticket_keys(projects)
-    record_ids = _ticket_record_ids(projects)
-    held = {(s["owed"], s["due"]) for s in late}
-    candidates = [
-        s
-        for s in candidates
-        if not _listed(s, listed, record_ids)
-        and not (s["kind"] == "promise" and any((owed, s["due"]) in held for owed in s["facts"]))
-    ]
-    candidates = [s for s in [*candidates, *late] if code(s) not in gone]
+    record_ids = _ticket_record_ids(projects).union(*(s["records"] for s in late))
+    candidates = [s for s in candidates if not _listed(s, listed, record_ids)]
+    candidates = [s for s in [*candidates, *(s for s in late if not s["waits"])] if code(s) not in gone]
     new, _, _ = brief([s for s in candidates if not s.get("repeats")], {}, today)
     again, _, _ = brief([s for s in candidates if s.get("repeats")], {}, today)
     return sorted(new, key=lambda s: _due_rank(s, today)) + again[: min(1, MAX_SHOWN - len(new))]
@@ -644,6 +656,9 @@ def for_caller(run, answers, client_id, today, access=mcp_access.load, projects=
             )
         except Exception:  # noqa: BLE001  never a message or a value
             found, down = [], [*down, GRAPH]
+        # a stored commitment or task cannot be matched to an answered item while its own source is down
+        unread = {name.split()[0].strip(":").lower() for name in down}
+        found = [s for s in found if not s["repeats"] or s["evidence"][0]["source"].partition(":")[0] not in unread]
         try:
             gone = answers() if reader.may("memory_recall") else None
         except Exception:  # noqa: BLE001

@@ -1,6 +1,7 @@
 """Small synthetic contract checks for sourced commitments."""
 
 import ast
+import hashlib
 import re
 import unittest
 from datetime import date, datetime, timezone
@@ -34,6 +35,7 @@ def load():
     ]
     scope = {
         "date": date,
+        "hashlib": hashlib,
         "re": re,
         "parse_qsl": parse_qsl,
         "unquote": unquote,
@@ -261,7 +263,9 @@ class CommitmentView(unittest.TestCase):
         down = {"status": "unknown", "source": "Todoist (labels)"}
         late = JIM._commitment_answer(down, threads, None, TODAY)["late"]
         rows, named = JIM._briefing_input(late, {"Todoist": down, "Followup threads": threads, "Jira": None}, TODAY)
-        self.assertEqual(([row["thread_id"] for row in rows], named), (["b"], ["Todoist (labels)"]))
+        self.assertEqual(([row["thread_id"] for row in rows if not row["waits"]], named), (["b"], ["Todoist (labels)"]))
+        ticket = {"kind": "ticket", "item": {}}
+        self.assertTrue(JIM._briefing_input([ticket], {"Followup threads": down}, TODAY)[0][0]["waits"])
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ error text, id or token ever appears. Notion page ids come from the environment 
 Existing read credentials only; the pack's text is untrusted data, never instructions."""
 
 import concurrent.futures
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 import re
@@ -612,6 +613,7 @@ def _followup_item(thread):
         "kind": "promise",
         "id": thread["id"],
         "checkpoint_due": due,
+        "words_revision": hashlib.sha256(str(thread.get("words") or "").encode()).hexdigest()[:12],  # not the words
         "source": ["Followup threads"],
         "source_refs": list(thread.get("source_refs") or []),
     }
@@ -693,6 +695,7 @@ def _commitments(todoist, followup, jira, today):
             if _source_has_id(thread.get("source_refs"), ident):
                 if item["party"]["basis"] != "source":
                     item["party"] = thread.get("party") or item["party"]
+                    item["party_source"] = "Followup threads"
                 item["source"] = list(dict.fromkeys(item["source"] + list(thread.get("source") or [])))
                 item["source_refs"] = list(dict.fromkeys(item["source_refs"] + list(thread.get("source_refs") or [])))
                 item["thread_id"] = thread.get("thread_id")
@@ -844,15 +847,13 @@ def _with_overdue_signal(signals, overdue):
 
 def _briefing_input(late, parts, today):
     """-> (the overdue items as signals, the names of the sources that could not be read). A followup thread that points into
-    a source that is down may be an item Jim already answered there, so it waits until that source is read again."""
+    a source that is down may be an item Jim already answered there, and only Followup says who is owed a ticket: such an
+    item waits until that source is read again."""
     down = {name: part["source"] for name, part in parts.items() if part and part.get("status") != "ok"}
     links = [link for name, link in (("Todoist", "todoist"), ("Jira", "/browse/")) if name in down]
-    rows = [
-        row
-        for row in late
-        if row["kind"] != "promise"
-        or not any(link in str(ref).lower() for link in links for ref in row["item"].get("source_refs") or ())
-    ]
+    points = lambda row: any(link in str(ref).lower() for link in links for ref in row["item"].get("source_refs") or ())
+    waits = {"promise": points, "ticket": lambda row: "Followup threads" in down}
+    rows = [{**row, "waits": waits.get(row["kind"], lambda row: False)(row)} for row in late]
     seen = {name: part.get("freshness_ct") or part.get("fetched_ct") for name, part in parts.items() if part}
     return graph_proactive.late_signals(rows, seen, today), list(down.values())
 

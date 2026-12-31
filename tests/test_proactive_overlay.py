@@ -186,12 +186,36 @@ class ProactiveOverlay(unittest.TestCase):
             (f"Snoozed briefing signal {name}", 1),
         ):
             self.assertEqual(len(self.briefing([], [item], [line])["items"]), shown, line)
-        moved = self.late("t1", "2026-12-22")
-        self.assertEqual(len(self.briefing([], [moved], [f"Dismissed briefing signal {name}"])["items"]), 1)
+
+    def test_a_material_change_brings_an_answered_item_back(self):
+        pat = {"name": "Pat", "basis": "source"}
+        answer = [f"Dismissed briefing signal {proactive.code(self.late('t1', '2026-12-20', party=pat))}"]
+        same = self.late("t1", "2026-12-20", party=pat)
+        self.assertEqual(self.briefing([], [same], answer)["items"], [])
+        for changed in (
+            self.late("t1", "2026-12-22", party=pat),
+            self.late("t1", "2026-12-20", "owed_to_jim", party=pat),
+            self.late("t1", "2026-12-20", party={"name": "Sam", "basis": "source"}),
+            self.late("t1", "2026-12-20", party=pat, text="another promise"),
+            self.late("t1", "2026-12-20", party=pat, text=None, words_revision="b"),
+        ):
+            self.assertEqual(len(self.briefing([], [changed], answer)["items"]), 1)
+
+    def test_only_the_same_record_is_a_duplicate(self):
+        row = {"direction": "owed_by_jim", "kind": "promise", "due": "2026-12-20", "date_source": ["Followup threads"],
+               "date_basis": "source", "key": None, "task_id": None, "thread_id": "a" * 40, "item": {"due": "2026-12-20"}}  # fmt: skip
+        item = proactive.late_signals([row], {}, TODAY)[0]
+        stored = lambda ident: {**signal(f"promise:{WS}/Commitment:{ident}", source="followup:threads", repeats=True),
+                                "kind": "promise", "due": "2026-12-20", "facts": ["due 2026-12-20", "by_jim"]}  # fmt: skip
+        self.assertEqual(len(self.briefing([stored("a" * 16)], [item])["items"]), 1)
+        self.assertEqual(len(self.briefing([stored("b" * 16)], [item])["items"]), 2)
+        self.assertEqual(self.briefing([stored("b" * 16)], [], down=["Followup threads (followup_threads)"])["items"], [])
+        waiting = proactive.late_signals([{**row, "waits": True}], {}, TODAY)
+        self.assertEqual(self.briefing([stored("a" * 16)], waiting)["items"], [])
 
     def test_an_answered_item_does_not_return_through_the_graph_or_a_source_that_is_down(self):
         item = self.late("t1", "2026-12-20")
-        twin = {**signal("promise:x", repeats=True), "kind": "promise", "due": "2026-12-20", "facts": ["due 2026-12-20", "by_jim"]}
+        twin = signal(f"risk:{WS}/Task:todoist-t1", repeats=True)
         answer = [f"Dismissed briefing signal {proactive.code(item)}"]
         self.assertEqual(self.briefing([twin], [item], answer)["items"], [])
         earlier_thread = {"due": "2026-12-18", "item": {"text": "t1", "due": "2026-12-20"}}

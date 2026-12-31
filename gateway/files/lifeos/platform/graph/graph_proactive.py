@@ -664,7 +664,8 @@ def for_caller(run, answers, client_id, today, access=mcp_access.load, projects=
         except Exception:  # noqa: BLE001
             gone = None
         if gone is None:
-            return {"status": "unknown", "source": ANSWERS, "text": f"No briefing: {ANSWERS} could not be read."}
+            return {"status": "unknown", "source": ANSWERS, "not_checked": sorted([*down, ANSWERS]),
+                    "text": f"No briefing: {ANSWERS} could not be read."}
         shown = pick(found, today, projects, late, quiet(gone, today))
         fields = ("title", "why_now", "evidence", "due", "timing", "effort", "confirmed", "next")
         items = [{"code": code(s), **{f: s[f] for f in fields}} for s in shown]

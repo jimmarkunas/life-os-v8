@@ -24,7 +24,7 @@ WAIT = 100  # seconds for the store: V7's tunnel tries again for minutes, and th
 MAX_AGE, MAX_THREADS = 2 * 3600, 1000  # as V7 reads the store
 _FULL = r"([A-Z][A-Za-z'\-]+(?: [A-Z][A-Za-z'\-]+){1,2})"
 _STATED = re.compile(rf"^{_FULL}: ")  # a full name, as V7 writes the owner of a step
-_SAID = {"jim": re.compile(rf"^Jim owes {_FULL}\b"), "external": re.compile(rf"^{_FULL} owes Jim\b")}
+_SAID = {"jim": re.compile(rf"^Jim owes {_FULL}\b(?! [A-Z]|\s*(?:,|&|/|and\b|or\b)\s*[A-Z])"), "external": re.compile(rf"^{_FULL} owes Jim\b")}
 _SIDE = {"jim": "by_jim", "external": "to_jim"}
 _SCOPES = "SELECT generated_at, state FROM v7_followup_payload WHERE LEFT(scope_key, 9) = 'personal|'"
 _OPEN = (
@@ -106,8 +106,9 @@ def _rules():
 
 
 def _stated(words, owner, refs):
-    """The full name of the other party where the source states it in the promise's own direction, else None."""
-    said = _SAID[owner].match(words) if owner in _SAID else None
+    """The full name of the other party where the source states it in the promise's own direction, else None. Words that
+    name two parties or two promises state none."""
+    said = _SAID[owner].match(words) if owner in _SAID and len(re.findall(r"\bowes?\b", words)) == 1 else None
     if not said and owner == "external" and any(r.startswith(NOTE) for r in json.loads(refs)):
         said = _STATED.match(words)
     return said and said[1]

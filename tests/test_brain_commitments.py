@@ -97,6 +97,9 @@ class Owes(unittest.TestCase):
             thread(4, "Jim owes Pat a call", "jim", TODO),  # a first name only
             thread(5, "Ask if Jim owes Pat Sample a call", "jim", TODO),
             thread(6, "Jim owes Pat Sample a call", "ambiguous", TODO),
+            thread(7, "Jim owes Pat Sample and Cy Twin a call", "jim", TODO),
+            thread(8, "Jim owes Pat Sample a call and owes Cy Twin a plan", "jim", TODO),
+            thread(9, "Pat Sample owes Jim a call and Cy Twin owes Jim a plan", refs=TODO),
         ]
         build, ident = built(Both(), Store(rows)), "Personal/Commitment:{:016d}".format
         links = {(e["src"], e["dst"]): e for e in build.links.values()}

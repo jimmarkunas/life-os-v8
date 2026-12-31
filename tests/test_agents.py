@@ -1080,6 +1080,20 @@ class Connector(unittest.TestCase):
         agents.advance()
         self.assertEqual(len(self.tasks()), 1)
 
+    def test_off_switch_names_the_hold_and_resumes_the_review_when_removed(self):
+        home = agents.STATE / "home"
+        disabled = home / ".lifeos" / "agent-start" / "DISABLED"
+        disabled.parent.mkdir(parents=True)
+        disabled.touch()
+        with mock.patch.object(agents.Path, "home", return_value=home):
+            self.built()
+            self.assertIn("Next stage: held: the off switch is on", agents.reply("build-1")[0])
+            self.assertEqual(self.tasks(), {})
+            disabled.unlink()
+            self.event("Stop", "A")
+            agents.advance()  # the hook starts the separate stage runner after it returns
+            self.assertEqual(self.tasks(), {"review-7-aaaaaaaaaaaa-1": "orca-cc1"})
+
     def test_jira_holds_a_stage_that_is_not_released_blocked_unapproved_or_unread_and_only_that_task(self):
         for change, word in (({"status": "Backlog"}, "Backlog in Jira, not released"), ({"key": "LOS8-3"}, "not its Jira record"), ({"blocked_by": ["LOS8-5"]}, "LOS8-5 could not be read"),
                              ({"blocked_by": ["LOS8-2"]}, "waits for LOS8-2, which is In Progress"), (None, "could not be read in Jira (source_unavailable)"), ("no approval", "did not pass"),
@@ -1155,6 +1169,64 @@ class Connector(unittest.TestCase):
                  mock.patch.object(agents, "github_field", lambda _, field: fields.get(field)), mock.patch.object(agents, "ran", return_value=answer):
                 self.assertIs(agents.running({"files": [{"path": path}], "changedFiles": 1}, revision)[0], want)
         self.assertIsNone(agents.running({"files": [{"path": "smoke/app.py"}], "changedFiles": 2}, revision)[0])
+
+    def test_a_gateway_file_is_live_only_when_the_edge_gateway_runs_a_release_that_holds_it(self):
+        revision, other = "b" * 40, "c" * 40
+        for path in ("gateway/files/lifeos/x.py", "brain/text.py", "gateway/base.txt"):
+            for said, status, want in ((revision, None, True), (other, "ahead", True), (other, "diverged", False), ("c" * 12, "ahead", None), (None, "ahead", None)):
+                with self.subTest(path=path, said=said, status=status), mock.patch.object(agents, "test_target") as target, \
+                     mock.patch.object(agents, "edge", return_value=({"server": {"release": said}}, "") if said else ({}, "no answer")), \
+                     mock.patch.object(agents, "github_field", return_value=status):
+                    there, live = agents.running({"files": [{"path": path}, {"path": "tests/x.py"}], "changedFiles": 2}, revision)
+                    self.assertIs(there, want)
+                    self.assertIn("the live Edge Gateway", live)
+                    target.assert_not_called()
+        home, answer = agents.STATE / "home", {"result": {"content": [{"text": json.dumps({"ok": True, "data": {"server": {"release": revision}}})}]}}
+        agents.write(home / ".claude.json", {"mcpServers": {"lifeos-buzz": {"command": "python3", "args": ["/x/lifeos_mcp_stdio.py"]}}})
+        with mock.patch.object(agents.Path, "home", return_value=home), mock.patch.object(agents, "ran", return_value=json.dumps(answer)) as ran:
+            self.assertEqual(agents.live_gateway(), (revision, ""))
+        self.assertEqual(json.loads(ran.call_args.kwargs["input"])["params"], {"name": "buzz_capabilities", "arguments": {}})
+
+    def test_a_merged_gateway_change_waits_for_its_release_and_an_early_proof_is_asked_once_more(self):
+        first, second, gateway = "proof-7-bbbbbbbbbbbb-1", "proof-7-bbbbbbbbbbbb-again-1", {"files": [{"path": "brain/text.py"}]}
+        old, new = (True, "the live Edge Gateway, release 1"), (True, "the live Edge Gateway, release 2")
+        self.built(**gateway)
+        self.verdict("clean")
+        self.pr.update(state="MERGED", mergeCommit={"oid": self.MERGE})
+        self.runs = (False, "the live Edge Gateway runs another one")
+        self.ends("land-7-aaaaaaaaaaaa-1", "A", "Merged.")
+        self.says_why("held: the live Edge Gateway runs another one")
+        land = agents.read(agents.task_path("land-7-aaaaaaaaaaaa-1"))
+        agents.write(agents.task_path("land-7-aaaaaaaaaaaa-1"), dict(land, last_turn_at=land["last_turn_at"] - 2 * agents.TAKEN_MAX))  # a release two days later
+        self.runs = old
+        agents.advance()
+        self.assertIn(first, self.tasks())
+        self.verdict("not live", first, revision="b" * 12)
+        self.assertNotIn(second, self.tasks())  # nothing newer runs yet
+        self.says_why("held: not live yet")
+        self.runs = new
+        agents.advance()
+        self.assertIn(second, self.tasks())
+        self.verdict("not live", second, revision="b" * 12)
+        self.assertEqual((len(self.tasks()), agents.due()), (4, []))  # once, never a third time
+        self.says_why("stopped: ", "is not live")
+
+        for told, starts in (("the test target, HTTP 200 at 1", True), (new[1], False)):  # as pull requests 143 and 145; a real decision of Jim's
+            with self.subTest(told=told):
+                self.setUp()
+                self.built(**gateway)
+                self.verdict("clean")
+                self.pr.update(state="MERGED", mergeCommit={"oid": self.MERGE})
+                self.runs = (True, told)
+                self.ends("land-7-aaaaaaaaaaaa-1", "A", "Merged.")
+                with mock.patch.object(agents, "LIVE_GATEWAY", "the"):  # the older connector did not look at the place
+                    self.verdict("held", first, revision="b" * 12)
+                self.says_why("stopped: it needs a decision of Jim's")
+                self.assertEqual(agents.again("proof-0"), ("refused not_stopped proof-0", 10))
+                self.assertEqual(agents.again(first), (f"due {first}", 0))
+                self.runs = new
+                agents.advance()
+                self.assertEqual((second in self.tasks(), len(agents.due())), (starts, int(starts)))
 
     def test_a_ticket_whose_approval_was_not_really_looked_at_is_held(self):
         good = self.listed[0]

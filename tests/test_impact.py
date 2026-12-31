@@ -26,6 +26,7 @@ class ImpactTests(unittest.TestCase):
             "docs/map.json": '{"pkg/core.py": 1}',
             ".github/workflows/ci.yml": "run: python3 -m pkg.core\n",
             "pkg/note.md": "pkg/core.py",
+            ".worktrees/copy/pkg/shadow.py": "from pkg import core\nprint(core.X)\n",
         }
         for n in range(14):
             files[f"pkg/user{n}.py"] = "from pkg import core\nprint(core.X)\n"
@@ -38,6 +39,7 @@ class ImpactTests(unittest.TestCase):
         self.assertEqual(out["first_left"], 14 + 1 - FIRST_MAX)  # 14 users and the workflow
         self.assertEqual(listed[0], ".github/workflows/ci.yml")  # what runs it comes before a plain user
         self.assertNotIn("docs/map.json", listed)  # a registry that names it is not a user
+        self.assertNotIn(".worktrees/copy/pkg/shadow.py", listed)  # a copied checkout is not this repository
         self.assertEqual(len(out["tests"]), TESTS_MAX)
         self.assertEqual(out["tests_left"], 9 + 1 - TESTS_MAX)
         self.assertTrue(all("directly" in why for _, why in out["tests"]))

@@ -14,7 +14,7 @@ import re
 import sys
 
 FIRST_MAX, TESTS_MAX = 10, 5
-SKIP = {".git", ".claude", "node_modules", "venv", ".venv", "__pycache__", "site-packages", "build", "dist", ".tox"}
+SKIP = {".git", ".claude", ".worktrees", "node_modules", "venv", ".venv", "__pycache__", "site-packages", "build", "dist", ".tox"}
 SHIP_DIRS = (".github/", "deploy/", "gateway/")  # where a file is run or shipped from
 SHIP_SUFFIX = {".yml", ".yaml", ".sh", ".service", ".timer", ".txt", ".toml", ".cfg"}
 SHIP_NAMES = {"Dockerfile", "Makefile"}

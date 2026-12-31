@@ -152,6 +152,65 @@ class ProactiveOverlay(unittest.TestCase):
         large_ticket = [{"key": "JFM-6001", "due": "2027-01-02"}]
         self.assertEqual(proactive.pick([beyond_reverse_map], TODAY, large_ticket), [])
 
+    def late(self, ident, due, direction="owed_by_jim", **item):
+        kind = "ticket" if direction == "own_work" else "task"
+        row = {"direction": direction, "kind": kind, "due": due, "date_source": ["Todoist"], "date_basis": "source",
+               "key": None, "task_id": ident, "thread_id": None, "item": {"text": ident, "due": due, **item}}  # fmt: skip
+        return proactive.late_signals([row], {"Todoist": "Dec 29, 2026"}, TODAY)[0]
+
+    def briefing(self, found, late=(), answers=(), down=(), graph=True):
+        def rows(_run):
+            if not graph:
+                raise OSError
+            return found
+
+        def answered():
+            if answers is None:
+                raise OSError
+            return {m.group(1).lower() for a in answers if (m := proactive.FEEDBACK.match(a))}
+
+        reader = types.SimpleNamespace(_scope=lambda: None, cached=lambda _key, read: rows(read), may=lambda _op: True)
+        workspace_read.Reader = lambda *_args, **_more: reader
+        return proactive.for_caller(None, answered, "client", TODAY, access=None, late=list(late), down=down)
+
+    def test_an_answer_holds_until_the_evidence_or_the_snooze_date_changes(self):
+        item = self.late("t1", "2026-12-20")
+        name = proactive.code(item)
+        for line, shown in (
+            (f"Dismissed briefing signal {name}", 0),
+            (f"[decision] Wrong briefing signal {name}", 0),
+            (f"Known briefing signal {name}", 0),
+            (f"Snoozed briefing signal {name} until 2026-12-30", 0),
+            (f"Snoozed briefing signal {name} until 2026-12-29", 1),
+            (f"Snoozed briefing signal {name}", 1),
+        ):
+            self.assertEqual(len(self.briefing([], [item], [line])["items"]), shown, line)
+        moved = self.late("t1", "2026-12-22")
+        self.assertEqual(len(self.briefing([], [moved], [f"Dismissed briefing signal {name}"])["items"]), 1)
+
+    def test_an_answered_item_does_not_return_through_the_graph_or_a_source_that_is_down(self):
+        item = self.late("t1", "2026-12-20")
+        twin = {**signal("promise:x", repeats=True), "kind": "promise", "due": "2026-12-20", "facts": ["due 2026-12-20", "by_jim"]}
+        answer = [f"Dismissed briefing signal {proactive.code(item)}"]
+        self.assertEqual(self.briefing([twin], [item], answer)["items"], [])
+        earlier_thread = {"due": "2026-12-18", "item": {"text": "t1", "due": "2026-12-20"}}
+        row = {"direction": "owed_by_jim", "kind": "task", "date_source": ["Followup threads"], "date_basis": "guess",
+               "key": None, "task_id": "t1", "thread_id": "th", **earlier_thread}  # fmt: skip
+        self.assertEqual(proactive.code(proactive.late_signals([row], {}, TODAY)[0]), proactive.code(item))
+
+    def test_at_most_three_with_one_own_ticket_and_every_down_source_named(self):
+        late = [self.late(f"t{n}", f"2026-12-2{n}") for n in range(4)]
+        own = [self.late(f"own{n}", "2026-12-28", "own_work") for n in range(2)]
+        self.assertEqual(len(self.briefing([signal("neglected:a")], late + own)["items"]), 3)
+        self.assertEqual(len(self.briefing([], own)["items"]), 1)
+        got = self.briefing([], late[:1], down=["Todoist"], graph=False)
+        self.assertEqual((got["status"], got["not_checked"], len(got["items"])), ("partial", [proactive.GRAPH, "Todoist"], 1))
+        self.assertIn("Not checked", got["text"])
+        self.assertIn(got["items"][0]["code"], got["text"])
+        self.assertEqual(self.briefing([])["text"], "Nothing new: every source was read.")
+        unread = self.briefing([signal("neglected:a")], answers=None)
+        self.assertEqual((unread["status"], "items" in unread), ("unknown", False))
+
 
 if __name__ == "__main__":
     unittest.main()

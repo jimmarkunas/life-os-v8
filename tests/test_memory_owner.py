@@ -1,6 +1,7 @@
 import http.client
 import importlib.util
 import json
+import re
 import sys
 import threading
 import time
@@ -130,6 +131,33 @@ class MemoryOwner(unittest.TestCase):
             got, seconds = self.ten_lists(opener)
         self.assertEqual((got, len(asked)), (["memory_unavailable"] * 10, 1))
         self.assertLess(seconds, 1)
+
+    def test_the_briefing_and_a_search_share_one_list_and_neither_waits_for_one_that_hangs(self):
+        hang, asked = threading.Event(), []
+        self.addCleanup(hang.set)
+        env = {"HONCHO_URL": "http://made.up", "HONCHO_MEMORY_TOKEN": "none"}
+        brain, briefing = self.mh.client_from_env(env), self.mh.client_from_env(env)  # as brain_host and jim_context make theirs
+
+        def opener(_request, timeout):
+            asked.append(timeout)
+            hang.wait(5)
+            raise OSError
+
+        def codes():
+            with self.assertRaises(self.mh.MemoryError_):
+                self.mh.live_codes(briefing, re.compile("(x)"))
+
+        def search():
+            with self.assertRaises(self.mh.MemoryError_):
+                brain.shared_listing("personal")
+
+        brain.opener = briefing.opener = opener
+        started = time.monotonic()
+        with mock.patch.object(self.mh, "LIST_WAIT", 0.3), ThreadPoolExecutor(2) as pool:
+            for one in (pool.submit(codes), pool.submit(search)):
+                one.result()
+        self.assertLess(time.monotonic() - started, 1)
+        self.assertEqual(len(asked), 1)
 
     def test_a_list_of_several_pages_is_shared_whole_and_so_is_a_reply_that_was_cut_off(self):
         for cut in (False, True):

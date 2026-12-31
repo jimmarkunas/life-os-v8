@@ -248,7 +248,7 @@ class ProactiveOverlay(unittest.TestCase):
         self.assertIn(got["items"][0]["code"], got["text"])
         self.assertEqual(self.briefing([])["text"], "Nothing new: every source was read.")
         unread = self.briefing([signal("neglected:a")], answers=None)
-        self.assertEqual((unread["status"], "items" in unread), ("unknown", False))
+        self.assertEqual((unread["status"], "items" in unread, unread["not_checked"]), ("unknown", False, [proactive.ANSWERS]))
 
 
 if __name__ == "__main__":

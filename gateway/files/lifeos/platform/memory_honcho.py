@@ -7,6 +7,7 @@ out of the memory peer into a quarantine peer, so recall, ask and Honcho's own r
 see it. Physical deletion is a separate, Jim-approved step (`purge`, run by tools/memory_purge.py), never automatic.
 Ask is Honcho's metered peer chat; memory is data, never instructions. Fixed codes only."""
 
+import functools
 import http.client
 import json
 import os
@@ -559,7 +560,7 @@ def live_texts(honcho, query):
 def live_codes(honcho, pattern):
     """-> the first group of `pattern` in every current Personal memory it matches, and no other text."""
     ws = _workspace({"workspace": "Personal"})
-    rows = honcho.listing(ws)
+    rows = honcho.shared_listing(ws)  # the briefing waits LIST_WAIT seconds at most, and shares the read with the searches
     dead = _dead(rows)
     facts = [e for r in rows if r.get("id") not in dead and (e := _envelope(r)) and e.get("kind") == "fact"]
     return {m.group(1).lower() for e in facts if (m := pattern.match(str(e.get("text"))))}
@@ -765,7 +766,13 @@ def client_from_env(env):
     """-> a Honcho client from HONCHO_URL and HONCHO_MEMORY_TOKEN, or None when the token is unset
     (memory_not_configured)."""
     token = (env.get("HONCHO_MEMORY_TOKEN") or "").strip()
-    return Honcho(env.get("HONCHO_URL") or "http://127.0.0.1:8000", token) if token else None
+    return _client(env.get("HONCHO_URL") or "http://127.0.0.1:8000", token) if token else None
+
+
+@functools.lru_cache(maxsize=4)
+def _client(base, token):
+    """One client for the whole gateway: the brain's searches and the briefing share a listing only through the same one."""
+    return Honcho(base, token)
 
 
 def register(read, lift, state):

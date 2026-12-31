@@ -74,8 +74,34 @@ class Score(unittest.TestCase):
         [row] = goals.score(jira, "X", 2026, 4, RECORD, date(2027, 1, 3))
         self.assertEqual((row["done"], row["all"], row["dropped"], row["added"]), (3, 6, 1, 2))
         self.assertEqual(row["open"], ["X-11", "X-13"])
-        [counted] = goals.live(jira, "X", 2026, 4)
+        [counted] = goals.live(jira, "X", 2026, 4, date(2027, 1, 3))
         self.assertEqual((counted["done"], counted["all"]), (3, 5))
+
+    def test_from_2027_a_project_task_counts_in_one_quarter(self):
+        jira = Jira(
+            [
+                issue("X-20", "X-2"),
+                issue("X-21", "X-7", "2027-01-02"),  # on the list, finished before the quarter began
+                issue("X-22", "X-7"),  # not on the list, unfinished
+                issue("X-23", "X-7", "2027-02-01"),
+                issue("X-24", "X-7", "2027-02-01", "Won't Do"),
+                issue("X-25", "X-8"),  # two lanes: in none
+                issue("X-26", "X-2"),  # put under the quarter epic after approval, unfinished: as before
+            ]
+        )
+        jira.lanes = {"X-7": ["lane-alpha"], "X-8": ["lane-alpha", "lane-beta"]}
+        record = {"goals": [{"key": "X-2", "name": "Alpha", "tasks": ["X-20", "X-21"]}]}
+        saved = copy.deepcopy(record)
+        count = lambda rows: [(r["done"], r["all"]) for r in rows]
+        [row] = goals.score(jira, "X", 2027, 1, record, date(2027, 2, 2))
+        self.assertEqual((row["done"], row["all"], row["added"], row["open"]), (1, 3, 2, ["X-20", "X-22"]))
+        self.assertEqual(count(goals.live(jira, "X", 2027, 1, date(2027, 2, 2))), [(1, 4)])
+        [row] = goals.score(jira, "X", 2027, 1, record, date(2027, 4, 8))  # over: the unfinished one moves on
+        self.assertEqual((row["done"], row["all"], row["open"]), (1, 2, ["X-20", "X-22"]))
+        self.assertEqual(count(goals.live(jira, "X", 2027, 1, date(2027, 4, 8))), [(1, 3)])
+        jira.epics["goals-2027-q2"] = [("X-3", "Alpha Q2 2027")]
+        self.assertEqual(count(goals.live(jira, "X", 2027, 2, date(2027, 4, 8))), [(0, 1)])
+        self.assertEqual(record, saved)
 
     def test_a_finished_quarter_never_changes(self):
         jira = Jira([issue("X-10", "X-1", "2026-11-01"), *(issue(f"X-{n}", "X-1") for n in (11, 12, 13))])

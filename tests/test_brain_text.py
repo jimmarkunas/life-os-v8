@@ -380,6 +380,20 @@ class Text(unittest.TestCase):
         with mock.patch.object(text, "QUEUE", 0), self.assertRaises(Refused):
             text.brain_search(self.host, "pat", "kite")
 
+    def test_every_provider_has_its_own_time_limit_inside_the_whole_budget(self):
+        for source in ("tickets", "pages", "memory", "graph", "notion"):
+            self.assertLess(text.LIMITS[source], text.END, source)
+        release = threading.Event()
+        try:
+            with mock.patch.object(text, "LIMITS", {"memory": 0.05}), mock.patch.object(text, "_WORKERS", {}):
+                began = time.monotonic()
+                with self.assertRaises(TimeoutError):
+                    text._by(began + 5, lambda: release.wait(5), "memory")  # the whole budget has seconds left
+                self.assertLess(time.monotonic() - began, 1)
+                self.assertEqual(text._by(time.monotonic() + 5, lambda: "read", "graph"), "read")  # another source is not held back
+        finally:
+            release.set()
+
     def test_a_notion_claim_is_confirmed_only_by_its_own_page_at_its_current_revision(self):
         own, other = "c" * 32, "d" * 32
         page = lambda ident, edited: text._passage(f"notion:{ident}", "notion", "Personal", "Oar rule", "",

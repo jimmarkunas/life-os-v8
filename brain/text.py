@@ -50,7 +50,7 @@ QUESTION_BATCH = 0.05  # give simultaneous callers one short turn to join the sa
 QUESTIONS = 8  # in one call at most: on the server twelve took 2.7 of the client's 3 seconds, and twenty at once all lost their vectors
 SEARCHES, WAIT = QUESTIONS, 60.0  # searches that run at once, as many as one model call holds; seconds one waits for its turn
 QUEUE, WORKERS = 100, 2 * SEARCHES  # searches that may wait; threads at most in one source, also those a caller gave up on
-LIMITS = {"tickets": 4.0, "pages": 4.0}  # seconds for the live checks before an answer leaves; every other source has END
+LIMITS = {"tickets": 4.0, "pages": 4.0, "memory": 4.0, "graph": 6.0, "notion": 6.0, "index": 6.0}  # seconds one source may take from its own start, inside END; a source not named has END
 SETTLED = 120  # seconds after its last edit from which a page's edit time, which Notion gives by the minute, tells every later edit
 # the questions that wait for the model; hash of a memory's text -> its vector
 _MODEL, _BUSY, _ASKING, _VECTORS = threading.Condition(), [False], [], OrderedDict()
@@ -1006,9 +1006,10 @@ def _v8_words(host, question, allowed, n, records, until):
 
 
 def _by(until, read, source):
-    """read(), or TimeoutError at `until`; a read that was given up ends by its client's own limit and holds its worker
+    """read(), or TimeoutError at `until` or at the limit of its `source` (LIMITS), whichever comes first; a read that was given up ends by its client's own limit and holds its worker
     until then, so no source ever has more than WORKERS threads."""
     box = []
+    until = min(until, time.monotonic() + LIMITS.get(source, END))  # each provider has a limit of its own
     with _COUNT:
         slot = _WORKERS.setdefault(source, threading.BoundedSemaphore(WORKERS))
     if not slot.acquire(timeout=max(0, until - time.monotonic())):
@@ -1275,7 +1276,7 @@ def _current(host, found, until):
     if keys := sorted({p["ref"][5:] for p in tickets}):
         params = {"jql": f"key in ({','.join(keys)})", "maxResults": 100, "fields": "summary,status,duedate"}
         try:
-            got = _by(min(until, time.monotonic() + LIMITS["tickets"]), lambda: host.jira("/rest/api/3/search/jql", params), "tickets")
+            got = _by(until, lambda: host.jira("/rest/api/3/search/jql", params), "tickets")
             live = {i["key"]: i.get("fields", {}).get("duedate") for i in got.get("issues", [])}
         except Exception:  # noqa: BLE001
             live = {}
@@ -1295,7 +1296,7 @@ def _current(host, found, until):
             continue
         if ref not in edited:
             try:
-                page = _by(min(until, time.monotonic() + LIMITS["pages"]), lambda: host.notion(f"pages/{ref[7:]}"), "pages")
+                page = _by(until, lambda: host.notion(f"pages/{ref[7:]}"), "pages")
                 edited[ref] = str(page.get("last_edited_time") or "")
             except Exception:  # noqa: BLE001
                 edited[ref] = ""

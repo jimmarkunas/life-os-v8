@@ -206,6 +206,8 @@ def run(op, args, state):
         try:
             opened = reader.Reader(top / "s", top / "rows.json", self.ENV, outside)
         except PermissionError:
+            if os.environ.get("CI"):
+                raise
             self.skipTest("this sandbox lets nothing listen; the checks on GitHub do")
         with opened as server:
             threading.Thread(target=server.serve_forever, daemon=True).start()

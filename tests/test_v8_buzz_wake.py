@@ -12,10 +12,15 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "gateway/files/lifeos/platform/buzz/buzz_wake.py"
 
 
+class OrchestratorError(Exception):
+    def __init__(self, reason):
+        self.reason = reason
+
+
 def module():
     orchestrator = types.ModuleType("lifeos.platform.orchestrator")
     orchestrator._data = lambda reply: reply["data"]
-    orchestrator.OrchestratorError = type("OrchestratorError", (Exception,), {})
+    orchestrator.OrchestratorError = OrchestratorError
     events = types.ModuleType("lifeos.platform.buzz.buzz_events")
     events.hook = lambda *args: None
     production = types.ModuleType("lifeos.platform.buzz.buzz_production")
@@ -67,7 +72,7 @@ class BuzzWake(unittest.TestCase):
 
     def _delivered_router(self, dispatch=None, agents=None, clock=None, sleep=None):
         wake = module()
-        watched, audits = [], []
+        watched, audits, published = [], [], []
 
         def run(operation, args):
             if operation == "agent_status":
@@ -82,15 +87,15 @@ class BuzzWake(unittest.TestCase):
         router = wake.Wake(
             ["codex"], ["claude-chat"], [("buzz-production", "project")],
             {("codex", "buzz-production"): "codex-key", ("claude-chat", "buzz-production"): "sender-key"},
-            run, audits.append, watch=watched.append, **options,
+            run, audits.append, watch=watched.append, publish=published.append, **options,
         )
         event = {"id": "event-1234567890abcdef", "sender": "claude-chat", "recipient": "codex-key",
                  "community": "buzz-production", "channel": "project", "type": "completion", "case": "LOS8-999999"}
         router.deliver(event, "codex")
-        return router, watched, audits, event
+        return router, watched, audits, published, event
 
     def test_ack_requires_exact_recipient_community_and_channel(self):
-        router, watched, _, original = self._delivered_router()
+        router, watched, _, _, original = self._delivered_router()
         pending = router.pending[original["id"]]
         base = {"type": "handoff_ack", "sender": "codex", "reply_to": original["id"], "case": original["case"],
                 "community": original["community"], "channel": original["channel"], "recipient": "sender-key"}
@@ -109,14 +114,15 @@ class BuzzWake(unittest.TestCase):
                 raise RuntimeError("dispatch failed")
             return {"agents": [{"online": True, "window": "window-cx1", "agent": "vsc-cx1"}]}
 
-        router, _, audits, event = self._delivered_router(fail)
+        router, _, audits, _, event = self._delivered_router(fail)
         self.assertNotIn(event["id"], router.pending)
         self.assertEqual(audits[-1]["outcome"], "error")
 
     def test_offline_target_never_creates_pending_ack(self):
-        router, watched, audits, event = self._delivered_router(agents=[])
+        router, watched, audits, published, event = self._delivered_router(agents=[])
         self.assertNotIn(event["id"], router.pending)
         self.assertEqual(watched, [])
+        self.assertEqual(published, [])
         self.assertEqual((audits[-1]["outcome"], audits[-1]["reason"]), ("refused", "no_target"))
 
     def test_ack_timeout_clears_pending_and_reports_blocker(self):
@@ -125,14 +131,15 @@ class BuzzWake(unittest.TestCase):
         def sleep(seconds):
             now[0] += seconds
 
-        router, watched, audits, event = self._delivered_router(clock=lambda: now[0], sleep=sleep)
+        router, watched, audits, published, event = self._delivered_router(clock=lambda: now[0], sleep=sleep)
         watched[0]()
         self.assertNotIn(event["id"], router.pending)
         self.assertEqual(audits[-1]["outcome"], "blocker")
+        self.assertEqual(published, [])  # completion failures are audit-only
 
     def test_stopped_dispatch_clears_pending_without_blocker(self):
         outcome = {"state": "started"}
-        router, watched, audits, event = self._delivered_router(dispatch=lambda *_: outcome)
+        router, watched, audits, _, event = self._delivered_router(dispatch=lambda *_: outcome)
         outcome["state"] = "stopped"
         watched[0]()
         self.assertNotIn(event["id"], router.pending)
@@ -145,13 +152,29 @@ class BuzzWake(unittest.TestCase):
             keys.append(args["idempotency_key"])
             return {"state": "started"}
 
-        first, _, _, event = self._delivered_router(dispatch=dispatch)
-        second, _, _, _ = self._delivered_router(dispatch=dispatch)
+        first, _, _, _, event = self._delivered_router(dispatch=dispatch)
+        second, _, _, _, _ = self._delivered_router(dispatch=dispatch)
         self.assertIn(event["id"], first.pending)
         self.assertIn(event["id"], second.pending)
         self.assertIsNot(first.pending[event["id"]], second.pending[event["id"]])  # each process has local waiter state
         self.assertEqual(keys, ["buzz-wake-" + event["id"][:48]] * 2)
         self.assertIsNot(first, second)
+
+    def test_both_wake_texts_specify_the_required_ack_recipient(self):
+        wake = module()
+        values = {"event": "event-1", "name": "buzz.completion", "case": "LOS8-999999",
+                  "community": "buzz-production", "sender": "claude-chat", "pointers": ""}
+        self.assertIn("recipient set to claude-chat", wake.TEMPLATE.format(**values))
+        self.assertIn("recipient set to claude-chat", wake.HANDOFF.format(**values))
+
+    def test_completion_for_done_ticket_is_audit_only(self):
+        def done_ticket(_operation, _args):
+            raise OrchestratorError("ticket_not_released")
+
+        router, _, audits, published, _ = self._delivered_router(dispatch=done_ticket)
+        self.assertEqual((audits[-1]["outcome"], audits[-1]["reason"]), ("refused", "ticket_not_released"))
+        self.assertEqual(published, [])
+        self.assertEqual(router.pending, {})
 
     def test_missing_client_configuration_does_not_default_to_coding_clients(self):
         wake = module()

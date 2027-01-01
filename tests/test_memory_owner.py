@@ -210,7 +210,6 @@ class MemoryOwner(unittest.TestCase):
 
     def test_wrong_source_prefixes_refuse_store_and_correct_without_writes(self):
         for source, owner, tool in (
-            ("jira:project LOS8", "Jira", "Jira"),
             ("todoist:personal", "Todoist", "Todoist"),
             ("calendar:primary", "Google Calendar", "Google Calendar"),
         ):
@@ -226,11 +225,7 @@ class MemoryOwner(unittest.TestCase):
                         error = refused.exception
                     else:
                         client, error = self.run_correct("A plain item", source)
-                    if "owner" in error.detail:
-                        self.assertEqual((error.detail["owner"], error.detail["tool"]), (owner, tool))
-                    else:  # the existing Jira/LIFE refusal keeps its exact hint
-                        self.assertIn(owner, error.detail["hint"])
-                        self.assertIn(tool, error.detail["hint"])
+                    self.assertEqual((error.detail["owner"], error.detail["tool"]), (owner, tool))
                     self.assertEqual(client.writes, [])
 
     def test_ticket_state_facts_refuse_with_jira_owner(self):
@@ -275,21 +270,12 @@ class MemoryOwner(unittest.TestCase):
         self.assertEqual(stored["source"], "notion:fixture-page")
         self.assertEqual(client.writes, ["ensure", "create"])
 
-    def test_existing_life_key_refusal_keeps_its_current_hint(self):
-        for operation in ("store", "correct"):
-            with self.subTest(operation=operation):
-                if operation == "store":
-                    client = FakeHoncho()
-                    with self.assertRaises(self.mh.MemoryError_) as refused:
-                        self.mh.run("memory_store", {
-                            "workspace": "Personal", "text": "LIFE-123 is open", "source": "chat", "_client": "fixture"
-                        }, {"client": client})
-                    error = refused.exception
-                else:
-                    client, error = self.run_correct("LIFE-123 is open", "chat")
-                self.assertEqual(error.detail["hint"],
-                                 "Memory never holds a pointer to a Jira ticket: Jira is the canonical record. Say the fact without the ticket key, or leave it in Jira.")
-                self.assertEqual(client.writes, [])
+    def test_a_memory_may_name_a_ticket_and_cite_jira_but_not_report_its_status(self):
+        for source in ("jira", "jira:project LOS8"):
+            _, stored = self.run_store("I decided LIFE-123 stays small.", source)
+            self.assertEqual(stored["source"], source)
+        client, error = self.run_correct("LIFE-123 is open", "chat")
+        self.assertEqual((error.detail["owner"], client.writes), ("Jira", []))
 
 
 if __name__ == "__main__":

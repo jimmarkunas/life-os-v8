@@ -11,10 +11,13 @@ from pathlib import Path
 CALLER = "claude"
 WITHHELD = {"TGP"}  # claude's login holds TGP too; it is taken away here
 TOOLS = ("brain_map", "brain_find", "brain_search", "brain_read")
+WITHHELD_GRAPH = "https://withheld.invalid"  # .invalid can never be registered
 
 
 def plain(name):
-    """A ref, a source name or a fixed word; anything else, a sentence too, is not shown."""
+    """A ref, a source name or a fixed word; anything else, a sentence too, is not shown. A memory ref shows as its kind only."""
+    if str(name).startswith(("memory:", "history:")):
+        return str(name).split(":")[0] + ":"
     return name if name is None or re.fullmatch(r"[A-Za-z0-9_:/.-]{1,80}|[a-z ]{1,30}", str(name)) else "?"
 
 
@@ -74,6 +77,8 @@ def main(out):
     own = brain_host.Host.scope
     brain_host.Host.scope = lambda self, caller: own(self, caller) - WITHHELD
     brain_host.Host.after_index = lambda self: None  # the goals job never runs here
+    if environ.get("NEO4J_AURA_FREE_URI") == WITHHELD_GRAPH:  # the gateway takes only a Neo4j address, so it is put in here
+        brain_host.graph_aura.endpoint = lambda uri: f"{WITHHELD_GRAPH}/db/withheld/query/v2"
     brain_host.wire(environ)
     state = brain_host.STATE
     if state.get("server") is None:

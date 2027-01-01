@@ -1,7 +1,7 @@
 #!/bin/bash
 # One run of an unswitched gateway release on a private copy of the real index. Needs Jim's yes. Run as root:
 #   run.sh <release folder> <questions.json> [no-graph]
-# no-graph: the graph login is withheld; a made-up address that answers nobody stands in, so the brain still starts.
+# no-graph: the graph login is withheld; an address under .invalid stands in, so the brain still starts.
 # Nothing of the live service is changed. The copy and the answers are deleted on every exit, and read back as gone.
 set -euo pipefail
 umask 077
@@ -45,7 +45,7 @@ EOF
   chown buzz-mcp:buzz-mcp "$run/state/$file"
 done
 if [ "$graph" = no-graph ]; then
-  printf '%s\n' NEO4J_AURA_FREE_URI=neo4j+s://withheld0.databases.neo4j.io NEO4J_AURA_FREE_USERNAME=withheld NEO4J_AURA_FREE_PASSWORD=withheld >>"$run/env"
+  printf '%s\n' NEO4J_AURA_FREE_URI=https://withheld.invalid NEO4J_AURA_FREE_USERNAME=withheld NEO4J_AURA_FREE_PASSWORD=withheld >>"$run/env"
   echo "graph login withheld"
 fi
 

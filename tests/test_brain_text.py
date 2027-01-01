@@ -367,6 +367,47 @@ class Text(unittest.TestCase):
         self.assertEqual(sorted(top("When is paint the harbour shed due?")),
                          [("jira:KITE-61", "inferred", "2027-05-01"), ("jira:KITE-62", "inferred", "2027-05-01")])
 
+    def test_find_search_and_read_give_one_ticket_the_same_facts_from_the_ticket_itself(self):
+        record = {"ws": "Bytalos", "kind": "Task", "key": "KITE-1", "name": "Fly the kite", "source": "jira:synthetic",
+                  "source_version": "2027-03-01", "due": "2027-04-01", "status": "To Do"}  # as the last load had it
+        held, now = _held({"a": record}), {"summary": "Fly the kite", "status": {"name": "Done"}, "duedate": "2027-04-09",
+                                           "updated": "2027-03-08", "description": "Blocked by KITE-3 before."}
+
+        def jira(path, params):
+            if path.endswith("/issue/KITE-1"):
+                return {"fields": now}
+            if params.get("jql", "").startswith("key in"):
+                return {"issues": [{"key": "KITE-1", "fields": now}] if "KITE-1" in params["jql"] else []}
+            return {"issues": []}
+
+        other = {**record, "key": "KITE-3", "name": "Pack the kite"}
+        held = _held({"a": record, "b": other})
+        with mock.patch.object(text.graph, "_graph", return_value=held), mock.patch.object(self.host, "jira", jira):
+            read = text.brain_read(self.host, "bea", "jira:KITE-1")
+            found = next(p for p in text.brain_search(self.host, "bea", "what is the status of KITE-1")["passages"]
+                         if p["ref"] == "jira:KITE-1" and p.get("owner_current"))
+            row = next(r for r in held.records.values() if r["ticket"] == "KITE-1")
+            rows = [dict(row), {**dict(row), "ticket": "KITE-404"}]
+            text.find_rows(self.host, rows)
+        facts = ("Done", "2027-04-09")
+        self.assertEqual([(x["status"], x["due"]) for x in (read, found, rows[0])], [facts] * 3)
+        self.assertEqual((read["basis"], read["owner"]), ("confirmed", "jira:KITE-1"))  # it names another ticket too
+        self.assertEqual((found["basis"], found["owner"]), ("confirmed", "jira:KITE-1"))
+        self.assertIn("status: Done\ndue: 2027-04-09", found["text"])
+        self.assertEqual((rows[0]["live"], rows[1]["live"]), (True, False))  # a ticket that cannot be read is said not to be
+        claims = server.context._of_rows(rows[1:])[0]
+        self.assertEqual(claims[0]["basis"], "inferred")
+
+    def test_a_ticket_of_its_own_source_is_confirmed_by_identity_when_it_names_another(self):
+        records = {n: {"ws": "Personal", "kind": "Task", "key": f"SYN-{n}", "name": f"Varnish oar {n}", "source": "jira:synthetic",
+                       "source_version": "2027-03-01"} for n in (1, 2)}
+        mine = text._passage("jira:SYN-1", "jira", "Personal", "SYN-1 Varnish oar 1", "", ("After SYN-2.", False), "2027-03-02", 0.9)
+        copy = text._passage("notion:" + "e" * 32, "notion", "Personal", "Page", "", ("SYN-1 notes", False), "2027-03-02", 0.9)
+        with mock.patch.object(text.graph, "_graph", return_value=_held(records)):
+            text._truth(self.host, "pat", [mine, copy], {"Personal"}, time.monotonic() + 1)
+        self.assertEqual((mine["basis"], mine["owner"]), ("confirmed", "jira:SYN-1"))
+        self.assertNotEqual(copy["basis"], "confirmed")  # as new, and not the owning source
+
     def test_a_source_that_hangs_never_has_more_threads_than_its_workers_and_the_queue_has_a_limit(self):
         release, started = threading.Event(), []
         with mock.patch.object(text, "WORKERS", 3), mock.patch.object(text, "_WORKERS", {}):

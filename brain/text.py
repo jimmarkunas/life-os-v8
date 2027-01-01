@@ -1171,6 +1171,7 @@ def _asked(question, record):
 
 
 _HELD_DUE = re.compile(r"(?m)(?:^|, )due: (\d{4}-\d{2}-\d{2})")  # in a ticket's title, or a record's own line
+_HELD_STATUS = re.compile(r"(?m)(?:^|\[)status: ([^,\]\n]+)")
 _CARD = re.compile(r"\S+ (?P<name>.*) \[status: (?P<status>[^,\]]*)(?:, due: (?P<due>[\d-]+))?, done\]", re.DOTALL)
 _NAME_ENDS = re.compile(r"\s+[—–-]\s+|:\s|\s\(|;\s")  # what follows in a title says what to do, not what it is called
 _OF_A_TASK = re.compile(r"(?i)\b(?:status|due|deadline|done|finished|completed?|open|closed|progress|owner|owns?|yet|stands?|how far|where (?:are|is|am)|"
@@ -1268,27 +1269,63 @@ def _asked_cards(host, allowed, keys):
     return out
 
 
+def _ticket_facts(host, keys, until):
+    """{key: its status and due date} as the owning tickets give them now; one that cannot be read is not in it. All three
+    tools take a ticket's facts from here, so they cannot tell different things of one ticket."""
+    if not keys:
+        return {}
+    params = {"jql": f"key in ({','.join(sorted(keys)[:MOST * 5])})", "maxResults": 100, "fields": "summary,status,duedate"}
+    try:
+        got = _by(min(until, time.monotonic() + LIMITS["tickets"]), lambda: host.jira("/rest/api/3/search/jql", params), "tickets")
+        return {i["key"]: {"status": (i.get("fields", {}).get("status") or {}).get("name"), "due": i.get("fields", {}).get("duedate")}
+                for i in got.get("issues", [])}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def find_rows(host, rows):
+    """The rows of brain_find and the records linked in them: a ticket's status and due date as it has them now, not as at
+    the last load. `live` is false where that could not be read."""
+    todo, tickets = list(rows), []
+    while todo:
+        row = todo.pop()
+        todo += [via["record"] for via in row.get("via", ())]
+        if str(row.get("source", "")).startswith("jira:") and _TICKET.match(str(row.get("ticket") or "")):
+            tickets.append(row)
+    live = _ticket_facts(host, {r["ticket"] for r in tickets}, time.monotonic() + END)
+    for row in tickets:
+        now = live.get(row["ticket"])
+        row["live"] = now is not None
+        if now is not None:  # a Commitment's status is its own word, not the ticket's
+            if now["status"] and row.get("kind") != "Commitment":
+                row["status"] = now["status"]
+            if now["due"]:
+                row["due"] = now["due"]
+            else:
+                row.pop("due", None)
+
+
 def _current(host, found, until):
-    """Before an answer leaves: every ticket in it gets its due date as a field, confirmed only when Jira gives the same one
-    now; and a Notion page is confirmed only at its current revision. What cannot be read now is inferred."""
+    """Before an answer leaves: every ticket in it gets its status and due date as fields, a record of it as the ticket has
+    them now; a held text is confirmed only when it says the same. A Notion page is confirmed only at its current revision.
+    What cannot be read now is inferred."""
     tickets = [p for p in found if str(p.get("ref")).startswith("jira:") and _TICKET.match(p["ref"][5:])]
-    live = {}
-    if keys := sorted({p["ref"][5:] for p in tickets}):
-        params = {"jql": f"key in ({','.join(keys)})", "maxResults": 100, "fields": "summary,status,duedate"}
-        try:
-            got = _by(until, lambda: host.jira("/rest/api/3/search/jql", params), "tickets")
-            live = {i["key"]: i.get("fields", {}).get("duedate") for i in got.get("issues", [])}
-        except Exception:  # noqa: BLE001
-            live = {}
+    live = _ticket_facts(host, {p["ref"][5:] for p in tickets}, until)
     for p in tickets:
-        said = _HELD_DUE.search(f"{p.get('title')}\n{p.get('text')}")
-        held, key = said and said[1], p["ref"][5:]
-        p["due"], p["due_basis"] = (live[key], "confirmed") if key in live else (held, "inferred")
-        if p.get("basis") == "confirmed" and held:
-            if key not in live:
-                p.update(basis="inferred", why_it_matters="its due date could not be checked against the ticket now")
-            elif live[key] != held:
-                p.update(basis="unverified", why_it_matters="the held text has another due date than the ticket has now")
+        now, record = live.get(p["ref"][5:]), p.get("owner_current")
+        if now and record:  # the record's own lines say what the ticket says now
+            lines = [x for x in str(p["text"]).split("\n") if not (x.startswith("due: ") or now["status"] and x.startswith("status: "))]
+            p["text"] = "\n".join(lines + [f"{k}: {v}" for k, v in (("status", now["status"]), ("due", now["due"])) if v])
+        said = f"{p.get('title')}\n{p.get('text')}"
+        due, status = _HELD_DUE.search(said), _HELD_STATUS.search(said)
+        p["due"], p["due_basis"] = (now["due"], "confirmed") if now else (due and due[1], "inferred")
+        p["status"] = (now and now["status"]) or (status and status[1]) or "unknown"
+        if p.get("basis") != "confirmed":
+            continue
+        if not now and (due or status):
+            p.update(basis="inferred", why_it_matters="its due date and status could not be checked against the ticket now")
+        elif now and (due and now["due"] != due[1] or status and now["status"] and status[1] != now["status"]):
+            p.update(basis="unverified", why_it_matters="the held text has another due date or status than the ticket has now")
     edited = {}
     for p in found:
         ref = str(p.get("ref"))
@@ -1901,11 +1938,13 @@ def _truth(host, caller, passages, allowed, until, records=None, question=""):
         if not related_records:
             p.update(basis="unverified", owner="unknown", why_it_matters="no same-workspace record identity was established")
             continue
-        first = related_records[0]
-        if any(not _record_owner(r) or not r.get("source_version") for r in related_records):
+        own = [r for r in related_records if _record_ref(r) == p.get("ref")]
+        judged = own or related_records
+        first = judged[0]
+        if any(not _record_owner(r) or not r.get("source_version") for r in judged):
             p.update(basis="unknown", owner=_record_ref(first) or "unknown", missing=["current owner"],
                      why_it_matters="the current owner could not be established")
-        elif (not claims and id(p) not in newer and len(related_records) == 1 and p.get("ref") == _record_ref(first)
+        elif (not claims and id(p) not in newer and own
               and str(p.get("edited") or "")[:10] >= str(first.get("source_version"))[:10]):
             p.update(basis="confirmed", owner=_record_ref(first), why_it_matters="the owning source states this record value")
         else:
@@ -1993,7 +2032,7 @@ def _jira(host, key):
     text = f"{key} {f.get('summary', '')}\nStatus: {(f.get('status') or {}).get('name', '')}\nDue: {f.get('duedate') or 'none'}\n\n"
     text += _adf(f.get("description")) + ("\n\nComments:\n" + "\n".join(notes) if notes else "")
     return {"source": "jira", "title": f.get("summary", ""), "edited": f.get("updated", ""), "text": text, "children": children,
-            "due": f.get("duedate"), "due_basis": "confirmed"}  # read just now
+            "status": (f.get("status") or {}).get("name") or "unknown", "due": f.get("duedate"), "due_basis": "confirmed"}  # read just now
 
 
 def _calendar(host, ident, allowed):
@@ -2264,7 +2303,13 @@ def brain_read(host, caller, ref, part=None):
         ref = "recent"
     if kind not in ("notion", "drive", "jira", "calendar", "memory", "history", "recent"):
         raise Refused("UNKNOWN_REF")
-    ws, meta = (None, False) if kind in ("calendar", "recent") else (V7_WS, False) if kind in ("memory", "history") else _where(host, ref)
+    try:
+        ws, meta = (None, False) if kind in ("calendar", "recent") else (V7_WS, False) if kind in ("memory", "history") else _where(host, ref)
+    except Refused:
+        card = _asked_cards(host, allowed, {ident}) if kind == "jira" and _TICKET.match(ident) else []
+        if not card:
+            raise
+        ws, meta = card[0]["ws"], False
     if ws is not None and ws not in allowed:
         raise Refused("UNKNOWN_REF")  # another workspace's ref is as unknown as a hidden one
     try:
@@ -2287,6 +2332,8 @@ def brain_read(host, caller, ref, part=None):
         _, owner_failed, differ = _truth(host, caller, [evidence], set(spaces or allowed), time.monotonic() + END)
         got.update(basis=evidence.get("basis", "unverified"), owner=evidence.get("owner", "unknown"),
                    record_claims=evidence.get("record_claims", []))
+        if kind == "jira" and got["basis"] != "superseded":  # by identity: this is the owning ticket itself, whatever the last load or other tickets say
+            got.update(basis="confirmed", owner=ref, why_it_matters="the owning ticket, read just now")
         for field in ("superseded_by", "older_than"):
             if evidence.get(field):
                 got[field] = evidence[field]

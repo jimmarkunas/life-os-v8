@@ -15,6 +15,8 @@ from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
+from brain import contract
+
 HERE = Path(__file__).resolve().parents[1] / "tools" / "real_run"
 
 
@@ -196,7 +198,7 @@ def wire(environ):
     STATE["warm"].set()
 def run(op, args, state):
     graph = "https://graph.databases.neo4j.io/db/graph/query/v2"
-    got = call("POST", graph, {"statement": "MATCH (n) RETURN n.load"})
+    got = call("POST", graph, {"statement": "MATCH (m:WsLoad) WHERE m.ns IN $ns RETURN m.ns AS ns, m.load AS load"})
     wrote = [call("POST", graph, {"statement": "MATCH (n) SET n.x = 1"}), call("DELETE", "https://jira.invalid/rest/api/3/issue/A-1")]
     return {"status": "ok", "rows": got["data"]["values"], "wrote": wrote, "graph": 999, "seen": {k: v for k, v in os.environ.items() if "real-" in v}}
 """
@@ -225,13 +227,13 @@ def run(op, args, state):
         answer = json.loads((top / "a").read_text())[0]["answer"]
         self.assertEqual((answer["rows"], answer["wrote"], answer["seen"]), ([["blue"], ["sky"]], [403, 403], {}))
         self.assertEqual(json.loads((top / "rows.json").read_text()), {"graph": 4, "memories": 0, "not_a_read": 4})
-        self.assertEqual({one[:3] for one in sent}, {("POST", "https://abc.databases.neo4j.io/db/abc/query/v2", "MATCH (n) RETURN n.load")})
+        self.assertEqual({one[:3] for one in sent}, {("POST", "https://abc.databases.neo4j.io/db/abc/query/v2", contract.READ_LOAD)})
         self.assertNotIn(None, {one[3] for one in sent})
 
     def test_only_reads_pass(self):
         def asks(method, url, body=b""):
             return reader.read_only(method, url, {}, body, self.ENV)[0]
-        page, memory = "0" * 32, "http://honcho.invalid/v3/workspaces/w/"
+        page, memory = "0" * 32, "http://honcho.invalid/v3/workspaces/personal/"
         self.assertEqual([asks("GET", "https://jira.invalid/rest/api/3/search/jql?jql=a"), asks("POST", f"https://api.notion.com/v1/data_sources/{page}/query", b"{}"),
                           asks("POST", memory + "conclusions/list?page=1", b"{}"), asks("GET", "https://www.googleapis.com/drive/v3/files/a?alt=media"),
                           asks("POST", "https://oauth2.googleapis.com/token", b"refresh_token=GOOGLE_READ_PERSONAL_DRIVE_REFRESH")],
@@ -248,6 +250,20 @@ def run(op, args, state):
                                                                                 "MATCH (n) \\u0053ET n.x = 1"))):
             with self.subTest(method=method, url=url, body=body), self.assertRaises(reader.NotARead):
                 asks(method, url, body)
+        def graph_read(statement, **parameters):
+            return asks("POST", graph, json.dumps({"statement": statement, "parameters": parameters}).encode())
+        self.assertEqual(graph_read(contract.READ_LOAD, ns=["a"]), "graph")  # names areas and load numbers, no record
+        for statement in (contract.READ_RECORDS, contract.READ_LINKS):
+            self.assertEqual([graph_read(statement, ns="a", ws=ws, after="", limit=9) for ws in ("Personal", "Bytalos")], ["graph"] * 2)
+            for wrong in ({}, *({"ws": ws} for ws in ("TGP", "tgp", "personal", "Personal ", "", None, ["Personal"], ["Personal", "TGP"], {"Personal": 1}))):
+                with self.subTest(wrong=wrong), self.assertRaises(reader.NotARead):
+                    graph_read(statement, ns="a", **wrong)
+        for statement in ("MATCH (n) RETURN n", contract.READ_RECORDS.replace("n.ws = $ws", "n.ws = 'TGP'"), contract.READ_RECORDS + " "):  # the right word beside it
+            with self.subTest(statement=statement), self.assertRaises(reader.NotARead):
+                graph_read(statement, ns="a", ws="Personal")
+        for name in ("tgp", "TGP", "Personal", "other"):
+            with self.subTest(memory=name), self.assertRaises(reader.NotARead):
+                asks("POST", f"http://honcho.invalid/v3/workspaces/{name}/conclusions/list", b"{}")
         self.assertNotIn("GOOGLE_RW", (HERE / "run.sh").read_text())
 
 

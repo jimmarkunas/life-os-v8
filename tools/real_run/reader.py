@@ -5,7 +5,10 @@ plain reads through, puts the login in, and counts the rows that come back. Only
   reader.py given                        # what the release gets in their place
 
 The Google logins that can write are not given to a run at all, so the calendar is not read. Graph, Jira and Honcho have no read-only login; for
-them this list is what keeps a run read only."""
+them this list is what keeps a run read only.
+
+No TGP in a run: a graph read and a memory read name their workspace, and only Personal and Bytalos pass. A Jira, Notion or Drive request does not say
+whose it is (one Jira project holds tickets of several workspaces), so there only the scope in ask.py and the brain's own filing keep TGP out."""
 
 import base64
 import json
@@ -24,9 +27,19 @@ GIVEN = {"NEO4J_AURA_FREE_URI": f"neo4j+s://{GRAPH}", "NEO4J_AURA_FREE_USERNAME"
          "JIRA_BASE_URL": f"https://{JIRA}", "JIRA_API_TOKEN": "none", "HONCHO_URL": f"http://{HONCHO}", "HONCHO_MEMORY_TOKEN": "none",
          "NOTION_READONLY_TOKEN": "none", "GOOGLE_READ_CLIENT_ID": "none", "GOOGLE_READ_CLIENT_SECRET": "none",
          **{name: name for name in ("GOOGLE_READ_PERSONAL_DRIVE_REFRESH", "GOOGLE_READ_BYTALOS_DRIVE_REFRESH")}}  # all that the release gets
-WRITES = re.compile(r"\b(?:CREATE|MERGE|SET|DELETE|DETACH|REMOVE|DROP|FOREACH|INSERT)\b|\bCALL\s*[\w{(`]|\bLOAD\s+CSV\b|[;\\]|/\*|//", re.IGNORECASE)
+WORKSPACES = ("Personal", "Bytalos")  # all that a run may read; never TGP
+LOAD = "MATCH (m:WsLoad) WHERE m.ns IN $ns RETURN m.ns AS ns, m.load AS load"  # no record, so it names no workspace
+STATEMENTS = (  # brain/contract.py's own, word for word: one that is not here could carry the right workspace and not use it
+    LOAD,
+    "MATCH (n:WsRecord) WHERE n.ns = $ns AND n.ws = $ws AND n.suppressed = false AND n.id > $after "
+    "RETURN properties(n) AS p ORDER BY n.id LIMIT $limit",
+    "MATCH (a:WsRecord)-[r]->(b:WsRecord) WHERE r.ns = $ns AND r.ws = $ws AND r.suppressed = false AND a.ns = $ns "
+    "AND b.ns = $ns AND a.ws = $ws AND b.ws = $ws AND a.suppressed = false AND b.suppressed = false "
+    "AND type(r) <> 'MAY_RELATE_TO' AND r.id > $after "
+    "RETURN type(r) AS type, a.id AS src, b.id AS dst, properties(r) AS p ORDER BY r.id LIMIT $limit",
+)
 NOTION = re.compile(r"/v1/(?:search|(?:databases|data_sources)/[0-9a-f-]{32,36}/query)")
-MEMORY = re.compile(r"/v3/workspaces/[\w-]+/conclusions/(?:query|list)")
+MEMORY = re.compile(r"/v3/workspaces/(?:personal|bytalos)/conclusions/(?:query|list)")
 MOST = 64_000_000  # bytes of one body
 
 
@@ -48,12 +61,12 @@ def read_only(method, url, headers, body, env):
         raise NotARead
     if (at.scheme, at.netloc) == ("https", GRAPH) and post and path == "/db/graph/query/v2":
         asked = json.loads(body)
-        statement = asked["statement"]
-        if not statement.startswith("MATCH ") or WRITES.search(statement):
+        statement, given = asked["statement"], asked.get("parameters") or {}
+        if statement not in STATEMENTS or given.get("ws") not in WORKSPACES and not (statement == LOAD and "ws" not in given):
             raise NotARead
         host = env["NEO4J_AURA_FREE_URI"].split("://")[-1].split(":")[0].split("/")[0]
         source, url = "graph", f"https://{host}/db/{host.split('.')[0]}/query/v2"
-        body = json.dumps({"statement": statement, "parameters": asked.get("parameters") or {}}).encode()
+        body = json.dumps({"statement": statement, "parameters": given}).encode()
         headers["Authorization"] = basic(env["NEO4J_AURA_FREE_USERNAME"], env["NEO4J_AURA_FREE_PASSWORD"])
     elif (at.scheme, at.netloc) == ("https", JIRA) and get and path.startswith("/rest/api/3/"):
         source, url = "jira", env["JIRA_BASE_URL"].rstrip("/") + rest

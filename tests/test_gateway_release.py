@@ -95,8 +95,11 @@ class Release(unittest.TestCase):
         held = {(row["principal"], row["tool"]) for row in got["lifeos/platform/mcp_access.json"]["grants"]}
         self.assertEqual(held, {("claude-chat", "goals_save"), ("chatgpt-chat", "goals_save"), ("dcc-briefing", "daily_briefing"),
                                 ("mac-claude-code", "test_brain"), ("codex", "test_brain"),
+                                *((login, tool) for login in ("mac-claude-code", "codex") for tool in ("brain_map", "brain_find", "brain_search", "brain_read")),
+                                ("mac-claude-code-bytalos", "brain_find"), ("codex-bytalos", "brain_find"),
                                 *(("claude-chat", tool) for tool in ("app_chats", "app_chat_show", "app_chat_new"))})
-        self.assertEqual(len(got["lifeos/platform/capability_catalog.json"]["capabilities"]), 8)
+        self.assertEqual(len(got["lifeos/platform/capability_catalog.json"]["capabilities"]), 18)
+        self.assertEqual([p["id"] for p in got["lifeos/platform/capability_catalog.json"]["principals"]], ["codex-bytalos", "dcc-briefing"])  # no TGP one
         self.assertEqual(list(got["lifeos/platform/mcp_access.json"]["policy"]["agents"].values()), [{"buzz": "read"}])  # the one login: it reads
 
     def test_a_login_brings_its_client_credential_and_policy(self):

@@ -196,17 +196,24 @@ class _Graph:
         return max((day for held in self.fresh(today).values() for day in held.values()), default="unknown")
 
 
-def warm(host, scopes):
-    """Reads `scopes` into the held copy, so that no caller waits for it: one area of one workspace at a time, each kept as
+def warm(host, held_scopes):
+    """Reads the workspaces that held_scopes() gives into the held copy, so that no caller waits for it: one area of one workspace at a time, each kept as
     soon as it is read, so that one that fails loses no other and a caller waits only for what it needs itself. Nothing of
-    it is given to anyone: a call is served from the copy only after its own caller's right was checked."""
+    it is given to anyone: a call is served from the copy only after its own caller's right was checked. A right that ends
+    meanwhile stops the part of its workspace, and nothing of it is kept."""
+    scopes = held_scopes()
     if not scopes:
         return
+
+    def still(ws):
+        if ws not in held_scopes():
+            raise c.Refused("NOT_ALLOWED")
+
     loads, failed = _loads(host), None
     for ws in sorted(scopes):
         for area in (a for a in c.AREAS if a in loads):
             try:
-                _part(host, area, ws, loads[area], lambda: None)
+                _part(host, area, ws, loads[area], lambda: still(ws))
             except Exception as error:  # noqa: BLE001  the other parts are still read
                 failed = error
     if failed:
@@ -244,6 +251,7 @@ def _part(host, area, ws, load, check):
         if held and held[0] == load:
             return held
         held = (load, *_read(host, area, ws, check))
+        check()
         if _loads(host).get(area) == load:
             _CACHE[area, ws] = held
         return held

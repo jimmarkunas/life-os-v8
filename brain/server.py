@@ -53,7 +53,7 @@ def wire(host: Host, state=STATE, loop=True):
 
 
 def _warm_graph(host):
-    graph.warm(host, getattr(host, "held_scopes", frozenset)())  # no more than a live login holds
+    graph.warm(host, getattr(host, "held_scopes", frozenset))  # no more than a live login holds
 
 
 def _warm(host, state):

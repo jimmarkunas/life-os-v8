@@ -280,7 +280,7 @@ class Graph(unittest.TestCase):
 
     def test_a_warmed_graph_is_served_without_a_read_and_only_to_a_caller_with_the_right(self):
         host = Host(P, B)
-        graph.warm(host, {P, B})
+        graph.warm(host, lambda: {P, B})
         self.assertEqual({ws for _, ws in host.reads if ws}, {P, B})  # a workspace that was not given is never read
         host.reads.clear()
         with self.taken():
@@ -300,11 +300,26 @@ class Graph(unittest.TestCase):
 
         host.aura = aura
         with self.assertRaises(c.Refused):
-            graph.warm(host, {P, B})
+            graph.warm(host, lambda: {P, B})
         host = Host(P)
         with self.taken():
             self.assertTrue(self.ask(host, kind="Task")["total"])
         self.assertEqual({statement for statement, _ in host.reads}, {c.READ_LOAD})
+
+    def test_a_right_withdrawn_while_the_warm_up_reads_stops_that_part_and_keeps_none_of_it(self):
+        host, held = Host(P, B), {P, B}
+        answered = host.aura
+
+        def aura(statement, **p):
+            if p.get("ws") == B:
+                held.discard(B)  # withdrawn while its first page is read
+            return answered(statement, **p)
+
+        host.aura = aura
+        with self.assertRaises(c.Refused):
+            graph.warm(host, lambda: set(held))
+        self.assertEqual(sum(ws == B for _, ws in host.reads), 1)
+        self.assertEqual({ws for _, ws in graph._CACHE}, {P})
 
     def test_a_record_with_too_many_links_says_so(self):
         tasks = [rec(P, "Task", f"t{n:03}", "A made-up task " * 5, due="2027-01-10") for n in range(200)]

@@ -29,7 +29,14 @@ TICKET = re.compile(r"^(?:LIFE|LOS8)-[0-9]{1,6}$")
 LINKED = re.compile(r"^[A-Z][A-Z0-9]{1,9}-[0-9]{1,7}$")
 TENANT = {"Personal": "personal"}
 FIELDS = "summary,status,issuelinks,parent,issuetype,created,description,subtasks,labels"
-RELEASE = pathlib.Path(__file__).resolve().parents[3].name  # the release that runs, as lifeos/buzz/mcp.py names it
+
+
+def release_name(path):
+    """The release folder a file of the package `lifeos` runs from, as tools/real_run/feature.py records it: the folder that holds `lifeos`."""
+    return next(folder.parent.name for folder in pathlib.Path(path).resolve().parents if folder.name == "lifeos")
+
+
+RELEASE = release_name(__file__)
 FEATURE_RESULTS = pathlib.Path("/var/lib/lifeos-feature-results/results.jsonl")  # written by root alone: tools/real_run/feature.py in life-os-v8
 TIMEOUT = 10
 WORK_JQL = (

@@ -318,6 +318,26 @@ class TicketRecord(unittest.TestCase):
         results.unlink()
         self.assertFalse(ticket.feature_proven("LOS8-50"))
 
+    def test_the_release_is_named_as_the_feature_check_records_it(self):
+        ticket, top = load(), pathlib.Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        folder = top / "releases" / "993f7ba762bc"
+        (folder / "lifeos" / "platform" / "jira").mkdir(parents=True)
+        (top / "current").symlink_to(folder)  # as /opt/lifeos-buzz-mcp/current points at the live release
+        spec = importlib.util.spec_from_file_location("feature_check", pathlib.Path(__file__).parents[1] / "tools" / "real_run" / "feature.py")
+        check = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(check)
+        self.enterContext(mock.patch.dict(check.lock.LINKS, {"gateway": top / "current"}))
+        recorded = check.live(folder).name  # what `prepare` puts in the record as "release"
+        self.assertEqual(ticket.release_name(folder / "lifeos" / "platform" / "jira" / "jira_ticket.py"), recorded)
+        self.assertEqual(ticket.release_name(top / "current" / "lifeos" / "platform" / "jira" / "jira_ticket.py"), recorded)
+        good = {"feature": "LOS8-50", "release": recorded, "asked": 40, "right": 39, "wrongly_confirmed": 0, "writer": "ORCA-CX4", "builders": ["VSC-CC1"]}
+        results = ticket.FEATURE_RESULTS = top / "results.jsonl"
+        results.write_text(json.dumps(good) + "\n")
+        with mock.patch.object(ticket, "RELEASE", ticket.release_name(folder / "lifeos" / "platform" / "jira" / "jira_ticket.py")):
+            self.assertTrue(ticket.feature_proven("LOS8-50"))
+            results.write_text(json.dumps({**good, "release": "files"}) + "\n")
+            self.assertFalse(ticket.feature_proven("LOS8-50"))
+
     def test_bullets_and_checkboxes_under_done_when_count_and_steps_do_not(self):
         def read(*content):
             return load().done_when({"type": "doc", "content": list(content)})

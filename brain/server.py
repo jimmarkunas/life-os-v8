@@ -30,6 +30,15 @@ RETRY_SECONDS = (300, 900, 3600)  # after a failed or partial refresh: the first
 GRAPH_SECONDS = 60  # how often a newly loaded graph is looked for, and read before anyone asks
 STATE = {}  # "host", set by wire()
 LOG, LOG_LINES, LOG_KEPT, LOG_REFS = "lookups.jsonl", 5000, 4500, 20  # over LOG_LINES, the newest LOG_KEPT stay
+# The gateway refuses a whole answer in which its secret check (life-os-v7 authorization_gate.SECRET, copied here) finds
+# anything. It reads the answer as JSON, where a line end is two plain characters, so a label at the end of a line with
+# ordinary words below it counts. Such a text is hidden here, so the rest of the answer still arrives.
+_LABEL_VALUE = r"(?!(?-i:[`*]*[A-Z]+(?:[_-][A-Z]+)+[`*]*)(?![A-Za-z0-9]))"
+_GATE = re.compile(
+    r"(?i)(?:api[_-]?key|secret|password|token)\s*[:=]\s*"
+    + _LABEL_VALUE
+    + r"\S{8,}|-----BEGIN [A-Z ]*PRIVATE KEY|\b(?:ghp_|sk-|xox[abprs]-)[A-Za-z0-9_-]{10,}"
+)
 _DAY = r"(?:\d{4}-\d{2}-\d{2}|today(?:[+-]\d{1,3})?)"
 # The only shapes of a ref that are written: what else a caller sends, as the question in "memory:<what>", may hold words.
 _ID = re.compile(
@@ -104,13 +113,29 @@ def run(op, args, state=STATE):
     """One call, and its line in the lookup log."""
     started, answer, status, timed = time.monotonic(), None, "SOURCE_UNAVAILABLE", text.Timed(state.get("host"))
     try:
-        answer = _within(op, args, lambda asked: _run(op, asked, state, timed))
+        answer = _sendable(_within(op, args, lambda asked: _run(op, asked, state, timed)))
         return answer
     except Refused as refusal:
         status = refusal.reason
         raise
     finally:
         _log(state.get("host"), op, args, answer, status, started, timed)
+
+
+def _found(value):
+    return _GATE.search(repr(value)) or _GATE.search(repr(json.dumps(value)))
+
+
+def _sendable(value):
+    """The answer with no text in it that the gateway's secret check would refuse it for."""
+    if isinstance(value, dict):
+        return {k: _sendable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sendable(v) for v in value]
+    if not isinstance(value, str) or not _found(value):
+        return value
+    shown = _GATE.sub("[hidden]", value)
+    return "[hidden]" if _found(shown) else shown
 
 
 def _within(op, args, run_with):

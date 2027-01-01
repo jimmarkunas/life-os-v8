@@ -48,9 +48,11 @@ TOGETHER = 10  # memories that warm() asks for at once
 READ_MEMORIES = 10  # the nearest memories that brain_read of a memory ref gives
 QUESTION_BATCH = 0.05  # give simultaneous callers one short turn to join the same embedding request
 QUESTIONS = 8  # in one call at most: on the server twelve took 2.7 of the client's 3 seconds, and twenty at once all lost their vectors
+SEARCHES, WAIT = QUESTIONS, 60.0  # searches that run at once, as many as one model call holds; seconds one waits for its turn
 SETTLED = 120  # seconds after its last edit from which a page's edit time, which Notion gives by the minute, tells every later edit
 # the questions that wait for the model; hash of a memory's text -> its vector
 _MODEL, _BUSY, _ASKING, _VECTORS = threading.Condition(), [False], [], OrderedDict()
+_SEARCHING = threading.BoundedSemaphore(SEARCHES)
 _MADE_BY = [""]  # the model that made _VECTORS, as the host names it
 _KEPT, _KEEP, _PASS = {}, threading.Lock(), threading.Lock()  # name -> (the state of its file, what was made of it)
 CHECKED = "A reviewed Career Evidence record exists for this employer. Open it, and take its facts over this passage."
@@ -719,7 +721,7 @@ def _tickets(host, project, every=False):
     recent = "" if every else " AND (statusCategory != Done OR updated >= -90d)"
     jql = f"project = {project}{recent} ORDER BY updated DESC"
     for _ in range(PAGES):
-        params = {"jql": jql, "maxResults": 100, "fields": "summary,description,comment,status,updated"}
+        params = {"jql": jql, "maxResults": 100, "fields": "summary,description,comment,status,duedate,updated"}
         got = host.jira("/rest/api/3/search/jql", {**params, **({"nextPageToken": token} if token else {})})
         found += got.get("issues", [])
         token = got.get("nextPageToken")
@@ -752,7 +754,8 @@ def _source(host, db, row, listed, parents, rules):
         # every passage carries the title: a finished ticket must never read as open
         status = f.get("status") or {}
         done = ", done" if (status.get("statusCategory") or {}).get("key") == "done" else ""
-        title = f"{key} {f.get('summary', '')} [status: {status.get('name') or 'unknown'}{done}]"
+        due = f", due: {f['duedate']}" if f.get("duedate") else ""  # every passage of a ticket says when it is due
+        title = f"{key} {f.get('summary', '')} [status: {status.get('name') or 'unknown'}{due}{done}]"
         held_title = db.execute("SELECT title FROM doc WHERE ref = ?", (ref,)).fetchone()
         if ws and (held_title != (_hide(title),) or not _fresh(db, ref, f.get("updated", ""), row["ref"], ws)):
             notes = [f"{c.get('created', '')[:10]}: {_adf(c.get('body'))}" for c in (f.get("comment") or {}).get("comments", [])]
@@ -1156,6 +1159,7 @@ def _asked(question, record):
     return bool(keys & set(_TICKET_MENTION.findall(question.upper())) or len(name) >= 2 and name <= _said(question))
 
 
+_CARD = re.compile(r"\S+ (?P<name>.*) \[status: (?P<status>[^,\]]*)(?:, due: (?P<due>[\d-]+))?, done\]", re.DOTALL)
 _NAME_ENDS = re.compile(r"\s+[—–-]\s+|:\s|\s\(|;\s")  # what follows in a title says what to do, not what it is called
 _OF_A_TASK = re.compile(r"(?i)\b(?:status|due|deadline|done|finished|completed?|open|closed|progress|owner|owns?|yet|stands?|how far|where (?:are|is|am)|"
                         r"when (?:is|are|do|does|did|will)|(?:did|have|has) (?:i|we))\b")  # fmt: skip
@@ -1163,14 +1167,16 @@ _STATE_WORDS = _said("status due deadline done finish finished complete complete
 FEW = 50  # a word tells tickets apart when no more than one title in so many holds it
 
 
-def _meant(question, records):
+def _meant(question, records, guessed=None):
     """-> the ids of the tickets a question means: by number, or by name, when it holds every word of a title's name part, and
     not only two common ones. When it asks for a status, date or owner, the name part may also lack its first word ("Draft
     the …"), and with no such title the nearest is meant: the one that shares most of what the question is about, a word
-    that tells tickets apart among it. Titles alone decide, so the ticket need not be among the passages found."""
+    that tells tickets apart among it. Titles alone decide, so the ticket need not be among the passages found. `guessed`
+    takes those of them that the question does not name in full: they are never given as confirmed."""
     numbers = set(_TICKET_MENTION.findall(question.upper()))
     if numbered := {r["id"] for r in records if r.get("ticket") in numbers}:
         return numbered
+    guessed = set() if guessed is None else guessed
     titles = {r["id"]: str(r.get("name") or "") for r in records if r.get("ticket")}
     asked, whole = _said(question), {i: _said(t) for i, t in titles.items()}
     held = Counter(w for words in whole.values() for w in words)
@@ -1181,7 +1187,10 @@ def _meant(question, records):
     named = {i for i, name in names.items() if 2 <= len(name) and name <= asked and (len(name) > 2 or tells(name) or name == whole[i])}
     if named or not _OF_A_TASK.search(question):
         return named
+    if numbers:  # a ticket named by its number and not held: no other one stands in for it
+        return set()
     if named := {i for i, t in parts.items() if len(name := _said(re.sub(r"^\W*\w+", "", t))) >= 2 and name <= asked}:
+        guessed |= named
         return named
     weight = lambda words: sum(math.log((len(titles) + 1) / max(1, held[w])) for w in words)
     about, near = asked - _STATE_WORDS, {}
@@ -1191,7 +1200,26 @@ def _meant(question, records):
             own = weight(shared & names[i]) / (weight(names[i]) or 1)
             if len(shared) > 1 or own >= 0.5:
                 near[i] = (round(weight(shared), 6), round(own, 6))
-    return {i for i, much in near.items() if much == max(near.values())}
+    nearest = {i for i, much in near.items() if much == max(near.values())}
+    guessed |= nearest
+    return nearest
+
+
+def _done_cards(host, allowed, held):
+    """The finished tickets of the text index that the graph does not hold (it loads open ones, and epics), as records: a
+    question that names one gets it, and not an open ticket that merely sounds like it."""
+    try:
+        with _own(host) as db:
+            rows = db.execute("SELECT ref, ws, title, edited FROM doc WHERE ref LIKE 'jira:%' AND title LIKE '%, done]'").fetchall()
+    except (sqlite3.Error, OSError):
+        return []
+    known, out = {r.get("ticket") for r in held}, []
+    for ref, ws, title, edited in rows:
+        key, said = ref.removeprefix("jira:"), _CARD.fullmatch(title)
+        if ws in allowed and said and key not in known:
+            out.append({"id": f"{ws}/Task:{key}", "ws": ws, "kind": "Task", "key": key, "ticket": key, "name": said["name"],
+                        "status": said["status"], "due": said["due"], "source": "jira:index", "source_version": str(edited or "")[:10]})
+    return out
 
 
 def _newer_first(every):
@@ -1307,6 +1335,18 @@ def _mark(host, found, allowed):
 
 
 def brain_search(host, caller, question, workspace=None, limit=None):
+    """At most SEARCHES run at once and the others wait their turn: each has its time limits from its own start, so many
+    callers at once cannot use up each other's and leave every answer empty."""
+    _allowed(host, caller, workspace)  # a caller with no grant takes no turn
+    if not _SEARCHING.acquire(timeout=WAIT):
+        raise Refused("SOURCE_UNAVAILABLE")
+    try:
+        return _search(host, caller, question, workspace, limit)
+    finally:
+        _SEARCHING.release()
+
+
+def _search(host, caller, question, workspace, limit):
     began = time.monotonic()
     allowed, n = _allowed(host, caller, workspace), max(1, min(int(limit or LIMIT), MOST))
     own, rest, failed = [], [], []
@@ -1637,7 +1677,8 @@ def _truth(host, caller, passages, allowed, until, records=None, question=""):
     for p in candidates:
         for record in matched[id(p)]:
             by_record.setdefault(record["id"], (record, []))[1].append(p)
-    meant, last = _meant(question, records), sorted(candidates, key=lambda p: -p["score"])[:LIMIT][-1:]  # a ticket no passage led to stands after one that was found
+    guessed, records = set(), records + (_done_cards(host, allowed, records) if question else [])
+    meant, last = _meant(question, records, guessed), sorted(candidates, key=lambda p: -p["score"])[:LIMIT][-1:]  # a ticket no passage led to stands after one that was found
     by_record.update({r["id"]: (r, []) for r in records if r["id"] in meant and r["id"] not in by_record})
 
     current, differ, failed, older, newer = [], [], [], {}, set()  # newer: the owner's text against its record
@@ -1649,6 +1690,8 @@ def _truth(host, caller, passages, allowed, until, records=None, question=""):
         owner_item = _owner_passage(record, related or last) if record_owner else None
         if owner_item:
             owner_item["asked"] = record["id"] in meant
+            if record["id"] in guessed and owner_item["basis"] == "confirmed":
+                owner_item.update(basis="inferred", why_it_matters="the nearest ticket by name; the question does not name it in full")
             current.append(owner_item)
         unknown_owner = not owner_item or not owner_day
         if unknown_owner:
@@ -1765,6 +1808,10 @@ def _truth(host, caller, passages, allowed, until, records=None, question=""):
                    else "states a value the owner record does not have" if id(p) in newer
                    else "the passage is tied to the record but is not its current owner")
             p.update(basis="unverified", owner=_record_ref(first) or "unknown", why_it_matters=why)
+    unsure = {item["ref"]: item["why_it_matters"] for item in current if item["basis"] == "inferred"}
+    for p in passages:  # the own text of a ticket that was only guessed confirms nothing about the one asked for
+        if p.get("basis") == "confirmed" and p.get("ref") in unsure:
+            p.update(basis="inferred", why_it_matters=unsure[p["ref"]])
     return current, list(dict.fromkeys(failed)), differ
 
 

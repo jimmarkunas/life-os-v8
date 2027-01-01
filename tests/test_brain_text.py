@@ -263,6 +263,56 @@ class Text(unittest.TestCase):
         with sqlite3.connect(f"{self.host.folder}/text.sqlite") as db:
             self.assertEqual(db.execute(titles).fetchall(), [("KITE-1 Fly the kite [status: Done, done]",)])
 
+    def test_every_passage_of_a_ticket_says_when_it_is_due(self):  # SO-02 defect 1
+        read = self.host.jira
+
+        def dated(path, params):
+            got = read(path, params)
+            for issue in got.get("issues", ()):
+                if issue["key"] == "KITE-1":
+                    issue["fields"]["duedate"] = "2027-04-05"
+            return got
+
+        with mock.patch.object(self.host, "jira", dated), mock.patch("brain.sources.SOURCES_MARK", MARK), \
+             mock.patch.object(load, "workspaces", rule, create=True):
+            text.index(self.host)
+        found = text.brain_search(self.host, "bea", "when is fly the kite due")["passages"]
+        self.assertIn("due: 2027-04-05", next(p["title"] for p in found if p["ref"] == "jira:KITE-1"))
+
+    def test_a_done_card_named_by_the_question_is_given_and_a_guess_is_never_confirmed(self):  # SO-02 defect 2
+        held = _held({"x": {"ws": "Bytalos", "kind": "Task", "key": "SYN-1", "name": "Paint the harbour shed",
+                            "source": "jira:synthetic", "source_version": "2027-12-30", "status": "To Do"}})
+        with sqlite3.connect(f"{self.host.folder}/text.sqlite") as db:
+            db.execute("INSERT INTO doc (ref, ws, title, edited) VALUES ('jira:SYN-2', 'Bytalos', "
+                       "'SYN-2 Varnish the harbour oars [status: Done, due: 2027-02-01, done]', '2027-02-02')")
+        def top(question, caller="bea"):
+            with mock.patch.object(text.graph, "_graph", return_value=held):
+                return [p for p in text.brain_search(self.host, caller, question)["passages"] if p.get("owner_current")]
+
+        first = top("Is varnish the harbour oars done?")[0]
+        self.assertEqual((first["ref"], first["basis"]), ("jira:SYN-2", "confirmed"))
+        self.assertIn("status: Done\ndue: 2027-02-01", first["text"])
+        self.assertEqual([(p["ref"], p["basis"]) for p in top("What is the status of the harbour shed?")], [("jira:SYN-1", "inferred")])
+        self.assertEqual(top("What is the status of SYN-7, the harbour shed?"), [])  # no other ticket stands in for it
+        self.assertEqual(top("Is varnish the harbour oars done?", "pat"), [])  # pat holds no Bytalos
+
+    def test_many_searches_at_once_take_turns_and_each_is_whole(self):  # SO-02 defect 4
+        slow = threading.Lock()
+
+        def memory(caller, question):  # one slow store that all searches share
+            with slow:
+                time.sleep(0.05)
+            return []
+
+        self.host.memory = memory
+        with mock.patch.object(text, "END", 1.2), mock.patch.object(text, "TURN", 1.0), ThreadPoolExecutor(32) as pool:
+            found = list(pool.map(lambda n: text.brain_search(self.host, "pat", f"kite {n}"), range(32)))
+        self.assertEqual([got["could_not_read"] for got in found], [[]] * 32)
+        with mock.patch.object(text, "_SEARCHING", threading.BoundedSemaphore(1)) as one, mock.patch.object(text, "WAIT", 0.01):
+            one.acquire()
+            with self.assertRaises(Refused):  # said, not answered empty
+                text.brain_search(self.host, "pat", "kite")
+
     def test_jfm_text_and_load_rows_keep_text_search_with_one_index_read(self):
         self.host.list([*self.host.cells,
                         ["jira:project JFM", "Jim's goals and tasks in Jira, as text", "Personal", "text"],
@@ -1035,7 +1085,7 @@ class Text(unittest.TestCase):
         with mock.patch.object(text.graph, "_graph", return_value=held), mock.patch.object(text, "_v8", side_effect=lambda *a: [] if a[-1] else [dict(p) for p in pages]):
             shown = text.brain_search(self.host, "pat", "What is the status of Oar Varnish?")["passages"]
             other = text.brain_search(self.host, "pat", "How is the kite folded?")["passages"]
-        self.assertEqual((shown[0]["ref"], shown[0]["basis"], shown[0]["heading"]), ("jira:SYN-0", "confirmed", "Current owner record"))  # no passage led to it
+        self.assertEqual((shown[0]["ref"], shown[0]["basis"], shown[0]["heading"]), ("jira:SYN-0", "inferred", "Current owner record"))  # no passage led to it, and the name is not whole
         self.assertNotIn("asked", shown[0])
         self.assertFalse([p for p in [*shown[1:], *other] if p.get("owner_current")])
 

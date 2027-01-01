@@ -7,7 +7,8 @@
   agents.py gateway                           answers the one command the Edge Gateway's key may run here (SSH_ORIGINAL_COMMAND); see `gateway`
   agents.py layout < json                     APP-CC1 hands over the app's window layout it just read: {"on_screen": [local_... ids]}
   agents.py whoami PID,PID... [CHAT]          the name of the chat that runs one of these processes
-  agents.py advance                           started by a chat's own Stop or SessionStart: takes answered tasks one stage on, then ends
+  agents.py advance                           started by a chat's own Stop or SessionStart: takes answered tasks one stage on, then ends.
+                                              The gateway's key may ask for it too (`advance`); nothing runs it on a timer
   agents.py again TASK                        look once more at a stage that stopped, when its cause is gone: the next event reads all its evidence anew.
                                               After a verdict held for Jim's decision it starts that check once more, as a new task
   agents.py wait                              a Claude chat's own background hook (not in Orca): sleeps until a task comes, then wakes it
@@ -97,6 +98,13 @@ def gateway(command, text):
     if (spoken.group(1) if spoken else "1") != CONTRACT:
         return f"refused contract {CONTRACT}", 18
     name = words[0] if words else ""
+    if verb == "advance" and not words:  # one look at the delivery line, in a program of its own: the answer has only a few seconds
+        try:
+            subprocess.Popen([sys.executable, "-I", os.path.abspath(sys.argv[0]), "advance"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError:
+            return "refused not_started", 2
+        return "advance_started", 0
     if verb == "list" and not words:
         with store.snapshot():
             return "\n".join(rows().values()), 0

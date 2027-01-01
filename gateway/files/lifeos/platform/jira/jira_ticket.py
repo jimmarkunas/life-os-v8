@@ -27,7 +27,7 @@ from lifeos.platform.jira import ticket_check
 TICKET = re.compile(r"^(?:LIFE|LOS8)-[0-9]{1,6}$")
 LINKED = re.compile(r"^[A-Z][A-Z0-9]{1,9}-[0-9]{1,7}$")
 TENANT = {"Personal": "personal"}
-FIELDS = "summary,status,issuelinks,parent,issuetype,created,description,subtasks"
+FIELDS = "summary,status,issuelinks,parent,issuetype,created,description,subtasks,duedate"
 TIMEOUT = 10
 WORK_JQL = (
     "(project = JFM OR assignee = currentUser()) AND statusCategory != Done AND issuetype != Epic "
@@ -46,7 +46,7 @@ OPEN_JQL = "project = JFM AND statusCategory != Done ORDER BY updated DESC"
 WORK_DEFAULT, WORK_MAX, SUMMARY_MAX = 15, 25, 120
 OPS = {
     "jira_ticket": (
-        "The canonical Jira record of one ticket as ids only: its key, status word, the tickets it blocks, the tickets that block it, its parent key, its type, its creation date and open_steps, the number of its unticked checkboxes and unfinished sub-tasks; never any text. With done_when=yes also the number of lines in its Done when list and a hash of them, or why there is no such list. Or ask before making a LOS8 ticket: give proposed (and no ticket) as JSON text with type, summary, description, parent, components and fix_versions; the answer is allow or refuse with a code, one sentence, the ticket to reuse and similar keys. Read only, with provenance.",
+        "The canonical Jira record of one ticket as ids only: its key, status word, the tickets it blocks, the tickets that block it, its parent key, its type, its creation date and open_steps, the number of its unticked checkboxes and unfinished sub-tasks, its due date and a hash of its description; never any text. With done_when=yes also the number of lines in its Done when list and a hash of them, or why there is no such list. Or ask before making a LOS8 ticket: give proposed (and no ticket) as JSON text with type, summary, description, parent, components and fix_versions; the answer is allow or refuse with a code, one sentence, the ticket to reuse and similar keys. Read only, with provenance.",
         {"ticket": ("str", False), "proposed": ("str", False), "done_when": ("str", False), "workspace": ("str", False)},
     ),
     "jira_open_work": (
@@ -151,6 +151,9 @@ def reader(base, email, token, opener=urllib.request.urlopen):
             "type": kind if isinstance(kind, str) else None,
             "created": created if isinstance(created, str) else None,  # a ticket moved from another project keeps its first date
             "open_steps": _open_steps(fields),
+            "due": fields.get("duedate") if isinstance(fields.get("duedate"), str) else None,
+            # what the ticket asks for, as a hash: ticking a box changes neither its words nor this
+            "text_sha256": hashlib.sha256(" ".join(_words(fields.get("description")).split()).encode()).hexdigest(),
             "_approval_event_id": approval_event.event_id("".join(_plain(fields.get("description"), []))),
             **({"done_when": done_when(fields.get("description"))} if listed else {}),
         }

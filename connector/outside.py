@@ -9,7 +9,7 @@ from pathlib import Path
 from connector import store
 
 FRESH = 300  # seconds an answer about Jira counts as read now
-PR_FIELDS = "number,title,state,isDraft,isCrossRepository,headRefName,headRefOid,mergeCommit,commits,statusCheckRollup,files,changedFiles"
+PR_FIELDS = "number,title,state,isDraft,isCrossRepository,mergeable,updatedAt,headRefName,headRefOid,mergeCommit,commits,statusCheckRollup,files,changedFiles"
 
 
 def github(*words):

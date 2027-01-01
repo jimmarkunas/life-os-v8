@@ -6,6 +6,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from connector import naming, outside, store, work
@@ -26,6 +27,9 @@ RUNS = (  # a file -> every place that runs it, with its path there; "" when it 
 RELEASER = "app-cc2"  # its fixed job in AGENTS.md; only when its chat is closed, the builder releases
 PROVEN_FIRST = ("brain/", "gateway/files/")  # V8's own code there is released only after a passed run on real data (LOS8-44), as the lock itself says
 LOCK = "/opt/lifeos-release-lock/lock.py"  # on the server, root's own copy
+REAL_RUNS_UNTIL = "2027-03-31"  # Jim: "Yes real-data runs", Jan 1 2027 (LOS8-59); after this day the connector starts none
+NO_RECORD = ("its release changes code of V8 (brain/ or gateway/files/), and there is no real-data record: the lock has no PASS of the last 24 hours "
+             "for the gateway folder of this commit")
 ABOUT_RELEASE = re.compile(r"(?is)(?=.*(?:gateway|refresh))(?=.*(?:releas|deploy|switch|roll(?:ed|ing)? ?back))")
 REFRESH_RAN = "/var/lib/lifeos-graph-refresh/brain-sources.json"  # written when the brain's load is done, and only then
 REFRESH_MAX = 540  # seconds the refresh's unit gives that load: one that ended later than this after the switch began after it
@@ -121,7 +125,7 @@ def unreleased(pr, revision):
         changes_code |= any(name.startswith(PROVEN_FIRST) and place in places(name) and before.get(name) != after.get(name) for name in {*before, *after})
         missing[place] = live
     if changes_code and not proven(revision):
-        barred.append("its release changes code of V8 (brain/ or gateway/files/), and there is no real-data record: the lock has no PASS of the last 24 hours for the gateway folder of this commit")
+        barred.append(NO_RECORD)
     return ({}, "; ".join(dict.fromkeys(barred))) if barred else (missing, "")
 
 
@@ -204,6 +208,14 @@ def releasers(flow):
     if RELEASER not in judged and (naming.live(naming.window(RELEASER)) or work.startable(RELEASER)):
         return [RELEASER]
     return [name for name in writer(flow) if name not in judged]
+
+
+def runners(flow, pr):
+    """Who may start the real-data run: the releaser, which has the server's login, and only when it did not write the change. No second choice."""
+    wrote = {flow["builder"], *(who["name"].lower() for one in pr["commits"] for who in one["authors"])}
+    if time.strftime("%Y-%m-%d") > REAL_RUNS_UNTIL or RELEASER in wrote or not (naming.live(naming.window(RELEASER)) or work.startable(RELEASER)):
+        return []
+    return [RELEASER]
 
 
 def places(name):

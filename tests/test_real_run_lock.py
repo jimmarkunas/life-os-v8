@@ -206,6 +206,15 @@ class Lock(unittest.TestCase):
         self.assertEqual((lock.history()[-1]["why"][0]["at once"]["error"], lock.history()[-1]["why"][0]["at once"]["status"]), ("other", "other"))
         self.assertNotRegex((self.home / "runs.jsonl").read_text(), "secret|SECRET|blue")
 
+    def test_one_word_of_the_release_is_not_kept_and_a_known_name_is(self):
+        new = self.release("gateway", "new", **{"vendor/brain/text.py": "A = 2"})
+        self.real_run(new, error="Smith", status="Bytalos")
+        found = lock.history()[-1]["why"][0]["at once"]
+        self.assertEqual((found["error"], found["status"]), ("other", "other"))
+        self.assertEqual(lock.diagnosis({"page": "x", "expect": []}, {"answer": {"error": "Carol"}, "status": "Carol"})["reason"], "other")
+        self.assertNotRegex((self.home / "runs.jsonl").read_text(), "Smith|Bytalos|Carol")
+        self.assertEqual([lock.token(name) for name in ("partial", "TIMEOUT", "TimeoutError", ["ok"])], ["partial", "TIMEOUT", "TimeoutError", "other"])
+
     def test_a_run_of_the_live_folder_is_for_comparison_and_gives_no_verdict(self):
         new = self.release("gateway", "new", **{"vendor/brain/text.py": "A = 2"})
         self.real_run(new)

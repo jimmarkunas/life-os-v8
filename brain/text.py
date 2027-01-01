@@ -31,7 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 
 from brain import graph, load, sources, states
-from brain.contract import WORKSPACES, Refused
+from brain.contract import FIELDS, OWNERS, WORKSPACES, Refused
 
 V7_WS = "Personal"  # V7's section file has no workspace column; what V8 does not own there is what V7 gives Personal
 SHOWN, READ, LIMIT, MOST = 2500, 12000, 8, 20  # characters shown of a passage and of a read part; passages given, at most
@@ -1046,21 +1046,30 @@ def _turns(own, rest, n):
     """His listed documents and everything else in turn, the closer of each two first. By score alone, the far larger body
     of other pages (job postings, plans) reads like a question and pushes his documents out of the answer. Each document
     has one place before any has a second, and the best memory is among the first `n` when it is as near as one of them."""
-    near = lambda p: -p["score"]
+    near = lambda p: (p.get("basis") == "superseded", -p["score"], not p.get("owner_current", False))
     own, rest = sorted(own, key=near), sorted(rest, key=near)
     every = [p for pair in itertools.zip_longest(own, rest) for p in sorted((x for x in pair if x), key=near)]
+    history = [p for p in every if p.get("basis") == "superseded"]  # takes no document's place and no memory's
     seen, first, further = set(), [], []
-    for p in every:
-        document = id(p) if p["source"] == "memory" else p["ref"]
+    for p in (p for p in every if p.get("basis") != "superseded"):
+        # a record's current values are not a section of the document that has its ref
+        document = id(p) if p["source"] == "memory" else (p["ref"], bool(p.get("owner_current")))
         (further if document in seen else first).append(p)
         seen.add(document)
     every = first + further
+    for record in [p for p in every if p.get("owner_current")]:  # the record stands before what is older than it
+        older = next((i for i, p in enumerate(every) if p.get("older_than", {}).get("ref") == record["ref"]), len(every))
+        if older < every.index(record):
+            every.remove(record)
+            every.insert(older, record)
     shown = every[:n]
     best = max((p for p in every if p["source"] == "memory"), key=lambda p: p["score"], default=None)
     if best and len(shown) > 1 and best not in shown and best["score"] >= min(p["score"] for p in shown):
         every.remove(best)
+        if every[n - 1].get("owner_current") and best.get("older_than", {}).get("ref") == every[n - 1]["ref"]:
+            every.insert(n - 2, every.pop(n - 1))
         every.insert(n - 1, best)
-    return every
+    return every + history
 
 
 def _employers(name):
@@ -1137,9 +1146,27 @@ def brain_search(host, caller, question, workspace=None, limit=None):
         finally:
             _stage(host, None)
     held = _allowed(host, caller, workspace)  # again before the answer leaves
-    every = _turns([p for p in own if p["ws"] in held], [p for p in rest if p["ws"] in held], n)
-    found, least = every[:n], min((p["score"] for p in every[:n]), default=0)
-    beyond = [{k: p[k] for k in ("ref", "title", "edited")} for p in every[n:] if p["score"] >= least]  # as near as one shown
+    current, owner_failed, truth_differ = _truth(host, caller, own + rest, held, began + END)
+    every = _turns([p for p in own if p["ws"] in held], [p for p in [*rest, *current] if p["ws"] in held], n)
+    current_rows = [p for p in every if p.get("basis") != "superseded"]
+    history = [p for p in every if p.get("basis") == "superseded"]
+    found = [*current_rows[:n], *history[:max(0, n - min(n, len(current_rows)))]]
+    superseded_history, seen_history = [], set()
+    for p in every:
+        candidates = []
+        if p.get("basis") == "superseded":
+            candidates.append({"ref": p.get("ref"), "date": p.get("edited"), "superseded_by": p.get("superseded_by")})
+        candidates.extend({"ref": claim.get("source") or p.get("ref"), "date": claim.get("date"),
+                           "superseded_by": claim.get("superseded_by")}
+                          for claim in p.get("record_claims", ()) if claim.get("basis") == "superseded")
+        for item in candidates:
+            marker = (item.get("ref"), item.get("date"), json.dumps(item.get("superseded_by"), sort_keys=True))
+            if marker not in seen_history:
+                seen_history.add(marker)
+                superseded_history.append(item)
+    selected = {id(p) for p in found}
+    least = min((p["score"] for p in current_rows[:n]), default=0)
+    beyond = [{k: p[k] for k in ("ref", "title", "edited")} for p in current_rows if id(p) not in selected and p["score"] >= least]
     _stage(host, "checked records")
     try:
         _mark(host, found, held)
@@ -1151,23 +1178,345 @@ def brain_search(host, caller, question, workspace=None, limit=None):
         failed.extend(_kept_from_before(host, found))
     except Exception:  # noqa: BLE001
         failed.append("source states")
+    failed.extend(owner_failed)
     status = "partial" if failed else ("ok" if found else "empty")
-    return {"status": status, "passages": found, "could_not_read": failed, "as_of": _now(), "beyond": beyond, "differ": _differ(found, every)}
+    return {"status": status, "passages": found, "could_not_read": list(dict.fromkeys(failed)), "as_of": _now(), "beyond": beyond,
+            "differ": truth_differ, "superseded_history": superseded_history}
 
 
-def _differ(found, every):
-    """Two sources with a section of the same title and heading and another text, at least one of them shown. Whether they
-    contradict each other is for the reader: both are named, with their dates."""
-    held, out = {}, []
-    for p in every:
-        if p["source"] != "memory" and p["title"]:
-            held.setdefault((p["title"].casefold(), p["heading"].casefold()), {}).setdefault(p["ref"], p)
-    for same in held.values():
-        if len({p["text"] for p in same.values()}) > 1 and any(p in found for p in same.values()):
-            first = next(iter(same.values()))
-            out.append({"about": " — ".join(x for x in (first["title"], first["heading"]) if x)[:120], "field": "text",
-                        "values": [{"source": p["ref"], "date": p["edited"][:10] or "unknown"} for p in list(same.values())[:4]]})  # fmt: skip
-    return out
+_PAGE_ID = re.compile(r"(?i)(?<![0-9a-f])[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}(?![0-9a-f])")
+_TICKET_MENTION = re.compile(r"(?<![A-Z0-9-])[A-Z][A-Z0-9]{0,9}-\d{1,7}(?![A-Z0-9-])")
+_REPLACES = re.compile(r"\b(?:replaces|changed\s+from)\b", re.IGNORECASE)
+_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+_MONTH_WORD = r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+# a date complete with day, month and year, or an explicit range of days
+_DATE = re.compile(
+    rf"(?i)\b(?:(?P<iso>\d{{4}}-\d{{2}}-\d{{2}})|(?P<nm>\d{{1,2}})/(?P<nd>\d{{1,2}})/(?P<ny>\d{{4}})"
+    rf"|(?P<month>{_MONTH_WORD})\s+(?P<day>\d{{1,2}})(?:\s*[-–—]\s*(?P<end>\d{{1,2}}))?,?\s+(?P<year>\d{{4}})"
+    rf"|(?P<day2>\d{{1,2}})\s+(?P<month2>{_MONTH_WORD}),?\s+(?P<year2>\d{{4}}))\b")
+_WEEKDAY = re.compile(r"(?i)\b(?:mon|tues|wednes|thurs|fri|satur|sun)day\b")
+_DATE_FIELDS = frozenset(("due", "day", "decided", "connected_on"))
+_STATUS_VALUES = {
+    "Task": ("To Do", "In Progress", "Done", "Open", "Closed", "Reopened", "Blocked", "Cancelled", "Canceled", "Resolved", "In Review", "Waiting", "Backlog", "Planned", "Active", "On Hold"),
+    "Project": ("To Do", "In Progress", "Done", "Open", "Closed", "Active", "Paused", "On Hold", "Cancelled", "Canceled", "Complete", "Completed"),
+    "Goal": ("To Do", "In Progress", "Done", "Open", "Closed", "Active", "Paused", "On Hold", "Cancelled", "Canceled", "Achieved", "Complete", "Completed"),
+    "Decision": ("Proposed", "Approved", "Rejected", "Accepted", "Superseded", "Replaced", "Active", "Inactive", "Open", "Closed"),
+    "Commitment": ("Open", "Closed", "Done", "Pending", "In Progress", "Cancelled", "Canceled"),
+}
+
+
+def _dates(line):
+    """-> (start of the span, its end, first day, last day) of each complete date, the days as ISO text."""
+    for m in _DATE.finditer(line):
+        try:
+            if m["iso"]:
+                first = last = datetime.date.fromisoformat(m["iso"])
+            elif m["nm"]:
+                first = last = datetime.date(int(m["ny"]), int(m["nm"]), int(m["nd"]))
+            else:
+                year, month = int(m["year"] or m["year2"]), _MONTHS.index((m["month"] or m["month2"])[:3].casefold()) + 1
+                first = datetime.date(year, month, int(m["day"] or m["day2"]))
+                last = datetime.date(year, month, int(m["end"])) if m["end"] else first
+        except ValueError:
+            continue
+        yield m.start(), m.end(), first.isoformat(), last.isoformat()
+
+
+def _span(first, last):
+    return first if first == last else f"{first}..{last}"
+
+
+def _same_value(field, old, current):
+    """Whether `old`, as read from a line, says what the record says. A record date that is no date says nothing."""
+    if field in _DATE_FIELDS:
+        day = str(current)[:10]
+        first, _, last = old.partition("..")
+        return not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) or first <= day <= (last or first)
+    return old.casefold() == str(current).casefold()
+
+
+def _identity_tokens(passage):
+    """Only explicit record keys, page ids, or a direct source ref count as identity."""
+    body = " ".join(str(passage.get(k) or "") for k in ("title", "heading", "text"))
+    keys = set(_TICKET_MENTION.findall(body))
+    ref = str(passage.get("ref") or "")
+    if ref.startswith("jira:") and _TICKET.fullmatch(ref.partition(":")[2]):
+        keys.add(ref.partition(":")[2])
+    pages = {value.replace("-", "").casefold() for value in _PAGE_ID.findall(body)}
+    if ref.startswith("notion:"):
+        pages.add(ref.partition(":")[2].replace("-", "").casefold())
+    return keys, pages
+
+
+def _explicit_identity(passage):
+    keys, pages = _identity_tokens(passage)
+    body = " ".join(str(passage.get(k) or "") for k in ("title", "heading", "text"))
+    return bool(keys or _PAGE_ID.search(body))
+
+
+def _record_ref(record):
+    source, key = str(record.get("source") or ""), str(record.get("key") or "")
+    if source.startswith("jira:") and key:
+        return f"jira:{key}"
+    if source.startswith("notion:") and key:
+        return f"notion:{key.replace('-', '')}"
+    if source and key:
+        return f"{source}:{key}"
+    return source
+
+
+def _tokens(record):
+    """The record's key and id, as they may stand in a text."""
+    ident = str(record.get("id") or "")
+    return [t for t in dict.fromkeys((ident, ident.rsplit(":", 1)[-1], str(record.get("key") or ""))) if t]
+
+
+def _word(token):
+    return rf"(?<![\w-]){re.escape(token)}(?![\w-])"
+
+
+def _on(record, text):
+    return any(token in text and re.search(_word(token), text) for token in _tokens(record))
+
+
+def _name_pattern(record):
+    words = str(record.get("name") or "").split()
+    return r"(?i)(?<!\w)" + r"\s+".join(map(re.escape, words)) + r"(?!\w)" if words else None
+
+
+def _titled(record, text):
+    """The full title, of three words at least: enough to say a text is older, never that it is wrong."""
+    words = str(record.get("name") or "").split()
+    return bool(len(words) >= 3 and words[0].casefold() in text.casefold() and re.search(_name_pattern(record), text))
+
+
+def _body(passage):
+    return "\n".join(str(passage.get(k) or "") for k in ("title", "heading", "text"))
+
+
+def _keyed(passage, record):
+    """Tied by key or id: it stands in the passage, or the passage is the record's own source."""
+    ident = str(record.get("id") or "").rsplit(":", 1)[-1].replace("-", "").casefold()
+    body = _body(passage)
+    return (passage.get("ref") == _record_ref(record) or _on(record, body)
+            or ident in {x.replace("-", "").casefold() for x in _PAGE_ID.findall(body)})
+
+
+def _matches_record(passage, record):
+    return passage.get("ws") == record.get("ws") and (_keyed(passage, record) or _titled(record, _body(passage)))
+
+
+def _line_values(line, record, others=()):
+    """-> {field: value} that one line states of this record and of no other, when it says nothing else: beside the record's
+    key and name, one date and one status, only the words listed here may stand. A date is a field's only when the line
+    names it: "due:", "deadline is", or "due" right before it. Any other word may change the meaning, and the line is then
+    not read."""
+    if "?" in line or not _on(record, line):
+        return {}
+    tokens, ref = _tokens(record), _record_ref(record)
+    if any(_record_ref(o) != ref and (_on(o, line) or _titled(o, line)) for o in others) or set(_TICKET_MENTION.findall(line)) - set(tokens):
+        return {}
+    rest = re.sub(_name_pattern(record), " ", line) if _name_pattern(record) else line
+    for token in sorted(tokens, key=len, reverse=True):
+        rest = re.sub(_word(token), " ", rest)
+    rest = _WEEKDAY.sub(" ", rest)
+    kind, fields, values = record.get("kind"), [f.removesuffix("[]") for f in FIELDS.get(record.get("kind"), ())], {}
+    date_field, dates = next((f for f in fields if f in _DATE_FIELDS), None), list(_dates(rest))
+    if date_field and len(dates) == 1:
+        start, end, first, last = dates[0]
+        label = r"due(?:\s+date)?|deadline" if date_field == "due" else date_field.replace("_", r"\s+")
+        bare = "due" if date_field == "due" else label
+        if named := re.search(rf"(?i)(?<![\w-])(?:(?:{label})\s*(?::|\bis\b)|{bare})\s*$", rest[:start]):
+            values[date_field], rest = _span(first, last), f"{rest[:named.start()]} {rest[end:]}"
+    vocabulary = sorted({*_STATUS_VALUES.get(kind, ()), str(record.get("status") or "")} - {""}, key=len, reverse=True)
+    if "status" in fields and vocabulary:
+        found = list(re.finditer(rf"(?i)(?<![\w-])(?:{'|'.join(map(re.escape, vocabulary))})(?![\w-])", rest))
+        if len(found) == 1 and (re.search(r"(?i)\bstatus\b", rest) or any(  # or: key, "is" or a colon, value, end of clause
+                re.search(rf"{_word(token)}\s*(?::|\bis\b)\s*(?i:{re.escape(found[0][0])})\s*(?=$|[.;,|)!])", line) for token in tokens)):
+            values["status"], rest = found[0][0], f"{rest[:found[0].start()]} {rest[found[0].end():]}"
+    allowed = {"is", "has", "status", "of", str(kind).casefold()}
+    if any(word.casefold() not in allowed for word in re.findall(r"\w+", rest)):
+        return {}
+    return values
+
+
+def _lines_of(passage):
+    return [x for x in _body(passage).splitlines() if x.strip()]
+
+
+def _record_owner(record):
+    prefixes = OWNERS.get(record.get("kind"), ())
+    source = str(record.get("source") or "")
+    return source if any(source.startswith(prefix) for prefix in prefixes) else ""
+
+
+def _owner_passage(record, related):
+    owner = _record_owner(record)
+    ref, version = _record_ref(record), record.get("source_version")
+    if not owner or not ref:
+        return None
+    fields = [f.removesuffix("[]") for f in FIELDS.get(record.get("kind"), ())]
+    details = [f"{field}: {record[field]}" for field in fields if record.get(field) not in (None, "", "unknown", [])]
+    text = "\n".join([str(record.get("name") or record.get("key") or record.get("kind") or "record"), *details])
+    return {"ref": ref, "source": ref.partition(":")[0], "ws": record.get("ws"), "title": record.get("name") or record.get("key") or "record",
+            "heading": "Current owner record", "text": text, "more": False, "edited": version or "", "score": max((p.get("score", 0) for p in related), default=0),
+            "basis": "confirmed" if version else "unknown", "owner": ref, "owner_current": True,
+            "conflicts": list(record.get("conflicts", ())), "missing": [] if version else ["owner revision"],
+            "why_it_matters": "the owning source decides the current record value"}
+
+
+def _replacement_rows(host, ws, owner):
+    """What the owner's own held text says it replaces; never fetches another source or indexes a new one."""
+    try:
+        with _own(host) as db:
+            return db.execute("SELECT text, edited FROM passage WHERE ws = ? AND ref = ?", (ws, owner)).fetchall()
+    except sqlite3.Error:
+        return []
+
+
+def _truth(host, caller, passages, allowed, until, records=None):
+    """Resolve exact same-workspace record references against one held, merged graph read before final ranking."""
+    candidates = list(passages)
+    if not candidates:
+        return [], [], []
+    if records is None:
+        _stage(host, "owner records")
+        try:
+            if time.monotonic() >= until:
+                raise TimeoutError("owner")
+            held = _by(until, lambda: graph._graph(host, caller, frozenset(allowed)))
+            records = list(held.records.values())
+        except Exception:  # noqa: BLE001
+            failed = sorted({f"jira:{key}" for p in passages for key in _identity_tokens(p)[0]})
+            for p in passages:
+                if _explicit_identity(p):
+                    p.update(basis="unknown", owner="unknown", missing=["owner could not be read"],
+                             why_it_matters="the owner was unavailable within the search time limit")
+                else:
+                    p.update(basis="unverified", owner="unknown", why_it_matters="no held record identity was established")
+            return [], failed, []
+        finally:
+            _stage(host, None)
+    else:
+        records = list(records)
+    matched = {id(p): [r for r in records if _matches_record(p, r)] for p in candidates}
+    by_record = {}
+    for p in candidates:
+        for record in matched[id(p)]:
+            by_record.setdefault(record["id"], (record, []))[1].append(p)
+
+    current, differ, failed, older = [], [], [], {}
+    resolved = {id(p): [] for p in passages}
+    for record, related in by_record.values():
+        record_owner = _record_owner(record)
+        owner_ref, owner_day = _record_ref(record), str(record.get("source_version") or "")[:10]
+        owner_day = owner_day if re.fullmatch(r"\d{4}-\d{2}-\d{2}", owner_day) else ""
+        owner_item = _owner_passage(record, related) if record_owner else None
+        if owner_item:
+            current.append(owner_item)
+        unknown_owner = not owner_item or not owner_day
+        if unknown_owner:
+            failed.append(owner_ref or "owner")
+
+        title = str(record.get("name") or record.get("key") or record.get("id"))
+        stated = []  # (what the owner's text says it replaces, the day it says so)
+        if not unknown_owner:
+            _stage(host, "replacement statements")
+            try:
+                for body, edited in _replacement_rows(host, record.get("ws"), owner_ref):
+                    for line in str(body or "").splitlines():
+                        for said in _REPLACES.finditer(line):
+                            after = line[said.end():].lstrip(" :")
+                            date = next((_span(a, b) for start, _, a, b in _dates(after) if start == 0), None)
+                            word = next((v for v in _STATUS_VALUES.get(record.get("kind"), ())
+                                         if re.match(rf"(?i){re.escape(v)}(?![\w-])", after)), None)
+                            stated += [(value.casefold(), str(edited or "")[:10]) for value in (date, word) if value]
+            finally:
+                _stage(host, None)
+        field_sources = {}
+        for p in related:
+            passage_day = str(p.get("edited") or "")[:10]
+            passage_day = passage_day if re.fullmatch(r"\d{4}-\d{2}-\d{2}", passage_day) else ""
+            if not unknown_owner and passage_day and passage_day < owner_day:
+                if owner_day > older.get(id(p), {}).get("date", ""):
+                    older[id(p)] = {"ref": owner_ref, "date": owner_day}
+            if not _keyed(p, record):
+                continue
+            for line in _lines_of(p):
+                vals = _line_values(line, record, matched[id(p)])
+                if unknown_owner:
+                    for field, value in vals.items():
+                        field_sources.setdefault(field, {}).setdefault(p.get("ref"), value)
+                    continue
+                if not passage_day or not _on(record, line):
+                    continue
+                marks = {field: (value, {"ref": owner_ref, "date": owner_day}) for field, value in vals.items()
+                         if passage_day < owner_day and record.get(field) not in (None, "") and not _same_value(field, value, record[field])}
+                alone = not any(_record_ref(o) != owner_ref and _on(o, line) for o in matched[id(p)])
+                dates = [_span(a, b) for _, _, a, b in _dates(line)]
+                for field, value in vals.items():
+                    when = next((day for old, day in stated if old == value.casefold() and day > passage_day), None)
+                    if when:
+                        marks.setdefault(field, (value, {"ref": owner_ref, "date": when}))
+                for field, (value, replacement) in marks.items():
+                    resolved[id(p)].append({"record": title, "record_ref": owner_ref, "kind": record.get("kind"), "field": field,
+                                            "value": value, "line": line, "basis": "superseded", "owner": owner_ref,
+                                            "source": p.get("ref", "unknown"), "date": passage_day, "superseded_by": replacement})
+                # A newer memory that says it replaces a value is evidence against the owner, not authority over it.
+                if p.get("source") == "memory" and passage_day > owner_day and alone and _REPLACES.search(line):
+                    words = [w for w in _STATUS_VALUES.get(record.get("kind"), ()) if re.search(rf"(?i)(?<![\w-]){w}(?![\w-])", line)]
+                    for field, found in (("due", dates), ("status", words)):
+                        differing = [x for x in found if record.get(field) and not _same_value(field, x, record[field])]
+                        if len(differing) != 1:
+                            continue
+                        conflict = {"field": field, "value": differing[0], "source": p.get("ref", "memory"), "date": passage_day}
+                        if conflict not in owner_item["conflicts"]:
+                            owner_item["conflicts"].append(conflict)
+                        differ.append({"about": title, "field": field, "values": [
+                            {"value": record[field], "source": owner_ref, "date": owner_day},
+                            {"value": differing[0], "source": p.get("ref", "memory"), "date": passage_day}]})
+
+        if unknown_owner:
+            for p in related:
+                p.update(basis="unknown", owner=owner_ref or "unknown", missing=["current owner"],
+                         why_it_matters="the current owner could not be established")
+            for field, values in field_sources.items():
+                if len(set(values.values())) > 1:
+                    differ.append({"about": str(record.get("name") or record.get("key") or record.get("id")), "field": field,
+                                   "values": [{"value": value, "source": src,
+                                               "date": next((p.get("edited", "")[:10] or "unknown" for p in related if p.get("ref") == src), "unknown")}
+                                              for src, value in values.items()]})
+        elif record.get("conflicts"):
+            for conflict in record["conflicts"]:
+                differ.append({"about": str(record.get("name") or record.get("key") or record.get("id")), "field": conflict["field"],
+                               "values": [{"value": record.get(conflict["field"], "unknown"), "source": owner_ref, "date": owner_day or "unknown"},
+                                          {"value": conflict["value"], "source": conflict["source"], "date": conflict["date"]}]})
+    for p in passages:
+        related_records = matched.get(id(p), [])
+        claims = p["record_claims"] = resolved[id(p)]
+        if id(p) in older:
+            p["older_than"] = older[id(p)]
+        text_lines, marked = [x for x in str(p.get("text") or "").splitlines() if x.strip()], {c["line"] for c in claims}
+        # the value is marked, not the passage: only a passage that is nothing but such lines goes to history
+        if claims and text_lines and not p.get("more") and all(x in marked for x in text_lines):
+            p.update(basis="superseded", owner=claims[0]["owner"], superseded_by=claims[0]["superseded_by"],
+                     why_it_matters="this older value remains as record history")
+            continue
+        if not related_records:
+            p.update(basis="unverified", owner="unknown", why_it_matters="no same-workspace record identity was established")
+            continue
+        first = related_records[0]
+        if any(not _record_owner(r) or not r.get("source_version") for r in related_records):
+            p.update(basis="unknown", owner=_record_ref(first) or "unknown", missing=["current owner"],
+                     why_it_matters="the current owner could not be established")
+        elif (not claims and len(related_records) == 1 and p.get("ref") == _record_ref(first)
+              and str(p.get("edited") or "")[:10] >= str(first.get("source_version"))[:10]):
+            p.update(basis="confirmed", owner=_record_ref(first), why_it_matters="the owning source states this record value")
+        else:
+            why = (f"edited before the date of {older[id(p)]['ref']}, {older[id(p)]['date']}" if id(p) in older
+                   else "the passage is tied to the record but is not its current owner")
+            p.update(basis="unverified", owner=_record_ref(first) or "unknown", why_it_matters=why)
+    return current, list(dict.fromkeys(failed)), differ
 
 
 # ---------------------------------------------------------------------------------------------- brain_read
@@ -1513,6 +1862,26 @@ def brain_read(host, caller, ref, part=None):
         raise Refused("UNKNOWN_REF")
     if "children" in got:
         got["children"] = _seen(host, ws, ref, got["children"], allowed)
+    if kind not in ("history", "calendar", "recent"):
+        original = got.get("text", "")
+        evidence = _passage(ref, kind, ws or V7_WS, got.get("title", ""), "", (original, len(original) > SHOWN),
+                            got.get("edited", ""), 0)
+        _, owner_failed, differ = _truth(host, caller, [evidence], set(spaces or allowed), time.monotonic() + END)
+        got.update(basis=evidence.get("basis", "unverified"), owner=evidence.get("owner", "unknown"),
+                   record_claims=evidence.get("record_claims", []))
+        for field in ("superseded_by", "older_than"):
+            if evidence.get(field):
+                got[field] = evidence[field]
+        history = [{"ref": claim.get("source") or ref, "date": claim.get("date"), "superseded_by": claim.get("superseded_by")}
+                   for claim in evidence.get("record_claims", ()) if claim.get("basis") == "superseded"]
+        if evidence.get("basis") == "superseded" and not history:
+            history.append({"ref": ref, "date": got.get("edited"), "superseded_by": evidence.get("superseded_by")})
+        if history:
+            got["superseded_history"] = history
+        if differ:
+            got["differ"] = differ
+        if owner_failed:
+            got.update(status="partial", could_not_read=owner_failed)
     got["title"], text = _hide(got["title"]), _hide(got.pop("text"))
     parts = max(1, math.ceil(len(text) / READ))
     if part > parts:

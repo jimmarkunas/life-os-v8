@@ -279,6 +279,24 @@ class ProactiveOverlay(unittest.TestCase):
         self.assertEqual(unread["not_checked"], [proactive.GRAPH])
         self.assertIn(proactive.GRAPH, unread["text"])
 
+    def test_signal_records_use_the_shared_brain_resolver_before_the_briefing(self):
+        from brain import text as brain_text
+
+        task = record("Task", "SYN-7", "Synthetic task", source="jira:jfm", status="To Do", due="2026-12-30")
+        candidate = signal(f"risk:{task['id']}", source="jira:jfm", ref="SYN-7", score=9)
+        host = made.Host(tempfile.mkdtemp())
+
+        def resolve(_host, _caller, passages, scope, _until, records=None):
+            passages[0]["basis"] = "unknown"
+            return [], [], []
+
+        with mock.patch.object(brain_text, "_truth", side_effect=resolve), \
+             mock.patch.object(proactive, "_brain_rows", return_value=([task], [], {WS}, {})), \
+             mock.patch.object(proactive, "detect", return_value=[candidate]):
+            answer = proactive.for_caller(None, lambda: set(), "client", TODAY, access=None, brain_host=host)
+        self.assertEqual((answer["items"][0]["confirmed"], "owner was not established" in answer["items"][0]["why_now"]),
+                         (False, True))
+
     def test_an_answer_holds_until_the_evidence_or_the_snooze_date_changes(self):
         item = self.late("t1", "2026-12-20")
         name = proactive.code(item)

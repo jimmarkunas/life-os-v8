@@ -22,6 +22,7 @@ import calendar
 import functools
 import hashlib
 import re
+import time
 from datetime import date, timedelta
 
 from lifeos.platform.gate import mcp_access
@@ -98,6 +99,31 @@ def _brain_rows(host, caller, own):
         for key, link in graph.links.items()
     ]
     return list(graph.records.values()), links, scope, graph.stale
+
+
+def _resolve_signal_records(host, caller, records, candidates, scope):
+    """Apply the brain's shared evidence resolver to the exact graph records behind these signals."""
+    if not candidates:
+        return set()
+    from brain import text as brain_text
+
+    by_id = {str(row.get("id") or f"{row.get('ws')}/{row.get('kind')}:{row.get('key')}"): row for row in records}
+    wanted = {ident for signal in candidates for ident in str(signal.get("key") or "").partition(":")[2].split(",") if ident}
+    selected = [row for ident, row in by_id.items() if ident in wanted]
+    passages = []
+    for row in selected:
+        source = str(row.get("source") or "unknown")
+        key = str(row.get("key") or "")
+        ref = brain_text._record_ref(row) or f"record:{row.get('id')}"
+        details = [str(row.get("name") or "record"), str(row.get("id") or "")]
+        details.extend(f"{field}: {row[field]}" for field in ("status", "due", "quarter", "ticket") if row.get(field) not in (None, ""))
+        passages.append({"ref": ref, "source": source.partition(":")[0], "ws": row.get("ws"), "title": row.get("name") or "record",
+                         "heading": "current graph record", "text": "\n".join(details), "edited": row.get("source_version") or "",
+                         "score": 0, "more": False, "owner_current": True, "record_id": str(row.get("id"))})
+    if not passages:
+        return set()
+    brain_text._truth(host, caller, passages, set(scope), time.monotonic() + brain_text.END, records=selected)
+    return {p["record_id"] for p in passages if p.get("basis") not in ("confirmed", "inferred")}
 
 
 def _seen(item):
@@ -673,7 +699,14 @@ def for_caller(run, answers, client_id, today, access=mcp_access.load, projects=
             records, links, scope, stale = _brain_rows(brain_host, client_id, own)
             # a row kept from an earlier load is no news: its source is named stale, and nothing is raised from it.
             # Where the state of a source is unknown, its rows stay, and it is named
-            found = [s for s in detect(records, links, scope, today) if not any(stale.get(e["source"]) for e in s["evidence"])]
+            candidates = detect(records, links, scope, today)
+            uncertain = _resolve_signal_records(brain_host, client_id, records, candidates, scope)
+            for signal in candidates:
+                ids = set(str(signal.get("key") or "").partition(":")[2].split(","))
+                if ids & uncertain:
+                    signal["confirmed"] = False
+                    signal["why_now"] = f"{signal['why_now']}; a current record owner was not established"
+            found = [s for s in candidates if not any(stale.get(e["source"]) for e in s["evidence"])]
             down = [*down, *(f"{source} (stale, last good load {day})" for source, day in sorted(stale.items()) if day)]
             if unknown := [source for source, day in stale.items() if not day]:
                 from brain import states

@@ -30,7 +30,7 @@ class RulesReference(unittest.TestCase):
                 rules_ref.build(body, "fd6c9a0aa57e", SHA)
 
     def test_committed_reference_is_whole(self):
-        verdict, why = rules_ref.judge((root / "docs" / "assistant-rules.md").read_text(), "")
+        verdict, why = rules_ref.judge(rules_ref.block((root / "AGENTS.md").read_text()), "")
         self.assertEqual(verdict, "UNVERIFIED", why)
 
 

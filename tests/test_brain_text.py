@@ -1348,6 +1348,15 @@ class Text(unittest.TestCase):
         self.assertEqual([p["basis"] for p in (first, second)], ["unknown", "unknown"])
         self.assertEqual([v["value"] for v in unowned_differ[0]["values"]], ["Open", "Done"])
 
+    def test_a_record_of_a_kind_that_no_source_owns_leaves_the_answer_whole(self):
+        records = {n: {"id": n, "ws": "Personal", "kind": kind, "key": n, "name": "Made-up Kite Summit", "source": "notion:career",
+                       "source_version": "2026-12-30"} for n, kind in (("a1", "Page"), ("b2", "Company"), ("c3", "Evidence"))}
+        page = text._passage(f"notion:{GUIDE}", "notion", "Personal", "Made-up Kite Summit", "", ("Made-up Kite Summit notes", False), "2026-12-31", 0.9)
+        with mock.patch.object(text.graph, "_graph", return_value=_held(records)):
+            current, failed, differ = text._truth(self.host, "pat", [page], {"Personal"}, time.monotonic() + 1)
+        self.assertEqual((current, failed, differ), ([], [], []))
+        self.assertEqual(page["basis"], "unverified")
+
     def test_ot03_indexed_replacement_text_keeps_old_value_as_superseded(self):
 
         record = {"id": "Personal/Goal:SYN-135", "ws": "Personal", "kind": "Task", "key": "SYN-135", "name": "Launch plan",

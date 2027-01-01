@@ -374,9 +374,9 @@ class TicketRecord(unittest.TestCase):
         old = "2026-12-20T09:00:00.000-0600"
         got = read(issuetype={"name": "Bug"}, created=old)
         self.assertEqual((got["type"], got["created"]), ("Bug", old))
-        self.assertEqual(sent, [("GET", "summary,status,issuelinks,parent,issuetype,created,description,subtasks,labels")])
+        self.assertEqual(sent, [("GET", "summary,status,issuelinks,parent,issuetype,created,description,subtasks,labels,duedate")])
         self.assertNotIn("private words", str(got))
-        self.assertEqual({*got}, {"key", "status", "blocks", "blocked_by", "parent", "type", "created", "open_steps", "approval_verified", "provenance"})
+        self.assertEqual({*got}, {"key", "status", "blocks", "blocked_by", "parent", "type", "created", "open_steps", "due", "text_sha256", "approval_verified", "provenance"})
         got = read(issuetype=None, created=7)
         self.assertEqual((got["type"], got["created"]), (None, None))  # unreadable is said, never guessed
         self.assertIsNone(got["open_steps"])  # Jira named no sub-tasks at all

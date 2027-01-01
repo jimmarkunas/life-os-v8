@@ -1,4 +1,4 @@
-"""What GitHub, and Jira through the Edge Gateway, say now. Only ever reads, but for the one ticket check that it asks for."""
+"""What GitHub, and Jira through the Edge Gateway, say now. Only ever reads, but for the ticket check it asks for and the Buzz message of a stop."""
 
 import datetime
 import json
@@ -9,7 +9,7 @@ from pathlib import Path
 from connector import store
 
 FRESH = 300  # seconds an answer about Jira counts as read now
-PR_FIELDS = "number,title,state,isDraft,isCrossRepository,headRefName,headRefOid,mergeCommit,commits,statusCheckRollup,files,changedFiles"
+PR_FIELDS = "number,title,state,isDraft,isCrossRepository,mergeable,updatedAt,headRefName,headRefOid,mergeCommit,commits,statusCheckRollup,files,changedFiles"
 
 
 def github(*words):
@@ -23,7 +23,7 @@ def github_field(path, field):
 
 
 def edge(operation, **asked):
-    """One read of the Edge Gateway -> its data and "", or {} and why there is none. After its restart it answers no read before buzz_capabilities was
+    """One call of the Edge Gateway -> its data and "", or {} and why there is none. After its restart it answers no read before buzz_capabilities was
     called: then that is called, and the read repeated once."""
     said, why = asked_edge(operation, asked)
     if why == "startup_required" and not asked_edge("buzz_capabilities", {})[1]:
@@ -37,8 +37,8 @@ def asked_edge(operation, asked):
     bridge = servers.get("lifeos-buzz") or {}
     if not any(str(word).endswith("/lifeos_mcp_stdio.py") for word in bridge.get("args") or []):
         return {}, "this Mac has no bridge to the Edge Gateway"
-    call = {"operation": operation, "arguments": asked, **({"community": "buzz-production"} if operation == "agent_dispatch" else {})}
-    call = {"name": operation, "arguments": {}} if operation == "buzz_capabilities" else {"name": "buzz_read", "arguments": call}
+    call = {"operation": operation, "arguments": asked, **({"community": "buzz-production"} if operation in ("agent_dispatch", "message") else {})}
+    call = {"name": operation, "arguments": {}} if operation == "buzz_capabilities" else {"name": "buzz_publish" if operation == "message" else "buzz_read", "arguments": call}
     call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": call}
     try:
         said = json.loads(json.loads(store.ran([bridge["command"], *bridge["args"]], 40, input=json.dumps(call) + "\n") or "")["result"]["content"][0]["text"])

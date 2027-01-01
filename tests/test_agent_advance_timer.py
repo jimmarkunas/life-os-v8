@@ -47,7 +47,7 @@ class AgentAdvanceTimerTests(unittest.TestCase):
             "deploy/lifeos-agent-advance.service",
             "deploy/lifeos-agent-advance.timer",
         ):
-            self.assertTrue(releasing.NOT_RUN.fullmatch(path))
+            self.assertEqual(releasing.places(path), {releasing.SMOKE: ""})
 
 
 if __name__ == "__main__":

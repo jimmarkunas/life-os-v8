@@ -79,7 +79,7 @@ class MemoryOwner(unittest.TestCase):
 
         def search(_n):
             came = time.monotonic()
-            found = {m["id"] for m in self.mh.live_texts(client, "kite")}
+            found = {m["id"] for m in self.mh.live_texts(client)}
             self.assertTrue(any(b >= came for b in began))
             return found
 
@@ -101,8 +101,16 @@ class MemoryOwner(unittest.TestCase):
         client.listing = mock.Mock(side_effect=self.mh.MemoryError_("memory_unavailable"))
         for _ in range(2):  # nothing is kept, a failure neither
             with self.assertRaises(self.mh.MemoryError_):
-                self.mh.live_texts(client, "kite")
+                self.mh.live_texts(client)
         self.assertEqual(client.listing.call_count, 2)
+
+    def test_the_brain_gets_every_current_memory_and_not_those_that_share_the_questions_words(self):
+        rows = [{"id": f"m{n}", "content": json.dumps({"lifeos_memory": 1, "kind": "fact", "text": f"made-up kite {n}", "ct": "c"})}
+                for n in range(25)]
+        rows.append({"id": "t", "content": json.dumps({"lifeos_memory": 1, "kind": "tombstone", "of": "m3"})})
+        client = self.mh.Honcho("http://made.up", "none")
+        client.listing, client.query = lambda *_a: rows, mock.Mock(side_effect=AssertionError)
+        self.assertEqual({m["id"] for m in self.mh.live_texts(client)}, {f"m{n}" for n in range(25)} - {"m3"})
 
     def ten_lists(self, opener):
         """-> (what each of ten calls at once got, seconds in all) from a store that answers through `opener`."""

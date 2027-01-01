@@ -501,15 +501,13 @@ def _ranked(rows, query, dead):
     return [rows[n] for n in order]
 
 
-def _recall(honcho, ws, query, top_k, listed, dead, rows=None):
+def _recall(honcho, ws, query, top_k, listed, dead):
     """-> (items, excluded): at most top_k current facts, in Honcho's order with the query's words as a help
     (`_ranked`). `listed` is the peer's whole list, already read for the tombstones: a fact in it that holds a
     word of the query is a candidate even when Honcho's rank left it out. Each candidate is read again just before
-    output; one that is gone or whose stored envelope changed since the query is dropped and counted. With `rows`, the
-    answer Honcho gave before `listed` was read, that list itself is the second read."""
+    output; one that is gone or whose stored envelope changed since the query is dropped and counted."""
     items, excluded = [], {"revoked": 0, "changed_since_read": 0}
-    now = None if rows is None else {row.get("id"): row for row in listed}
-    rows = honcho.query(ws, query, POOL) if rows is None else rows
+    rows = honcho.query(ws, query, POOL)
     near = {row.get("id") for row in rows}
     for row in listed:
         env = _envelope(row)
@@ -530,7 +528,7 @@ def _recall(honcho, ws, query, top_k, listed, dead, rows=None):
             excluded["revoked"] += 1
             continue
         try:
-            fresh = honcho.get(ws, row["id"]) if now is None else now.get(row["id"])
+            fresh = honcho.get(ws, row["id"])
         except MemoryError_ as error:
             if error.reason != "memory_not_found":
                 raise
@@ -542,18 +540,15 @@ def _recall(honcho, ws, query, top_k, listed, dead, rows=None):
     return items, excluded
 
 
-LINK_READ = 10  # the texts one question reads to check every memory-copied link at once
-
-
-def live_texts(honcho, query):
-    """-> the current memories nearest `query` (id, text, stored day), one read for a whole question: a corrected or revoked
-    memory is never among them. The gateway's own recall stays capped at RECALL_MAX; this is for a check and a summary."""
-    ws = _workspace({"workspace": "Personal"})
-    rows = honcho.query(ws, query, POOL)
-    listed = honcho.shared_listing(ws)  # after the query, so that it also shows what changed since
+def live_texts(honcho):
+    """-> every current memory (id, text, stored day), by one read of the whole list: a corrected or revoked one is never
+    among them. Which of them answers is the brain's to rank; the gateway's own recall stays capped at RECALL_MAX."""
+    rows = honcho.shared_listing(_workspace({"workspace": "Personal"}))
+    dead = _dead(rows)
     return [
-        {"id": i["id"], "text": i["text"], "stored_at_ct": i["stored_at_ct"]}
-        for i in _recall(honcho, ws, query, LINK_READ, listed, _dead(listed), rows)[0]
+        {"id": r["id"], "text": str(e["text"]), "stored_at_ct": e.get("ct")}
+        for r in rows
+        if r.get("id") not in dead and (e := _envelope(r)) and e.get("kind") == "fact" and e.get("text")
     ]
 
 

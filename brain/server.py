@@ -284,7 +284,7 @@ def _lookups(host, caller, part):
 
 def _checked(op, answer, field, failed=(), ref=""):
     """The answer cut to fit, with its evidence and its check (context.py). Without them it still leaves, and says so."""
-    if op == "brain_read" and answer.get("source") not in ("memory", "lookups", "changes", "calendar"):
+    if op == "brain_read" and "basis" not in answer and answer.get("source") not in ("memory", "lookups", "changes", "calendar"):
         owner = answer.get("ref", "unknown") if answer.get("source") == "jira" else "unknown"
         answer.update(basis="confirmed", owner=owner,
                       why_it_matters="the original source states this on its read date; current ownership is unknown" if owner == "unknown"

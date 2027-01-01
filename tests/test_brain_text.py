@@ -961,6 +961,7 @@ class Text(unittest.TestCase):
             ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 is due May 25, 2027", "notion", "superseded"),
             ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 due 25 May 2027", "notion", "superseded"),
             ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 deadline 5/25/2027", "notion", "superseded"),
+            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 has deadline 5/25/2027", "notion", "superseded"),
             ("Task", "SYN-7", "Kite trip", {"due": "2027-12-01", "status": "In Progress"}, "SYN-7 due Nov 1-8 2027", "notion", "superseded"),
             ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 due Nov 1-8 2027", "notion", "clean"),
             ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 is To Do", "notion", "superseded"),
@@ -977,9 +978,11 @@ class Text(unittest.TestCase):
             ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 | due: 2027-05-25", "memory", "superseded"),
             ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "Done"}, "SYN-7 is In Progress", "memory", "superseded"),
             ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 | due: 2027-05-25", "notion", "superseded"),
-            # Ten look-alikes: none can mark the held record as superseded.
+            # Twelve look-alikes: none can mark the held record as superseded.
             ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-70 due May 25, 2027", "notion", "clean"),
             ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 starts 2027-05-25", "notion", "clean"),
+            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 created May 25, 2027", "notion", "clean"),
+            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 moved May 25, 2027", "notion", "clean"),
             ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "Done"}, "SYN-7 is not Done", "notion", "clean"),
             ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 is possibly finished", "notion", "clean"),
             ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 due May 25", "notion", "clean"),
@@ -1027,6 +1030,21 @@ class Text(unittest.TestCase):
         self.assertEqual([claim["record_ref"] for claim in passage["record_claims"]], ["jira:SYN-7", "jira:SYN-8"])
         self.assertNotEqual(passage["basis"], "superseded")
 
+    def test_two_records_on_one_line_keep_their_own_values(self):
+        from types import SimpleNamespace
+
+        records = {}
+        for key, date in (("SYN-7", "2027-11-08"), ("SYN-8", "2027-12-01")):
+            records[f"Personal/Task:{key}"] = {"id": f"Personal/Task:{key}", "ws": "Personal", "kind": "Task", "key": key,
+                                                  "name": f"Trip {key}", "source": "jira:synthetic", "source_version": "2027-12-30",
+                                                  "due": date, "status": "In Progress"}
+        passage = text._passage("notion:synthetic-line", "notion", "Personal", "Trip dates", "", (
+            "SYN-7 due May 25, 2027; SYN-8 due Oct 1, 2027", False), "2027-12-21", 0.9)
+        with mock.patch.object(text.graph, "_graph", return_value=SimpleNamespace(records=records)):
+            text._truth(self.host, "pat", [passage], {"Personal"}, time.monotonic() + 1)
+        self.assertEqual([(claim["record_ref"], claim["value"]) for claim in passage["record_claims"]],
+                         [("jira:SYN-7", "2027-05-25"), ("jira:SYN-8", "2027-10-01")])
+
     def test_newer_replacement_memory_is_shown_as_a_conflict_with_the_owner(self):
         from types import SimpleNamespace
 
@@ -1040,6 +1058,21 @@ class Text(unittest.TestCase):
         self.assertEqual(current[0]["ref"], "jira:SYN-7")
         self.assertEqual(current[0]["conflicts"][-1], {"field": "due", "value": "2027-11-10", "source": "memory:synthetic", "date": "2028-01-01"})
         self.assertEqual(differ[-1]["values"][-1]["value"], "2027-11-10")
+
+    def test_brain_read_uses_the_same_record_resolver_as_search(self):
+        from types import SimpleNamespace
+
+        record = {"id": "Personal/Task:SYN-7", "ws": "Personal", "kind": "Task", "key": "SYN-7", "name": "Kite trip",
+                  "source": "jira:synthetic", "source_version": "2027-12-30", "due": "2027-11-08", "status": "In Progress"}
+        with mock.patch.object(text, "_where", return_value=("Personal", False)), \
+             mock.patch.object(text, "_original", return_value={"source": "jira", "title": "Kite trip", "edited": "2027-12-21",
+                                                                   "text": "SYN-7 is due May 25, 2027"}), \
+             mock.patch.object(text.graph, "_graph", return_value=SimpleNamespace(records={record["id"]: record})):
+            got = text.brain_read(self.host, "pat", "jira:SYN-7")
+        self.assertEqual(got["basis"], "superseded")
+        self.assertEqual(got["superseded_by"], {"ref": "jira:SYN-7", "date": "2027-12-30"})
+        checked = server._checked("brain_read", got, None, ref="jira:SYN-7")
+        self.assertEqual(checked["check"]["superseded"]["count"], 1)
 
 
 if __name__ == "__main__":

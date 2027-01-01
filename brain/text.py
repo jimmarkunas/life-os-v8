@@ -1116,7 +1116,7 @@ _MONTH_DATE = re.compile(rf"(?i)\b(?P<month>{_MONTH_WORD})\s+(?P<day>\d{{1,2}})(
 _DAY_MONTH_DATE = re.compile(rf"(?i)\b(?P<day>\d{{1,2}})\s+(?P<month>{_MONTH_WORD})(?:\s+(?P<end>\d{{1,2}}))?(?:,?\s+(?P<year>\d{{4}}))?\b")
 _NUMERIC_DATE = re.compile(r"\b(?P<month>\d{1,2})/(?P<day>\d{1,2})/(?P<year>\d{4})\b")
 _DATE_FIELDS = frozenset(("due", "day", "decided", "connected_on"))
-_OTHER_DATE_WORD = re.compile(r"(?i)\b(?:starts?|started|created|meeting\s+on|decided|connected\s+on)\b")
+_OTHER_DATE_WORD = re.compile(r"(?i)\b(?:starts?|started|created|moved|meeting\s+on|decided|connected\s+on)\b")
 _STATUS_VALUES = {
     "Task": ("To Do", "In Progress", "Done", "Open", "Closed", "Reopened", "Blocked", "Cancelled", "Canceled", "Resolved", "In Review", "Waiting", "Backlog", "Planned", "Active", "On Hold"),
     "Project": ("To Do", "In Progress", "Done", "Open", "Closed", "Active", "Paused", "On Hold", "Cancelled", "Canceled", "Complete", "Completed"),
@@ -1222,7 +1222,9 @@ def _record_ref(record):
         return f"jira:{key}"
     if source.startswith("notion:") and key:
         return f"notion:{key.replace('-', '')}"
-    return source if source.startswith(("jira:", "notion:")) else ""
+    if source and key:
+        return f"{source}:{key}"
+    return source
 
 
 def _matches_record(passage, record):
@@ -1240,8 +1242,7 @@ def _matches_record(passage, record):
     id_match = bool(id_text and re.search(rf"(?<!\w){re.escape(id_text)}(?!\w)", body, re.IGNORECASE))
     return bool((key and key in keys) or (ident and ident in keys) or id_match or title_match or
                 (ident.replace("-", "").casefold() in pages) or
-                (source.startswith("notion:") and ref.replace("-", "").casefold() == source.replace("-", "").casefold()) or
-                (source.startswith("jira:") and ref == _record_ref(record)))
+                ref == _record_ref(record))
 
 
 def _record_lines(passage, record):
@@ -1256,6 +1257,23 @@ def _record_lines(passage, record):
             return True
         phrase = re.escape(title).replace(r"\ ", r"\s+")
         return bool(title and re.search(rf"(?<!\w){phrase}(?!\w)", line, re.IGNORECASE))
+
+    def scoped(line):
+        tickets = list(_TICKET_MENTION.finditer(line))
+        if len(tickets) < 2 or not key:
+            return line
+        target = next((n for n, match in enumerate(tickets) if match.group(0).casefold() == key.casefold()), None)
+        if target is None:
+            return line
+        match = tickets[target]
+        before = max((m.end() for m in re.finditer(r"[;|]", line[:match.start()])), default=0)
+        after = next((m.start() for m in re.finditer(r"[;|]", line[match.end():])), None)
+        after = match.end() + after if after is not None else len(line)
+        if target and before < tickets[target - 1].end():
+            before = match.start()
+        if target + 1 < len(tickets) and after > tickets[target + 1].start():
+            after = tickets[target + 1].start()
+        return line[before:after].strip(" ;|")
 
     direct = passage.get("ref") in (_record_ref(record), record.get("source"), record.get("id"))
     if direct and passage.get("owner_current"):
@@ -1274,7 +1292,7 @@ def _record_lines(passage, record):
             if mentions:
                 break
             selected.add(n)
-    return [lines[n] for n in sorted(selected)]
+    return [scoped(lines[n]) for n in sorted(selected)]
 
 
 def _field_values(passage, record):
@@ -1294,6 +1312,8 @@ def _field_values(passage, record):
                 values[field] = f"{date[2].isoformat()}..{date[3].isoformat()}" if date[2] != date[3] else date[2].isoformat()
             else:
                 values[field] = raw
+    if "status" in fields:
+        values.pop("status", None)  # status labels are parsed against the kind's vocabulary below
     for line in lines:
         for field in fields:
             if field == "status":
@@ -1302,13 +1322,6 @@ def _field_values(passage, record):
                 identities = [str(record.get(k) or "") for k in ("key", "name", "id") if record.get(k)]
                 identity_pattern = "(?:" + "|".join(re.escape(value) for value in identities) + ")" if identities else ""
                 label_status = re.search(r"(?i)\bstatus\s+(?:of\s+)?" + identity_pattern + r"\s*[:=]?\s*([A-Za-z][A-Za-z ]{0,24})", line) if identity_pattern else None
-                if label_status:
-                    candidate = label_status.group(1).strip()
-                    candidate = next((v for v in vocab.values() if candidate.casefold().startswith(v.casefold())), "")
-                    prefix = line[max(0, label_status.start(1) - 12):label_status.start(1)].casefold()
-                    if candidate and not re.search(r"\b(?:not|never|isn't|wasn't|no longer)\s*$", prefix):
-                        values["status"] = candidate
-                        continue
                 candidates = []
                 for folded, candidate in sorted(vocab.items(), key=lambda item: -len(item[0])):
                     match = re.search(rf"(?i)(?<!\w){re.escape(folded)}(?!\w)", line)
@@ -1318,8 +1331,22 @@ def _field_values(passage, record):
                     right = line[match.end():min(len(line), match.end() + 20)].casefold()
                     if re.search(r"\b(?:not|never|isn't|wasn't|no longer)\s*$", left) or re.match(r"\s+(?:not|never)\b", right):
                         continue
-                    if any(re.search(rf"(?<!\w){re.escape(identity)}(?!\w)", line, re.IGNORECASE) for identity in identities):
+                    if label_status or re.search(r"(?i)\bstatus\s*[:=]", line):
                         candidates.append((match.start(), candidate))
+                        continue
+                    for identity in identities:
+                        found_identity = re.search(rf"(?<!\w){re.escape(identity)}(?!\w)", line, re.IGNORECASE)
+                        if not found_identity or abs(match.start() - found_identity.start()) > 48:
+                            continue
+                        if found_identity.end() <= match.start():
+                            between = line[found_identity.end():match.start()]
+                            allowed_gap = r"(?i)^[\s:|,;()-]*(?:(?:is|was|has|status)(?:\s+currently)?[\s:=-]+)?$"
+                        else:
+                            between = line[match.end():found_identity.start()]
+                            allowed_gap = r"(?i)^[\s:|,()-]*(?:status[\s:=-]+)?$"
+                        if re.fullmatch(allowed_gap, between):
+                            candidates.append((match.start(), candidate))
+                            break
                 if candidates:
                     values["status"] = max(candidates)[1]
             if field not in _DATE_FIELDS or values.get(field):
@@ -1380,31 +1407,31 @@ def _replacement_rows(host, ws):
         return []
 
 
-def _truth(host, caller, passages, allowed, until):
+def _truth(host, caller, passages, allowed, until, records=None):
     """Resolve exact same-workspace record references against one held, merged graph read before final ranking."""
     candidates = list(passages)
-    if not candidates or not any(_explicit_identity(p) or re.search(r"\b[A-Z][\w'-]+(?:\s+[A-Za-z][\w'-]+)+\b", " ".join(
-            str(p.get(k) or "") for k in ("title", "heading", "text"))) for p in candidates):
+    if not candidates:
         return [], [], []
-    _stage(host, "owner records")
-    try:
-        if time.monotonic() >= until:
-            raise TimeoutError("owner")
-        held = _by(until, lambda: graph._graph(host, caller, frozenset(allowed)))
-    except Exception:  # noqa: BLE001
-        failed = sorted({f"jira:{key}" for p in passages for key in _identity_tokens(p)[0]})
-        for p in passages:
-            keys, pages = _identity_tokens(p)
-            if _explicit_identity(p):
-                p.update(basis="unknown", owner="unknown", missing=["owner could not be read"],
-                         why_it_matters="the owner was unavailable within the search time limit")
-            else:
-                p.update(basis="unverified", owner="unknown", why_it_matters="no held record identity was established")
-        return [], failed, []
-    finally:
-        _stage(host, None)
-
-    records = list(held.records.values())
+    if records is None:
+        _stage(host, "owner records")
+        try:
+            if time.monotonic() >= until:
+                raise TimeoutError("owner")
+            held = _by(until, lambda: graph._graph(host, caller, frozenset(allowed)))
+            records = list(held.records.values())
+        except Exception:  # noqa: BLE001
+            failed = sorted({f"jira:{key}" for p in passages for key in _identity_tokens(p)[0]})
+            for p in passages:
+                if _explicit_identity(p):
+                    p.update(basis="unknown", owner="unknown", missing=["owner could not be read"],
+                             why_it_matters="the owner was unavailable within the search time limit")
+                else:
+                    p.update(basis="unverified", owner="unknown", why_it_matters="no held record identity was established")
+            return [], failed, []
+        finally:
+            _stage(host, None)
+    else:
+        records = list(records)
     matched = {id(p): [r for r in records if _matches_record(p, r)] for p in candidates}
     by_record = {}
     for p in candidates:
@@ -1875,6 +1902,25 @@ def brain_read(host, caller, ref, part=None):
         raise Refused("UNKNOWN_REF")
     if "children" in got:
         got["children"] = _seen(host, ws, ref, got["children"], allowed)
+    if kind not in ("memory", "history", "calendar", "recent"):
+        original = got.get("text", "")
+        evidence = _passage(ref, kind, ws or V7_WS, got.get("title", ""), "", (original, len(original) > SHOWN),
+                            got.get("edited", ""), 0)
+        _, owner_failed, differ = _truth(host, caller, [evidence], set(spaces or allowed), time.monotonic() + END)
+        got.update(basis=evidence.get("basis", "unverified"), owner=evidence.get("owner", "unknown"),
+                   record_claims=evidence.get("record_claims", []))
+        if evidence.get("superseded_by"):
+            got["superseded_by"] = evidence["superseded_by"]
+        history = [{"ref": claim.get("source") or ref, "date": claim.get("date"), "superseded_by": claim.get("superseded_by")}
+                   for claim in evidence.get("record_claims", ()) if claim.get("basis") == "superseded"]
+        if evidence.get("basis") == "superseded" and not history:
+            history.append({"ref": ref, "date": got.get("edited"), "superseded_by": evidence.get("superseded_by")})
+        if history:
+            got["superseded_history"] = history
+        if differ:
+            got["differ"] = differ
+        if owner_failed:
+            got.update(status="partial", could_not_read=owner_failed)
     got["title"], text = _hide(got["title"]), _hide(got.pop("text"))
     parts = max(1, math.ceil(len(text) / READ))
     if part > parts:

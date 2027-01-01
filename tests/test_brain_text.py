@@ -452,6 +452,45 @@ class Text(unittest.TestCase):
         text._current(self.host, [older], time.monotonic() + 2)
         self.assertEqual(older["basis"], "inferred")
 
+    def test_searches_share_one_revision_read_for_a_short_time_and_read_their_pages_together(self):
+        pages, edited, calls = [f"{n}" * 32 for n in range(1, 9)], ["2027-03-01"], []
+
+        def notion(path, body=None):
+            calls.append(path)
+            time.sleep(0.2)
+            return {"last_edited_time": edited[0]}
+
+        def check(refs=pages):
+            found = [{"ref": f"notion:{p}", "title": "Oar rule", "text": "x", "edited": "2027-03-01", "basis": "confirmed"}
+                     for p in refs]
+            text._current(self.host, found, time.monotonic() + 5)
+            return {p["basis"] for p in found}
+
+        self.host.notion = notion
+        began = time.monotonic()
+        with ThreadPoolExecutor(6) as pool:
+            self.assertEqual(list(pool.map(lambda _: check(), range(6))), [{"confirmed"}] * 6)
+        self.assertLess(time.monotonic() - began, 1.0)  # one after another, eight reads take 1.6 s
+        self.assertEqual(len(calls), len(pages))
+        edited[0] = "2027-03-02"
+        with mock.patch.object(text, "REUSE", 0):  # the time is over: the page is asked again
+            self.assertEqual(check(pages[:1]), {"inferred"})
+
+    def test_a_revision_that_could_not_be_read_confirms_nothing_and_is_asked_again(self):
+        answers = [TimeoutError(), {"last_edited_time": "2027-03-01"}]
+
+        def notion(path, body=None):
+            got = answers.pop(0)
+            if isinstance(got, Exception):
+                raise got
+            return got
+
+        self.host.notion = notion
+        for basis in ("inferred", "confirmed"):
+            item = {"ref": f"notion:{'9' * 32}", "title": "Oar rule", "text": "x", "edited": "2027-03-01", "basis": "confirmed"}
+            text._current(self.host, [item], time.monotonic() + 2)
+            self.assertEqual(item["basis"], basis)
+
     def test_jfm_text_and_load_rows_keep_text_search_with_one_index_read(self):
         self.host.list([*self.host.cells,
                         ["jira:project JFM", "Jim's goals and tasks in Jira, as text", "Personal", "text"],

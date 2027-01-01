@@ -56,6 +56,8 @@ SETTLED = 120  # seconds after its last edit from which a page's edit time, whic
 _MODEL, _BUSY, _ASKING, _VECTORS = threading.Condition(), [False], [], OrderedDict()
 _SEARCHING = threading.BoundedSemaphore(SEARCHES)
 _WAITING, _WORKERS, _COUNT = [0], {}, threading.Lock()
+REUSE, CHECKS = 30.0, 10.0  # seconds a page's revision read serves other searches; seconds all such reads of one search may take
+_REVISIONS = {}  # (state folder, page ref) -> (when its read began, [the revision], set when the read ended)
 _MADE_BY = [""]  # the model that made _VECTORS, as the host names it
 _KEPT, _KEEP, _PASS = {}, threading.Lock(), threading.Lock()  # name -> (the state of its file, what was made of it)
 CHECKED = "A reviewed Career Evidence record exists for this employer. Open it, and take its facts over this passage."
@@ -1285,6 +1287,46 @@ def find_rows(host, rows):
                 row.pop("due", None)
 
 
+def _revisions(host, refs, until):
+    """{ref: when Notion says the page was last edited, "" where that cannot be read}. Searches that ask within REUSE
+    seconds of a read's start share it, so one page is not asked once per search; a read that failed is not kept. The pages
+    are read together. A read that finds no free worker before its search gives up is not sent at all."""
+    until = min(until, time.monotonic() + CHECKS)
+    folder, asked, new = host.state_dir(), {}, []
+    with _COUNT:
+        slot, now = _WORKERS.setdefault("pages", threading.BoundedSemaphore(WORKERS)), time.monotonic()
+        for key in [k for k, (began, _, _) in _REVISIONS.items() if now - began >= REUSE]:
+            del _REVISIONS[key]
+        for ref in refs:
+            if (folder, ref) not in _REVISIONS:
+                _REVISIONS[folder, ref] = (now, [], threading.Event())
+                new.append((ref, _REVISIONS[folder, ref]))
+            asked[ref] = _REVISIONS[folder, ref]
+
+    def run(ref, entry):
+        _, box, done = entry
+        try:
+            if slot.acquire(timeout=max(0, until - time.monotonic())):
+                try:
+                    box.append(str(host.notion(f"pages/{ref[7:]}").get("last_edited_time") or ""))
+                finally:
+                    slot.release()
+        except Exception:  # noqa: BLE001 - not read: the item is not confirmed
+            pass
+        finally:
+            if not box:
+                with _COUNT:
+                    if _REVISIONS.get((folder, ref)) is entry:
+                        del _REVISIONS[folder, ref]
+            done.set()
+
+    for ref, entry in new:
+        threading.Thread(target=run, args=(ref, entry), daemon=True).start()
+    for _, _, done in asked.values():
+        done.wait(max(0, until - time.monotonic()))
+    return {ref: box[0] if box else "" for ref, (_, box, _) in asked.items()}
+
+
 def _current(host, found, until):
     """Before an answer leaves: every ticket in it gets its status and due date as fields, a record of it as the ticket has
     them now; a held text is confirmed only when it says the same. A Notion page is confirmed only at its current revision.
@@ -1306,17 +1348,10 @@ def _current(host, found, until):
             p.update(basis="inferred", why_it_matters="its due date and status could not be checked against the ticket now")
         elif now and (due and now["due"] != due[1] or status and now["status"] and status[1] != now["status"]):
             p.update(basis="unverified", why_it_matters="the held text has another due date or status than the ticket has now")
-    edited = {}
-    for p in found:
-        ref = str(p.get("ref"))
-        if p.get("basis") != "confirmed" or not ref.startswith("notion:"):
-            continue
-        if ref not in edited:
-            try:
-                page = _by(until, lambda: host.notion(f"pages/{ref[7:]}"), "pages")
-                edited[ref] = str(page.get("last_edited_time") or "")
-            except Exception:  # noqa: BLE001
-                edited[ref] = ""
+    pages = [p for p in found if p.get("basis") == "confirmed" and str(p.get("ref")).startswith("notion:")]
+    edited = _revisions(host, dict.fromkeys(str(p["ref"]) for p in pages), until) if pages else {}
+    for p in pages:
+        ref = str(p["ref"])
         mine = str(p.get("edited") or "")[:16]  # a day, or up to the minute
         if not mine or not edited[ref] or mine < edited[ref][:len(mine)]:
             p.update(basis="inferred", why_it_matters="the page's current revision is not the one this states")

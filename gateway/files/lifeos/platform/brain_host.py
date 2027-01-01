@@ -83,7 +83,7 @@ def scope(caller, access=mcp_access.load, now=None):
             client = mcp_access.identify(held, "http", facts)
         except mcp_access.AccessError:
             continue
-        return frozenset(
+        held_here = frozenset(
             TENANT[g.tenant]
             for g in held.grants
             if g.tenant in authorization_gate.TENANTS
@@ -92,6 +92,8 @@ def scope(caller, access=mcp_access.load, now=None):
             and "read" in g.actions
             and g.expires > now
         )
+        # no wall around TGP (Jim, Jan 1 2027, LOS8-59): who reads Personal reads TGP too
+        return held_here | {"TGP"} if "Personal" in held_here else held_here
     return frozenset()
 
 

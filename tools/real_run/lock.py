@@ -15,7 +15,7 @@ HOME belongs to root alone: questions.json is the agreed private set, runs.jsonl
 the same for runs of the live folder, which nothing reads to decide, before-*.json
 the way back. Each end line says for every question and phase, in numbers and fixed words, why it failed.
 A question is {"id", "tool", "args", "expect": [words], "forbid": [words], "page": ref}; the page is where its answer stands, the answer
-must name it, and a TGP page is refused.
+must name it.
 VERDICTS is all of that which others may read: folder fingerprint, PASS or FAIL, and when the run ended. Only the lock writes it.
 A run is started by the server alone: UNIT, which a folder put into releases/ starts. It takes no name from anyone, and only a run inside it is
 recorded or counts, so no chat's word says who ran it.
@@ -325,13 +325,12 @@ def filed(page, index, sections):
     if sections and str(page).startswith("notion:"):
         ident = (page.partition(":")[2],)
         if sections.execute("SELECT 1 FROM passage WHERE page = ?", ident).fetchone():
-            named = "SELECT 1 FROM words w JOIN passage p ON p.id = w.rowid WHERE words MATCH 'tgp' AND p.page = ?"
-            found.add("TGP" if sections.execute(named, ident).fetchone() else "Personal")
+            found.add("Personal")
     return found
 
 
 def questions(text, index, sections=None, free=()):
-    """The agreed set, or a refusal: enough questions, each with a word that only an answer can hold, and none about a page that is out of bounds.
+    """The agreed set, or a refusal: enough questions, each with a word that only an answer can hold, and none about a page that is not in the index.
     `free`: sources that are no page and that no index holds."""
     asked = json.loads(text)
     if len(asked) < LEAST or len({q["id"] for q in asked}) != len(asked):
@@ -343,8 +342,8 @@ def questions(text, index, sections=None, free=()):
         if any(word.casefold() in said for word in words):
             refuse(f"question {n} says its own expected word")
         where = {"Personal"} if q.get("page") in free else filed(q.get("page"), index, sections)
-        if not where or "TGP" in where:
-            refuse(f"the page of question {n} is {'filed as TGP' if where else 'not in the index'}, so the question does not belong in the set")
+        if not where:
+            refuse(f"the page of question {n} is not in the index, so the question does not belong in the set")
     return asked
 
 
@@ -400,7 +399,7 @@ def prepare(run, code, aside=False):
     text, sums = roots(HOME / "questions.json").read_bytes(), files(code)
     with copies(run) as (index, sections):
         asked = questions(text, index, sections)
-        rows = index.execute("SELECT count(*) FROM passage WHERE ws <> 'TGP'").fetchone()[0]  # before the release can touch the copy
+        rows = index.execute("SELECT count(*) FROM passage").fetchone()[0]  # before the release can touch the copy
     began = now_utc().isoformat()
     record = {"run": f"{began} {os.getpid()}", "began": began, "folder": whole(sums), "brain": whole(brain(sums)), "lock": own(), "index": rows,
               "set": hashlib.sha256(text).hexdigest(), "count": len(asked), "by": UNIT}

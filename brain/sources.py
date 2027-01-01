@@ -67,8 +67,7 @@ _FILED = {"tgp": "TGP", "bytalos": "Bytalos", "personal": "Personal", "interview
 
 
 def workspace(filed, *texts, default=None):
-    """The workspace of a Decision Log row, a meeting or a Jira ticket. Anything that names TGP (the filing or any of the
-    `texts`) is TGP, whatever it is filed as. Else the filing says (Interview is Personal). Else `default`, or None."""
-    if any(_TGP.search(str(t or "")) for t in (filed, *texts)):
-        return "TGP"
-    return _FILED.get(str(filed or "").strip().casefold(), default)
+    """The workspace of a Decision Log row, a meeting or a Jira ticket: what it is filed as (Interview is Personal), else
+    `default`. A row with neither that names TGP is labelled TGP, so that it is not left out. A label, not a wall."""
+    said = _FILED.get(str(filed or "").strip().casefold(), default)
+    return said or ("TGP" if any(_TGP.search(str(t or "")) for t in (filed, *texts)) else None)

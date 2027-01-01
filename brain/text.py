@@ -658,7 +658,7 @@ def _fresh(db, ref, edited, src, ws):
 
 
 def _put(host, db, src, ws, ref, title, edited, sections, kids=()):
-    """Embeds a document in pieces, then replaces what was held of it in one step. Text that names TGP makes it TGP."""
+    """Embeds a document in pieces, then replaces what was held of it in one step."""
     given, ws = ws, sources.workspace(None, title, *(f"{h}\n{t}" for h, t in sections), default=ws)
     title, sections = _hide(title), [_clean(title, h, t) for h, t in sections]
     rows = [
@@ -702,7 +702,7 @@ def _spaces(host, row, rules):
     load.py knows by its columns); None when the row's workspace holds for every item."""
     ref = row["ref"]
     if ref.startswith("jira:") and row["ws"] == "Personal":
-        return None  # his own project: every ticket, except that one naming TGP is TGP
+        return None  # his own project: every ticket
     if not ref.startswith("jira:") and not (ref.startswith("notiondb:") and load._kind(host, ref)):
         return None
     return load.workspaces(host, ref, rules)
@@ -884,10 +884,8 @@ def _v7(host, query, allowed, n):
     held = _held(host)
     with _v7db(host) as db:
         parents, piles, marked = _v7_rows(host, db)
-        named = "SELECT p.page FROM words w JOIN passage p ON p.id = w.rowid WHERE words MATCH 'tgp'"  # as brain_read decides
-        tgp = {page for (page,) in db.execute(named)}
         # who may see a row is asked before the best are picked
-        keep = lambda r: ("TGP" if r[1] in tgp else V7_WS) in allowed and not _is_list(r[1]) and _owner(parents, marked, r[1], held)[0] == "v7"
+        keep = lambda r: V7_WS in allowed and not _is_list(r[1]) and _owner(parents, marked, r[1], held)[0] == "v7"
         found, seen = [], set()
         for score, (ident, page) in _best(db, piles, query, n, keep):
             words = db.execute("SELECT title, heading FROM words WHERE rowid = ?", (ident,)).fetchone()
@@ -901,7 +899,7 @@ def _v7(host, query, allowed, n):
             at = next(k for k, (i, _) in enumerate(pieces) if i == ident)
             edited = (db.execute("SELECT edited FROM page WHERE id = ?", (page,)).fetchone() or ("",))[0]
             shown_text = _window([t for _, t in pieces], at)
-            found.append(_passage(f"notion:{page}", "notion", "TGP" if page in tgp else V7_WS, words[0], words[1], shown_text, edited, score) | {"_id": (page, words[1])})
+            found.append(_passage(f"notion:{page}", "notion", V7_WS, words[0], words[1], shown_text, edited, score) | {"_id": (page, words[1])})
     return found
 
 
@@ -938,13 +936,11 @@ def _v7_words(host, question, allowed, n, until):
     with _v7db(host) as db:
         db.set_progress_handler(lambda: 1 if time.monotonic() >= until else 0, 1000)
         parents, _, marked = _v7_rows(host, db)
-        tgp_rows = db.execute("SELECT DISTINCT p.page FROM words w JOIN passage p ON p.id = w.rowid WHERE words MATCH 'tgp'").fetchall()
-        tgp = {row[0] for row in tgp_rows}
         allowed_page = {}
 
         def keep(page):
             if page not in allowed_page:
-                allowed_page[page] = ("TGP" if page in tgp else V7_WS) in allowed and not _is_list(page) and _owner(parents, marked, page, held)[0] == "v7"
+                allowed_page[page] = V7_WS in allowed and not _is_list(page) and _owner(parents, marked, page, held)[0] == "v7"
             return allowed_page[page]
 
         rows = db.execute("SELECT p.id, p.page, w.title, w.heading, w.text FROM words w JOIN passage p ON p.id = w.rowid WHERE words MATCH ? AND p.page IN (SELECT id FROM page) ORDER BY rank LIMIT ?", (match, ROWS)).fetchall()
@@ -958,7 +954,7 @@ def _v7_words(host, question, allowed, n, until):
             pieces = db.execute("SELECT p.id, w.text FROM passage p JOIN words w ON w.rowid = p.id WHERE p.page = ? AND w.heading = ? ORDER BY p.id", (page, heading)).fetchall()
             at = next(k for k, (i, _) in enumerate(pieces) if i == ident)
             edited = (db.execute("SELECT edited FROM page WHERE id = ?", (page,)).fetchone() or ("",))[0]
-            found.append(_passage(f"notion:{page}", "notion", "TGP" if page in tgp else V7_WS, title, heading,
+            found.append(_passage(f"notion:{page}", "notion", V7_WS, title, heading,
                                   _window([text for _, text in pieces], at), edited, score / len(terms)) | {"_id": (page, heading)})
         db.set_progress_handler(None, 0)
         return found
@@ -1533,7 +1529,7 @@ def _search(host, caller, question, workspace, limit):
         _stage(host, None)
 
     def memory():
-        if not {V7_WS, "TGP"} & allowed:
+        if V7_WS not in allowed:
             return []
         found, partial = _memory(host, caller, question, query, allowed, n, began + END)
         if partial:
@@ -1563,7 +1559,7 @@ def _search(host, caller, question, workspace, limit):
                     lambda: _v8_words(host, question, allowed, n * POOL, records, began + END), "index")
 
     def notion():
-        if not {V7_WS, "TGP"} & allowed:
+        if V7_WS not in allowed:
             return []
         return both("notion sections", lambda: _v7(host, query, allowed, n * POOL), lambda: _v7_words(host, question, allowed, n * POOL, began + END), "notion")
 
@@ -2064,7 +2060,7 @@ def _where(host, ref, held=None):
 
 def _seen(host, ws, ref, children, allowed):
     """Only the parents and children whose workspace the caller holds. A ticket that is not held, as a finished one, has the
-    workspace of the ticket that names it when both are of one project; a title that names TGP makes any of them TGP."""
+    workspace of the ticket that names it when both are of one project."""
     held, out = _held(host), []
     for c in children:
         try:
@@ -2376,7 +2372,7 @@ def brain_read(host, caller, ref, part=None):
     except Exception as e:  # noqa: BLE001
         raise e if isinstance(e, Refused) else Refused("SOURCE_UNAVAILABLE") from None
     _stage(host, None)
-    if kind in ("notion", "drive", "jira"):  # what it says now decides too: a text that names TGP is TGP
+    if kind in ("notion", "drive", "jira"):  # what it says now decides too, for one that nothing else files
         ws = sources.workspace(None, got["title"], got["text"], default=ws)
     got.pop("whole", None)  # for `recent`: a split page's sections have edit times of their own
     spaces = got.pop("spaces", set()) | ({ws} if ws else set())

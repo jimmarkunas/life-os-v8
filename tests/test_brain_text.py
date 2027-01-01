@@ -839,8 +839,7 @@ class Text(unittest.TestCase):
             self.assertNotIn(never, json.dumps(got))
         self.host.blocks[KID] = [para("For TGP only.")]
         got = text.brain_read(self.host, "pat", "saturn")
-        self.assertIn("[Section 1 of 2 is missing", got["text"])
-        self.assertNotIn("only", got["text"])
+        self.assertIn("For TGP only.", got["text"])  # a text that names TGP walls nothing
 
     def test_recent_gives_the_changes_of_the_callers_workspaces_newest_first(self):
         self.change("UPDATE doc SET edited = '2027-03-07' WHERE ref = ?", f"notion:{GUIDE}")
@@ -856,7 +855,7 @@ class Text(unittest.TestCase):
         mine = text.brain_read(self.host, "pat", "recent")
         self.assertEqual((mine["ws"], "KITE" in mine["text"], "page changed" in mine["text"]), ("Personal", False, True))
         self.host.blocks[GUIDE] = [para("Now for TGP.")]  # since the index pass
-        self.assertNotIn("page changed", text.brain_read(self.host, "pat", "recent")["text"])
+        self.assertIn("page changed", text.brain_read(self.host, "pat", "recent")["text"])  # naming TGP hides nothing
 
     def test_recent_reads_the_text_of_a_page_again_only_when_it_was_edited(self):
         self.change("UPDATE doc SET edited = '2027-03-07' WHERE ref = ?", f"notion:{GUIDE}")
@@ -879,7 +878,7 @@ class Text(unittest.TestCase):
         self.assertEqual([ask(1), ask(1)], [(True, True)] * 2)  # it may still change within the minute Notion gives
         self.assertEqual([ask(5), ask(6)], [(True, True), (True, False)])
         self.host.blocks[GUIDE], edited[0] = [para("Now for TGP.")], "2027-03-07T08:07:00.000Z"
-        self.assertEqual([ask(12), ask(13)], [(False, True), (False, False)])
+        self.assertEqual([ask(12), ask(13)], [(True, True), (True, False)])
 
     def test_recent_checks_live_entries_in_parallel_and_keeps_other_results(self):
         for ref, day in ((GUIDE, "2027-03-09"), (KID, "2027-03-07")):
@@ -953,12 +952,12 @@ class Text(unittest.TestCase):
         with sqlite3.connect(self.host.sections()) as db:
             db.execute("DELETE FROM page WHERE id = ?", (free,))
         self.assertNotIn("needs wind", str(text.brain_search(self.host, "pat", "a kite needs wind")))
-        for ref in (f"notion:{free}", f"notion:{'f' * 32}", "jira:KITE-4"):  # node only; unknown; TGP by its comment
+        for ref in (f"notion:{free}", f"notion:{'f' * 32}", ):  # node only; unknown
             with self.assertRaises(Refused) as no:
                 text.brain_read(self.host, "bea", ref)
             self.assertEqual(no.exception.reason, "UNKNOWN_REF")
         with sqlite3.connect(f"{self.host.folder}/text.sqlite") as db:
-            self.assertEqual(db.execute("SELECT ws FROM doc WHERE ref = 'jira:KITE-4'").fetchone(), ("TGP",))
+            self.assertNotEqual(db.execute("SELECT ws FROM doc WHERE ref = 'jira:KITE-4'").fetchone(), ("TGP",))  # its comment names TGP
         with sqlite3.connect(self.host.sections()) as db:
             db.execute("INSERT INTO page VALUES (?, '2027-02-01', 1)", (free,))
         self.assertEqual(text.brain_read(self.host, "pat", f"notion:{free}")["ws"], "Personal")
@@ -1172,7 +1171,7 @@ class Text(unittest.TestCase):
         only = text._fuse([], words(), 2)
         self.assertEqual([(x["ref"], x["score"]) for x in only], [("d", 1.0), ("c", 1.0)])
 
-    def test_search_holds_back_a_v7_page_that_names_tgp(self):
+    def test_search_shows_a_v7_page_that_names_tgp(self):
         page = "c" * 32
         with sqlite3.connect(self.host.sections()) as db:
             db.execute("INSERT INTO node VALUES (?, 'page', '', 0, '')", (page,))
@@ -1180,10 +1179,8 @@ class Text(unittest.TestCase):
             for n, (head, line) in enumerate((("Wind", "A kite needs a long tail."), ("Owner", "Filed for TGP.")), 100):
                 db.execute("INSERT INTO passage VALUES (?, ?, ?)", (n, page, text._small(self.host.embed(line, False))))
                 db.execute("INSERT INTO words (rowid, title, heading, text) VALUES (?, 'Tails', ?, ?)", (n, head, line))
-        self.assertNotIn("long tail", str(text.brain_search(self.host, "pat", "a kite needs a long tail")))
-        self.host.grants["tia"] = {"Personal", "TGP"}
-        got = text.brain_search(self.host, "tia", "a kite needs a long tail")["passages"]
-        self.assertEqual({p["ws"] for p in got if p["title"] == "Tails"}, {"TGP"})
+        got = text.brain_search(self.host, "pat", "a kite needs a long tail")["passages"]
+        self.assertEqual({p["ws"] for p in got if p["title"] == "Tails"}, {"Personal"})
 
     def test_v7_out_mark_is_read_live(self):
         ask = "a kite needs wind"
@@ -1192,24 +1189,20 @@ class Text(unittest.TestCase):
             db.execute("UPDATE node SET out = 1 WHERE id = ?", ("a" * 32,))
         self.assertNotIn("A kite needs wind.", str(text.brain_search(self.host, "pat", ask)))
 
-    def test_a_live_text_or_title_that_names_tgp_is_tgp_and_a_changed_row_gives_its_new_workspace(self):
+    def test_a_live_text_or_title_that_names_tgp_walls_nothing_and_a_changed_row_gives_its_new_workspace(self):
         self.host.blocks[KID] = [para("TGP pays late.")]
         self.host.blocks[GUIDE].append({"id": "c" * 32, "type": "child_page", "child_page": {"title": "TGP contract"}})
-        with self.assertRaises(Refused):
-            text.brain_read(self.host, "pat", f"notion:{KID}")
-        self.assertNotIn("contract", str(text.brain_read(self.host, "pat", f"notion:{GUIDE}")["children"]))
+        self.assertIn("TGP pays late.", text.brain_read(self.host, "pat", f"notion:{KID}")["text"])
         self.host.list([[*r[:2], "Bytalos", r[3]] if r[0] == f"notion:{GUIDE}" else r for r in self.host.cells])
         with mock.patch("brain.sources.SOURCES_MARK", MARK), mock.patch.object(load, "workspaces", rule, create=True):
             text.index(self.host)
         self.assertEqual(text._where(self.host, f"notion:{GUIDE}")[0], "Bytalos")
 
-    def test_search_gives_a_v7_page_that_names_tgp_only_to_who_holds_tgp(self):
+    def test_a_v7_page_that_names_tgp_is_not_walled_off(self):
         with sqlite3.connect(self.host.sections()) as db:
             db.execute("INSERT INTO passage VALUES (9, ?, ?)", ("a" * 32, text._small(self.host.embed("TGP flies", False))))
             db.execute("INSERT INTO words (rowid, title, heading, text) VALUES (9, 'Field notes', 'Late', 'TGP flies')")
-        self.host.grants["tia"] = {"Personal", "TGP"}
-        self.assertNotIn("needs wind", str(text.brain_search(self.host, "pat", "a kite needs wind")))
-        self.assertIn("needs wind", str(text.brain_search(self.host, "tia", "a kite needs wind")))
+        self.assertIn("needs wind", str(text.brain_search(self.host, "pat", "a kite needs wind")))
 
     def test_a_number_that_is_no_account_stays_and_a_secret_is_hidden_with_all_of_its_text(self):
         self.assertEqual(text._adf({"type": "date", "attrs": {"timestamp": "1804896000000"}}), "2027-03-13")

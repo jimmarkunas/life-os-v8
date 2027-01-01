@@ -225,8 +225,8 @@ def search(args, state):
 
 
 def client_meeting(item):
-    """True for a meeting a personal reader leaves out whole, before its notes are read: a TGP, TPG or Bytalos word in its
-    title or any attendee (an address at either company included), a title another leave-out rule meets, or attendees
+    """True for a meeting a personal reader leaves out whole, before its notes are read: a Bytalos word in its
+    title or any attendee (an address at the company included), a title another leave-out rule meets, or attendees
     that cannot be read (then nothing says it is not a client's). The helper's list carries no folder, so none is asked."""
     attendees = item.get("attendees") if isinstance(item, dict) else None
     if not isinstance(attendees, list):
@@ -235,7 +235,6 @@ def client_meeting(item):
     people = " ".join(p for p in attendees if isinstance(p, str))
     return bool(
         graph_workspace_exclude.left_out({"title": title})
-        or graph_workspace_exclude.TGP.search(people)
         or graph_workspace_exclude.names_bytalos({"title": title, "people": people})
     )
 
@@ -244,7 +243,7 @@ def naming(state, full, first=None, limit=3):
     """The newest meetings about one person or company, for its current summary: [{"start", "title"}], newest first. A
     meeting counts when its title or an attendee holds `full` (the whole name), or its title holds `first` (a first name
     that, the caller has checked, one person alone carries). Attendees are matched here and never returned.
-    A meeting of a client (TGP, TPG, Bytalos), by its title or who was there, is never given."""
+    A Bytalos meeting, by its title or who was there, is never given."""
     if state.get("path") is None:
         raise GranolaError("not_configured")
     said = lambda text, name: re.search(rf"\b{re.escape(name.casefold())}\b", " ".join(str(text).casefold().split()))  # noqa: E731

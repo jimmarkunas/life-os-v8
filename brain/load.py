@@ -313,8 +313,8 @@ def _jfm(rows, build):
 
 
 def _decisions(rows, build, _rules=()):
-    """TGP when anything of the row names TGP, else Bytalos. A row with a money amount never enters the graph. Links only
-    where the row itself holds one: to a page of the source list, and to the row that superseded it. None for TGP."""
+    """Bytalos. A row with a money amount never enters the graph. Links only where the row itself holds one: to a page of
+    the source list, and to the row that superseded it."""
     ids = {}
     for r in rows:
         if _MONEY.search(f"{r.get('title')} {r.get('all')}") or not r.get("id"):
@@ -323,7 +323,7 @@ def _decisions(rows, build, _rules=()):
         ids[r["id"].replace("-", "")] = rid = build.node(
             "Decision", ws, build.v7.id_key("decision", r["id"]), name=_text(r.get("title")),
             decided=_day(r.get("day")), status=_text(r.get("status"), 40))  # fmt: skip
-        for page in dict.fromkeys(r.get("cites") or ()) if ws != "TGP" else ():
+        for page in dict.fromkeys(r.get("cites") or ()):
             listed, title = build.pages.get(page, (None, None))
             if listed == ws:  # V8's own copy of the page, under the ref that opens it
                 build.link("DOCUMENTED_IN", rid, build.node("Page", ws, build.v7.id_key("page", page), name=title, source=f"notion:{page}"))
@@ -331,7 +331,7 @@ def _decisions(rows, build, _rules=()):
                 build.notes["cited_page_not_listed"] += 1
     for r in rows:
         old, new = ids.get(str(r.get("id")).replace("-", "")), r.get("superseded_by") or ()
-        if old and new and str(r.get("status")).strip().lower() == "superseded" and not old.startswith("TGP/"):
+        if old and new and str(r.get("status")).strip().lower() == "superseded":
             other = ids.get(new[0]) if len(new) == 1 else None  # two rows named: which one replaced it is not said
             if other and other != old and other.split("/")[0] == old.split("/")[0]:
                 build.link("REPLACES", other, old)
@@ -340,8 +340,8 @@ def _decisions(rows, build, _rules=()):
 
 
 def _meetings(rows, build, _rules=()):
-    """Title and day only. The workspace is Filed to, else File as, but anything naming TGP is TGP; Status Deleted is
-    out; a row that is neither filed nor names TGP is left out and counted."""
+    """Title and day only. The workspace is Filed to, else File as; Status Deleted is out; a row that is neither filed
+    nor names TGP is left out and counted."""
     for r in rows:
         if str(r.get("status")).strip().lower() == "deleted" or not r.get("id"):
             continue

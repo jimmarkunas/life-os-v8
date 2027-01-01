@@ -157,7 +157,7 @@ class DecisionLinks(unittest.TestCase):
             load.load(v7, base.collect(base.Readers(table=table), v7), v7)
         ident = lambda i: "Bytalos/Decision:" + v7.id_key("decision", i)
         page = "Bytalos/Page:" + v7.id_key("page", plan)
-        want = {("DOCUMENTED_IN", ident("n1"), page), ("REPLACES", ident("n1"), ident("o1"))}
+        want = {("DOCUMENTED_IN", ident("n1"), page), ("DOCUMENTED_IN", ident("t1"), page), ("REPLACES", ident("n1"), ident("o1"))}
         shown = lambda: {(e["type"], e["src"], e["dst"]) for e in v7.e.values() if not e["suppressed"]}
         self.assertEqual((shown(), v7.n[page]["source"], v7.n[page]["name"]), (want, "notion:" + plan, "The plan"))
         load.load(v7, base.collect(base.Readers(fail=("d",), table=table), v7), v7)

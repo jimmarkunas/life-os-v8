@@ -75,7 +75,7 @@ class People(unittest.TestCase):
         for record in found.values():
             load.check_record(record)
             self.assertNotIn("name", record)
-        for closed in ("see www.example.com", "example.com/in/ann", "TGP lead"):
+        for closed in ("see www.example.com", "example.com/in/ann"):
             self.assertEqual(people._title(closed, "Acme"), "")
 
 

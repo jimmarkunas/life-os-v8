@@ -72,7 +72,7 @@ CLIMB = 4  # links up from a task to the project or goal it belongs to
 def _scope(allowed):
     """Build is a view of its own: never mixed with the life workspaces."""
     allowed = set(allowed or ())
-    return {BUILD} if allowed == {BUILD} else allowed - {BUILD, "TGP"}  # TGP never comes out, whatever is asked
+    return {BUILD} if allowed == {BUILD} else allowed - {BUILD}
 
 
 def _brain_rows(host, caller, own):

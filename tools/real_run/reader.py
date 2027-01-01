@@ -7,8 +7,7 @@ plain reads through, puts the login in, and counts the rows that come back. Only
 The Google logins that can write are not given to a run at all, so the calendar is not read. Graph, Jira and Honcho have no read-only login; for
 them this list is what keeps a run read only.
 
-No TGP in a run: a graph read and a memory read name their workspace, and only Personal and Bytalos pass. A Jira, Notion or Drive request does not say
-whose it is (one Jira project holds tickets of several workspaces), so there only the scope in ask.py and the brain's own filing keep TGP out."""
+A graph read and a memory read name their workspace, and only the three of WORKSPACES pass."""
 
 import base64
 import json
@@ -27,7 +26,7 @@ GIVEN = {"NEO4J_AURA_FREE_URI": f"neo4j+s://{GRAPH}", "NEO4J_AURA_FREE_USERNAME"
          "JIRA_BASE_URL": f"https://{JIRA}", "JIRA_API_TOKEN": "none", "HONCHO_URL": f"http://{HONCHO}", "HONCHO_MEMORY_TOKEN": "none",
          "NOTION_READONLY_TOKEN": "none", "GOOGLE_READ_CLIENT_ID": "none", "GOOGLE_READ_CLIENT_SECRET": "none",
          **{name: name for name in ("GOOGLE_READ_PERSONAL_DRIVE_REFRESH", "GOOGLE_READ_BYTALOS_DRIVE_REFRESH")}}  # all that the release gets
-WORKSPACES = ("Personal", "Bytalos")  # all that a run may read; never TGP
+WORKSPACES = ("Personal", "Bytalos", "TGP")  # all that a run may read
 LOAD = "MATCH (m:WsLoad) WHERE m.ns IN $ns RETURN m.ns AS ns, m.load AS load"  # no record, so it names no workspace
 STATEMENTS = (  # brain/contract.py's own, word for word: one that is not here could carry the right workspace and not use it
     LOAD,

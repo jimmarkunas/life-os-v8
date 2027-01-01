@@ -1290,6 +1290,19 @@ class Connector(unittest.TestCase):
         self.ends(f"{close}-lines-1", "A", "[ticket LOS8-1 Done]\n[next LOS8-9]")
         self.says_why("stopped: LOS8-1 is Done in Jira, but that does not count: LOS8-1 cannot close by itself: it is a feature")
 
+    def test_a_ticket_with_neither_label_is_held_and_nothing_closes_it(self):
+        self.merged()
+        proof = f"proof-7-{'b' * 12}"
+        agents.task_path(f"{proof}-1").unlink()
+        self.jira["LOS8-1"]["done_when"] = {"count": 0, "sha256": None, "why": "no_feature_label"}
+        land = agents.task_path("land-7-aaaaaaaaaaaa-1")
+        agents.write(land, dict(agents.read(land), flow_due=True, flow_next=""))
+        agents.advance()
+        self.assertIn("neither the label feature nor the label no-feature", agents.read(agents.task_path(f"{proof}-1"))["text"])
+        self.verdict("clean", f"{proof}-1", revision="b" * 12, lines="")
+        self.says_why("held: LOS8-1 cannot close by itself: it carries neither the label feature nor the label no-feature")
+        self.assertFalse([name for name in self.tasks() if name.startswith("close")])
+
     def test_only_a_close_that_jira_confirms_starts_the_next_ticket_and_only_a_ready_one(self):
         for status, said, change, word, waits in (
                 ("In Progress", "[ticket LOS8-1 Done]\n[next LOS8-9]", {}, "is In Progress in Jira, not Done", 0), ("Done", "Closed.\n[next LOS8-9]", {}, "did not name the status", 0),

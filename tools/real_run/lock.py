@@ -177,9 +177,9 @@ def history():
     return list(runs.values())
 
 
-def add(line):
-    """One more line of the history; what stands there is never touched."""
-    with open(roots(HOME / "runs.jsonl"), "a") as file:
+def add(line, path=None):
+    """One more line of the history, or of another such file; what stands there is never touched."""
+    with open(path or roots(HOME / "runs.jsonl"), "a") as file:
         file.write(json.dumps(line, sort_keys=True) + "\n")
         file.flush()
         os.fsync(file.fileno())
@@ -301,8 +301,9 @@ def filed(page, index, sections):
     return found
 
 
-def questions(text, index, sections=None):
-    """The agreed set, or a refusal: enough questions, each with a word that only an answer can hold, and none about a page that is out of bounds."""
+def questions(text, index, sections=None, free=()):
+    """The agreed set, or a refusal: enough questions, each with a word that only an answer can hold, and none about a page that is out of bounds.
+    `free`: sources that are no page and that no index holds."""
     asked = json.loads(text)
     if len(asked) < LEAST or len({q["id"] for q in asked}) != len(asked):
         refuse(f"the set needs at least {LEAST} questions, each with its own id")
@@ -312,7 +313,7 @@ def questions(text, index, sections=None):
             refuse(f"question {n} needs one of the four tools and at least one expected word")
         if any(word.casefold() in said for word in words):
             refuse(f"question {n} says its own expected word")
-        where = filed(q.get("page"), index, sections)
+        where = {"Personal"} if q.get("page") in free else filed(q.get("page"), index, sections)
         if not where or "TGP" in where:
             refuse(f"the page of question {n} is {'filed as TGP' if where else 'not in the index'}, so the question does not belong in the set")
     return asked
@@ -325,14 +326,20 @@ def names(answer, page):
     return answer == page
 
 
+@contextlib.contextmanager
+def copies(run):
+    """The run's own copies of the brain's index and of V7's file of Notion sections, each None when it is not there."""
+    held = [Path(run, "state", name) for name in ("brain/text.sqlite", "notion-search.db")]
+    with contextlib.ExitStack() as stack:
+        yield [stack.enter_context(contextlib.closing(sqlite3.connect(f"file:{file}?mode=ro", uri=True))) if file.exists() else None for file in held]
+
+
 def prepare(run, code, starter, *authors):
     """Before a run: look at the set and the index copy, give the run its questions without the answers, and write down that it began."""
     if same(starter, authors):
         refuse("name who starts this run and who wrote the change; the starter is no author")
     text, sums = roots(HOME / "questions.json").read_bytes(), files(code)
-    held = [Path(run, "state", name) for name in ("brain/text.sqlite", "notion-search.db")]
-    with contextlib.ExitStack() as stack:
-        index, sections = (stack.enter_context(contextlib.closing(sqlite3.connect(f"file:{file}?mode=ro", uri=True))) if file.exists() else None for file in held)
+    with copies(run) as (index, sections):
         asked = questions(text, index, sections)
         rows = index.execute("SELECT count(*) FROM passage WHERE ws <> 'TGP'").fetchone()[0]  # before the release can touch the copy
     began = now_utc().isoformat()
@@ -343,14 +350,17 @@ def prepare(run, code, starter, *authors):
     keep(f"{run}/asked.json", [{key: q[key] for key in ("id", "tool", "args")} for q in asked])
 
 
+def right(question, one):
+    """A real answer, `ok` or `partial`, that names its source, holds every expected word and no forbidden one."""
+    text = json.dumps(one, ensure_ascii=False).casefold()
+    return (isinstance(one, dict) and one.get("status") in ("ok", "partial") and "error" not in one and names(one, question["page"])
+            and all(w.casefold() in text for w in question["expect"]) and not any(w.casefold() in text for w in question.get("forbid", [])))
+
+
 def passed(question, answers):
-    """Asked at once with the others and alone: each time a real answer, `ok` or `partial`, that names its source, holds every expected word and no
-    forbidden one."""
+    """Asked at once with the others and alone: right each time."""
     given = [one["answer"] for one in answers if one["id"] == question["id"]]
-    return len(given) == 2 and all(
-        isinstance(one, dict) and one.get("status") in ("ok", "partial") and "error" not in one and names(one, question["page"])
-        and all(w.casefold() in text for w in question["expect"]) and not any(w.casefold() in text for w in question.get("forbid", []))
-        for one in given for text in [json.dumps(one, ensure_ascii=False).casefold()])
+    return len(given) == 2 and all(right(question, one) for one in given)
 
 
 def record(run, code):

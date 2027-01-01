@@ -5,6 +5,7 @@ import io
 import json
 import pathlib
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -290,6 +291,30 @@ class TicketRecord(unittest.TestCase):
         with self.assertRaises(ticket.TicketError):
             ask(*listed, done_when="no")
 
+    def test_a_feature_ticket_has_no_list_before_its_check_passed_on_the_live_release(self):
+        ticket, folder = load(), self.enterContext(tempfile.TemporaryDirectory())
+        good = {"feature": "LOS8-50", "release": ticket.RELEASE, "asked": 40, "right": 39, "wrongly_confirmed": 0, "writer": "ORCA-CX4", "builders": ["VSC-CC1"]}
+        results = ticket.FEATURE_RESULTS = pathlib.Path(folder) / "results.jsonl"
+
+        def ask(labels, *records):
+            results.write_text("".join(json.dumps(one) + "\n" for one in records))
+            fields = {"status": {"name": "In Progress"}, "labels": labels, "description": {"type": "doc", "content": [heading("Done when"), bullets("a", "b")]}}
+            read = ticket.reader("https://jira.invalid", "a", "b", lambda *_, **__: io.BytesIO(json.dumps({"key": "LOS8-50", "fields": fields}).encode()))
+            return ticket.run("jira_ticket", {"ticket": "LOS8-50", "done_when": "yes"}, {"read": read})["done_when"]
+
+        listed, none = ask(["other"]), {"count": 0, "sha256": None, "why": "no_feature_result"}
+        self.assertEqual(listed["count"], 2)
+        self.assertEqual(ask(["feature"], good), listed)
+        self.assertEqual(ask(["feature"], {**good, "right": 2}, good, {**good, "feature": "LOS8-51", "right": 2}), listed)  # the newest of this ticket
+        self.assertEqual(ask(["Feature"]), none)
+        self.assertEqual(ask(["feature"], good, {**good, "right": 38}), none)
+        for bad in ({"right": 38}, {"wrongly_confirmed": 1}, {"asked": 39}, {"asked": 80, "right": 77}, {"release": "another"}, {"builders": ["ORCA-CC1", "orca cx4"]},
+                    {"builders": []}, {"writer": ""}, {"right": "39"}, {"right": 41}, {"wrongly_confirmed": None}, {"feature": "LOS8-5"}):
+            with self.subTest(bad):
+                self.assertEqual(ask(["feature"], {**good, **bad}), none)
+        results.unlink()
+        self.assertFalse(ticket.feature_proven("LOS8-50"))
+
     def test_bullets_and_checkboxes_under_done_when_count_and_steps_do_not(self):
         def read(*content):
             return load().done_when({"type": "doc", "content": list(content)})
@@ -326,7 +351,7 @@ class TicketRecord(unittest.TestCase):
         old = "2026-12-20T09:00:00.000-0600"
         got = read(issuetype={"name": "Bug"}, created=old)
         self.assertEqual((got["type"], got["created"]), ("Bug", old))
-        self.assertEqual(sent, [("GET", "summary,status,issuelinks,parent,issuetype,created,description,subtasks")])
+        self.assertEqual(sent, [("GET", "summary,status,issuelinks,parent,issuetype,created,description,subtasks,labels")])
         self.assertNotIn("private words", str(got))
         self.assertEqual({*got}, {"key", "status", "blocks", "blocked_by", "parent", "type", "created", "open_steps", "approval_verified", "provenance"})
         got = read(issuetype=None, created=7)

@@ -83,7 +83,8 @@ TAKEN_MAX = 24 * 60 * 60  # no taken task holds its chat and ticket longer than 
 DELIVERED = "LOS8-"  # tickets whose answered tasks go on by themselves; their pull requests are in ORCA_REPO's repository
 VERDICT = re.compile(r"\[verdict ([0-9]+) ([0-9a-f]{12}) (clean|problems|held|not live)\]")
 LINE = re.compile(r"(?:[-*] )?\[line ([0-9]+) (PASS|FAIL|NOT RUN|HELD)\] (\S.*)")  # the proof chat's word on one line of the ticket's Done when list, with its receipt
-NO_LIST = {"no_heading": "it has no heading Done when", "two_headings": "it has more than one heading Done when", "no_list": "no list stands under its heading Done when"}
+NO_LIST = {"no_heading": "it has no heading Done when", "two_headings": "it has more than one heading Done when", "no_list": "no list stands under its heading Done when",
+           "no_feature_result": "it is a feature, and no feature check has passed on the live release (39 of 40 real questions right, no wrong one confirmed, a set that no builder wrote)"}
 NOT_PROVEN = {  # the Edge Gateway's reasons (approval_event.py); any other answer, or none, is as unreadable
     "no_event": "it names no signed approval message that can be found", "not_his_key": "its approval message is not signed with Jim's approval key",
     "not_exact": "its approval message does not say exactly yes and the ticket", "other_ticket": "its approval message is about another ticket",
@@ -1781,6 +1782,10 @@ def step(task):
         return hold(task, why)
     if seen["status"] == "Done":  # closed already: nothing more starts on it, so what its closing chat said is judged now
         return finish(dict(task, answer=flow.get("closed") or f"[ticket {ticket} Done]"), flow)
+    if seen["done_when"].get("why") == "no_feature_result":  # nobody is asked to close it; it goes on by itself when the check has passed
+        return hold(task, unproven(ticket, seen["done_when"], flow))
+    if (flow.get("listed") or {}).get("why") == "no_feature_result":  # it has passed since: now there are lines to answer
+        return hand(task, dict(flow, lines=live), "proof", pr)
     return hand(task, flow, "close", pr)
 
 

@@ -173,8 +173,50 @@ class Lock(unittest.TestCase):
         self.assertEqual(self.asked[-1], stop)
 
 
+    def test_a_feature_check_counts_what_the_live_release_gets_right_and_keeps_numbers_only(self):
+        feature, results = load("feature"), self.top / "results" / "results.jsonl"
+        for name in ("HOME", "LINKS", "roots"):
+            self.enterContext(mock.patch.object(feature.lock, name, getattr(lock, name)))
+        self.enterContext(mock.patch.object(feature, "RESULTS", results))
+        asked = [{**SET[0], "id": str(n)} for n in range(39)] + [{**SET[0], "id": "39", "page": "memory"}]
+        (self.home / "features").mkdir()
+        (self.home / "features" / "LOS8-5.json").write_text(json.dumps(asked))
+
+        def check(*wrong, writer="ORCA-CX4"):
+            good = {"status": "ok", "passages": [{"ref": "notion:a", "source": "memory", "basis": "confirmed", "text": "blue"}]}
+            feature.prepare(self.run, self.old, "LOS8-5", writer, "VSC-CX2")
+            self.assertNotIn("blue", (self.run / "asked.json").read_text())
+            given = {str(n): good for n in range(40)} | {str(n): {"status": "ok", "passages": [{"ref": "notion:a", **one}]} for n, one in enumerate(wrong)}
+            (self.run / "out" / "answers.json").write_text(json.dumps([{"id": n, "answer": one} for n, one in given.items()]))
+            with contextlib.redirect_stdout(io.StringIO()):
+                feature.record(self.run, self.old)
+            last = json.loads(results.read_text().splitlines()[-1])
+            self.assertEqual((last["feature"], last["release"], last["asked"], last["writer"], last["builders"]), ("LOS8-5", "old", 40, "ORCA-CX4", ["VSC-CX2"]))
+            return last["right"], last["wrongly_confirmed"]
+        self.assertEqual(check(), (40, 0))
+        memory = {"ref": "memory:q", "source": "memory", "text": "grey"}
+        for text, right in (("grey", False), ("blue", True)):  # blue stands on a page too, but the answer belongs to the memories
+            self.assertEqual(feature.right(asked[-1], {"status": "ok", "passages": [{"ref": "notion:a", "text": "blue"}, {**memory, "text": text}]}), right)
+        self.assertEqual(check({"text": "grey"}, {"text": "red", "basis": "confirmed"}, {"text": "red", "basis": "superseded"},
+                               {"text": "red", "basis": "confirmed", "superseded_by": {"ref": "notion:b"}},
+                               {"text": "grey", "basis": "confirmed", "conflicts": [{"value": "red"}]}), (35, 1))
+        self.assertEqual(len(results.read_text().splitlines()), 2)  # the older record stays
+        self.assertFalse({"blue", "red", "question"} & set(results.read_text().replace('"', " ").split()))
+        self.assertEqual([oct(path.stat().st_mode & 0o777) for path in (results.parent, results)], ["0o755", "0o644"])
+        (self.home / "features" / "LOS8-5.json").write_text(json.dumps([{key: q[key] for key in q if key != "forbid"} for q in asked]))
+        self.assertEqual(check({"text": "grey", "basis": "confirmed"}, {"text": "grey"}), (38, 1))  # no forbidden word can tell: it counts
+        self.assertEqual(len({json.loads(line)["set"] for line in results.read_text().splitlines()}), 2)
+        self.refused("writer is no builder", check, writer="vsc cx2")
+        self.refused("another release", feature.prepare, self.run, self.release("gateway", "new"), "LOS8-5", "ORCA-CX4", "VSC-CX2")
+        self.links["gateway"].unlink()
+        self.links["gateway"].symlink_to("releases/new")
+        self.refused("another release", feature.record, self.run, self.old)  # switched during the run
+
+
 class Place(unittest.TestCase):
     def test_a_copy_that_others_than_root_can_change_is_no_lock(self):
+        done = subprocess.run([sys.executable, "-I", "-B", HERE / "feature.py", "record", "x", "x"], capture_output=True, text=True, timeout=20)
+        self.assertRegex(done.stderr, r"^refused: \S*/tools/real_run can be changed by others than root")
         for job, rest in (("switch", 2), ("back", 2), ("confirm", 1), ("record", 2), ("prepare", 4)):
             done = subprocess.run([sys.executable, "-I", "-B", HERE / "lock.py", job, *["x"] * rest], capture_output=True, text=True, timeout=20)
             self.assertRegex(done.stderr, r"^refused: \S*/tools/real_run can be changed by others than root")

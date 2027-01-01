@@ -39,6 +39,12 @@ class TrackerTests(unittest.TestCase):
             with self.assertRaisesRegex(TrackerInputError, "unknown_jira_status"):
                 build_rows([issue("LOS8-3", unknown)])
 
+    def test_every_status_of_the_los8_workflow_has_a_word(self):
+        workflow = {"Backlog": "PLANNED", "Ready": "READY", "Agent Go": "READY", "In Progress": "IN PROGRESS",
+                    "Verification": "VERIFYING", "Done": "DONE"}
+        for jira, word in workflow.items():
+            self.assertEqual(build_rows([issue("LOS8-3", jira)])[1][1], word, jira)
+
     def test_done_without_any_proof_comment_is_not_written_as_done(self):
         row = issue("LOS8-3", "Done")
         row["fields"]["comment"] = {"comments": []}

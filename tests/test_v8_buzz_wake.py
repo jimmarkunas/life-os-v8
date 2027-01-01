@@ -65,21 +65,24 @@ class BuzzWake(unittest.TestCase):
         router.emit(event)
         self.assertEqual(len(pending), 1)
 
-    def _delivered_router(self, dispatch=None):
+    def _delivered_router(self, dispatch=None, agents=None, clock=None, sleep=None):
         wake = module()
         watched, audits = [], []
 
         def run(operation, args):
             if operation == "agent_status":
-                return {"agents": [{"online": True, "window": "window-cx1", "agent": "vsc-cx1"}]}
+                return {"agents": agents if agents is not None else
+                        [{"online": True, "window": "window-cx1", "agent": "vsc-cx1"}]}
             if dispatch:
                 return dispatch(operation, args)
             return {"state": "started"}
 
+        options = {"clock": clock} if clock else {}
+        options.update({"sleep": sleep} if sleep else {})
         router = wake.Wake(
             ["codex"], ["claude-chat"], [("buzz-production", "project")],
             {("codex", "buzz-production"): "codex-key", ("claude-chat", "buzz-production"): "sender-key"},
-            run, audits.append, watch=watched.append,
+            run, audits.append, watch=watched.append, **options,
         )
         event = {"id": "event-1234567890abcdef", "sender": "claude-chat", "recipient": "codex-key",
                  "community": "buzz-production", "channel": "project", "type": "completion", "case": "LOS8-999999"}
@@ -109,6 +112,46 @@ class BuzzWake(unittest.TestCase):
         router, _, audits, event = self._delivered_router(fail)
         self.assertNotIn(event["id"], router.pending)
         self.assertEqual(audits[-1]["outcome"], "error")
+
+    def test_offline_target_never_creates_pending_ack(self):
+        router, watched, audits, event = self._delivered_router(agents=[])
+        self.assertNotIn(event["id"], router.pending)
+        self.assertEqual(watched, [])
+        self.assertEqual((audits[-1]["outcome"], audits[-1]["reason"]), ("refused", "no_target"))
+
+    def test_ack_timeout_clears_pending_and_reports_blocker(self):
+        now = [0]
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        router, watched, audits, event = self._delivered_router(clock=lambda: now[0], sleep=sleep)
+        watched[0]()
+        self.assertNotIn(event["id"], router.pending)
+        self.assertEqual(audits[-1]["outcome"], "blocker")
+
+    def test_stopped_dispatch_clears_pending_without_blocker(self):
+        outcome = {"state": "started"}
+        router, watched, audits, event = self._delivered_router(dispatch=lambda *_: outcome)
+        outcome["state"] = "stopped"
+        watched[0]()
+        self.assertNotIn(event["id"], router.pending)
+        self.assertNotIn("blocker", [audit["outcome"] for audit in audits])
+
+    def test_restart_replay_reuses_the_same_dispatch_idempotency_key(self):
+        keys = []
+
+        def dispatch(_operation, args):
+            keys.append(args["idempotency_key"])
+            return {"state": "started"}
+
+        first, _, _, event = self._delivered_router(dispatch=dispatch)
+        second, _, _, _ = self._delivered_router(dispatch=dispatch)
+        self.assertIn(event["id"], first.pending)
+        self.assertIn(event["id"], second.pending)
+        self.assertIsNot(first.pending[event["id"]], second.pending[event["id"]])  # each process has local waiter state
+        self.assertEqual(keys, ["buzz-wake-" + event["id"][:48]] * 2)
+        self.assertIsNot(first, second)
 
     def test_missing_client_configuration_does_not_default_to_coding_clients(self):
         wake = module()

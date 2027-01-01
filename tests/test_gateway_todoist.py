@@ -40,5 +40,22 @@ class Projects(unittest.TestCase):
         self.assertEqual(self.asked, ["tasks", "tasks"])
 
 
+    def test_a_chat_login_is_checked_as_its_client_and_no_other_name_changes(self):
+        seen = []
+
+        class Guard:
+            def tick(self):
+                pass
+
+            def before(self, client, op, args):
+                seen.append(client)
+                raise ValueError("stop before any write")
+
+        for name in ("claude", "chatgpt", "mac-claude-code", "muse"):
+            with self.assertRaises(ValueError):
+                self.todoist.run("todoist_task_complete", {"task_id": "t", "_client": name}, {"guard": Guard()})
+        self.assertEqual(seen, ["claude-chat", "chatgpt-chat", "mac-claude-code", "muse"])
+
+
 if __name__ == "__main__":
     unittest.main()

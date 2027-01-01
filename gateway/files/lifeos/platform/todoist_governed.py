@@ -52,6 +52,8 @@ OPS = {
     "todoist_comment_add": ("Add one comment to a task, read back.", {**TASK, "content": ("str", True), **SRC}),
 }
 READS = ("todoist_tasks", "todoist_projects", "todoist_comments")
+# A chat login reaches here under its sign-in name; the gate and the write guard know the same client by its id.
+LOGINS = {"claude": "claude-chat", "chatgpt": "chatgpt-chat"}
 
 
 CREATE_LOCK = threading.Lock()  # the service is threaded: the duplicate check and the create must not interleave
@@ -163,6 +165,7 @@ def run(op, args, state):
     a client allow-list, an approval for a move or outside-driven content, a ledger and alert-only monitoring."""
     given = dict(args)
     client = given.pop("_client", None)
+    client = LOGINS.get(client, client)
     guard = state.get("guard")
     if guard is None or op not in OPS:
         given.pop("source", None)

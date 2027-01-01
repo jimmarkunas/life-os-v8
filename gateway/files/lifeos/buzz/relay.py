@@ -174,9 +174,10 @@ class Relay:
         return self._paged(community, "thread", {"kinds": [9], "#e": [self._ok(root, HEX)]}, limit, cursor)
 
     def evidence_page(self, community, etype=None, case=None, channel=None, limit=None, cursor=None):
-        if (etype is None) == (case is None) or (etype is not None and etype not in ETYPES + COUNCIL_TYPES):
+        if etype is not None and (case is not None or etype not in ETYPES + COUNCIL_TYPES):
             raise BuzzError("invalid_argument")
-        flt = {"kinds": [9], **({"#t": [etype]} if etype else {"#c": [self._ok(case, TOKEN)]}), **({"#h": [self._ok(channel, UUID)]} if channel is not None else {})}
+        wanted = {"#c": [self._ok(case, TOKEN)]} if case is not None else {"#t": [etype] if etype else list(ETYPES) + list(COUNCIL_TYPES)}  # no filter: every evidence type
+        flt = {"kinds": [9], **wanted, **({"#h": [self._ok(channel, UUID)]} if channel is not None else {})}
         return self._paged(community, "evidence", flt, limit, cursor)
 
     def get_event(self, community, event_id):

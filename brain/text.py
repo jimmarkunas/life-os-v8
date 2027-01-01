@@ -48,9 +48,14 @@ TOGETHER = 10  # memories that warm() asks for at once
 READ_MEMORIES = 10  # the nearest memories that brain_read of a memory ref gives
 QUESTION_BATCH = 0.05  # give simultaneous callers one short turn to join the same embedding request
 QUESTIONS = 8  # in one call at most: on the server twelve took 2.7 of the client's 3 seconds, and twenty at once all lost their vectors
+SEARCHES, WAIT = QUESTIONS, 60.0  # searches that run at once, as many as one model call holds; seconds one waits for its turn
+QUEUE, WORKERS = 100, 2 * SEARCHES  # searches that may wait; threads at most in one source, also those a caller gave up on
+LIMITS = {"tickets": 4.0, "pages": 4.0, "memory": 4.0, "graph": 6.0, "notion": 6.0, "index": 6.0}  # seconds one source may take from its own start, inside END; a source not named has END
 SETTLED = 120  # seconds after its last edit from which a page's edit time, which Notion gives by the minute, tells every later edit
 # the questions that wait for the model; hash of a memory's text -> its vector
 _MODEL, _BUSY, _ASKING, _VECTORS = threading.Condition(), [False], [], OrderedDict()
+_SEARCHING = threading.BoundedSemaphore(SEARCHES)
+_WAITING, _WORKERS, _COUNT = [0], {}, threading.Lock()
 _MADE_BY = [""]  # the model that made _VECTORS, as the host names it
 _KEPT, _KEEP, _PASS = {}, threading.Lock(), threading.Lock()  # name -> (the state of its file, what was made of it)
 CHECKED = "A reviewed Career Evidence record exists for this employer. Open it, and take its facts over this passage."
@@ -704,7 +709,7 @@ def _tickets(host, project, every=False):
     """Every open ticket of a project and every one changed in 90 days, or simply `every` one, a page at a time."""
     recent = "" if every else " AND (statusCategory != Done OR updated >= -90d)"
     jql = f"project = {project}{recent} ORDER BY updated DESC"
-    params = {"jql": jql, "maxResults": 100, "fields": "summary,description,comment,status,updated"}
+    params = {"jql": jql, "maxResults": 100, "fields": "summary,description,comment,status,duedate,updated"}
     return reading.jira_search(host, params, max_pages=PAGES, require_cursor=False, limit_error="too many tickets")
 
 
@@ -732,7 +737,8 @@ def _source(host, db, row, listed, parents, rules):
         # every passage carries the title: a finished ticket must never read as open
         status = f.get("status") or {}
         done = ", done" if (status.get("statusCategory") or {}).get("key") == "done" else ""
-        title = f"{key} {f.get('summary', '')} [status: {status.get('name') or 'unknown'}{done}]"
+        due = f", due: {f['duedate']}" if f.get("duedate") else ""  # every passage of a ticket says when it is due
+        title = f"{key} {f.get('summary', '')} [status: {status.get('name') or 'unknown'}{due}{done}]"
         held_title = db.execute("SELECT title FROM doc WHERE ref = ?", (ref,)).fetchone()
         if ws and (held_title != (_hide(title),) or not _fresh(db, ref, f.get("updated", ""), row["ref"], ws)):
             notes = [f"{c.get('created', '')[:10]}: {_adf(c.get('body'))}" for c in (f.get("comment") or {}).get("comments", [])]
@@ -979,15 +985,23 @@ def _v8_words(host, question, allowed, n, records, until):
             db.set_progress_handler(None, 0)
 
 
-def _by(until, read):
-    """read(), or TimeoutError at `until`; a read that was given up ends by its client's own limit."""
+def _by(until, read, source):
+    """read(), or TimeoutError at `until` or at the limit of its `source` (LIMITS), whichever comes first; a read that was given up ends by its client's own limit and holds its worker
+    until then, so no source ever has more than WORKERS threads."""
     box = []
+    until = min(until, time.monotonic() + LIMITS.get(source, END))  # each provider has a limit of its own
+    with _COUNT:
+        slot = _WORKERS.setdefault(source, threading.BoundedSemaphore(WORKERS))
+    if not slot.acquire(timeout=max(0, until - time.monotonic())):
+        raise TimeoutError(f"{source}: every worker is busy")
 
     def run():
         try:
             box.append((read(), None))
         except BaseException as problem:  # noqa: BLE001 - raised again below, in the caller's thread
             box.append((None, problem))
+        finally:
+            slot.release()
 
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
@@ -1020,7 +1034,7 @@ def _nearest(host, caller, question, query, allowed, until):
     All are compared, by meaning, or by the question's words when the model gave it no vector (`query` is None). The
     memories are read live each time."""
     _stage(host, "memory list")
-    held = [m for m in _by(until, lambda: host.memory(caller, question)) if sources.workspace(None, m["text"], default=V7_WS) in allowed]
+    held = [m for m in _by(until, lambda: host.memory(caller, question), "memory") if sources.workspace(None, m["text"], default=V7_WS) in allowed]
     if query is None:
         terms = _word_terms(question)
         _stage(host, "memory words")
@@ -1136,6 +1150,8 @@ def _asked(question, record):
     return bool(keys & set(_TICKET_MENTION.findall(question.upper())) or len(name) >= 2 and name <= _said(question))
 
 
+_HELD_DUE = re.compile(r"(?m)(?:^|, )due: (\d{4}-\d{2}-\d{2})")  # in a ticket's title, or a record's own line
+_CARD = re.compile(r"\S+ (?P<name>.*) \[status: (?P<status>[^,\]]*)(?:, due: (?P<due>[\d-]+))?, done\]", re.DOTALL)
 _NAME_ENDS = re.compile(r"\s+[—–-]\s+|:\s|\s\(|;\s")  # what follows in a title says what to do, not what it is called
 _OF_A_TASK = re.compile(r"(?i)\b(?:status|due|deadline|done|finished|completed?|open|closed|progress|owner|owns?|yet|stands?|how far|where (?:are|is|am)|"
                         r"when (?:is|are|do|does|did|will)|(?:did|have|has) (?:i|we))\b")  # fmt: skip
@@ -1143,14 +1159,16 @@ _STATE_WORDS = _said("status due deadline done finish finished complete complete
 FEW = 50  # a word tells tickets apart when no more than one title in so many holds it
 
 
-def _meant(question, records):
+def _meant(question, records, guessed=None):
     """-> the ids of the tickets a question means: by number, or by name, when it holds every word of a title's name part, and
     not only two common ones. When it asks for a status, date or owner, the name part may also lack its first word ("Draft
     the …"), and with no such title the nearest is meant: the one that shares most of what the question is about, a word
-    that tells tickets apart among it. Titles alone decide, so the ticket need not be among the passages found."""
+    that tells tickets apart among it. Titles alone decide, so the ticket need not be among the passages found. `guessed`
+    takes those of them that the question does not name in full: they are never given as confirmed."""
     numbers = set(_TICKET_MENTION.findall(question.upper()))
     if numbered := {r["id"] for r in records if r.get("ticket") in numbers}:
         return numbered
+    guessed = set() if guessed is None else guessed
     titles = {r["id"]: str(r.get("name") or "") for r in records if r.get("ticket")}
     asked, whole = _said(question), {i: _said(t) for i, t in titles.items()}
     held = Counter(w for words in whole.values() for w in words)
@@ -1161,7 +1179,11 @@ def _meant(question, records):
     named = {i for i, name in names.items() if 2 <= len(name) and name <= asked and (len(name) > 2 or tells(name) or name == whole[i])}
     if named or not _OF_A_TASK.search(question):
         return named
+    projects = {str(r["ticket"]).rpartition("-")[0] for r in records if r.get("ticket")}
+    if any(n.rpartition("-")[0] in projects for n in numbers):  # a ticket not held gets no stand-in; "Q1-2027" is no ticket
+        return set()
     if named := {i for i, t in parts.items() if len(name := _said(re.sub(r"^\W*\w+", "", t))) >= 2 and name <= asked}:
+        guessed |= named
         return named
     weight = lambda words: sum(math.log((len(titles) + 1) / max(1, held[w])) for w in words)
     about, near = asked - _STATE_WORDS, {}
@@ -1171,7 +1193,96 @@ def _meant(question, records):
             own = weight(shared & names[i]) / (weight(names[i]) or 1)
             if len(shared) > 1 or own >= 0.5:
                 near[i] = (round(weight(shared), 6), round(own, 6))
-    return {i for i, much in near.items() if much == max(near.values())}
+    nearest = {i for i, much in near.items() if much == max(near.values())}
+    guessed |= nearest
+    return nearest
+
+
+def _done_cards(host, allowed, held):
+    """The finished tickets of the text index that the graph does not hold (it loads open ones, and epics), as records: a
+    question that names one gets it, and not an open ticket that merely sounds like it."""
+    try:
+        with _own(host) as db:
+            rows = db.execute("SELECT ref, ws, title, edited FROM doc WHERE ref LIKE 'jira:%' AND title LIKE '%, done]'").fetchall()
+    except (sqlite3.Error, OSError):
+        return []
+    known, out = {r.get("ticket") for r in held}, []
+    for ref, ws, title, edited in rows:
+        key, said = ref.removeprefix("jira:"), _CARD.fullmatch(title)
+        if ws in allowed and said and key not in known:
+            out.append({"id": f"{ws}/Task:{key}", "ws": ws, "kind": "Task", "key": key, "ticket": key, "name": said["name"],
+                        "status": said["status"], "due": said["due"], "source": "jira:index", "source_version": str(edited or "")[:10]})
+    return out
+
+
+def _asked_cards(host, allowed, keys):
+    """-> records of the tickets `keys`, read from Jira now: the graph holds open ones and the index those changed in 90
+    days, and a ticket named by its number is found whatever its age. The workspace is that of the source list row; in a
+    project of a company it is its epic's, as in the graph. What cannot be placed is not given."""
+    listed, out, rules = _held(host), [], None
+    for key in sorted(keys)[:LIMIT]:
+        row = listed.listed.get(f"jira:project {key.rpartition('-')[0]}")
+        if not row or not row[0] or row[1] == "out" or f"jira:{key}" in listed.shut:
+            continue
+        try:
+            f = host.jira(f"/rest/api/3/issue/{key}", {"fields": "summary,status,duedate,updated,description,parent,issuetype"})["fields"]
+            ws = sources.workspace(None, f.get("summary"), _adf(f.get("description")), default=row[0])
+            if row[0] != "Personal" and ws != "TGP":
+                rules = sources.read(host)[1] if rules is None else rules
+                epic, up = f, f.get("parent")
+                for _ in range(5):
+                    if (epic.get("issuetype") or {}).get("name") == "Epic" or not up:
+                        break
+                    epic = host.jira(f"/rest/api/3/issue/{up['key']}", {"fields": "summary,parent,issuetype"})["fields"]
+                    up = epic.get("parent")
+                if (epic.get("issuetype") or {}).get("name") != "Epic":
+                    continue
+                own = any(name in str(epic.get("summary")).lower() for name in load._own_products(rules))
+                ws = sources.workspace(None, f.get("summary"), default="Bytalos" if own else "TGP")
+        except Exception:  # noqa: BLE001 - no such ticket, or it cannot be read now: it is not given
+            continue
+        if ws in allowed:
+            out.append({"id": f"{ws}/Task:{key}", "ws": ws, "kind": "Task", "key": key, "ticket": key,
+                        "name": _hide(str(f.get("summary") or "")), "status": (f.get("status") or {}).get("name") or "unknown",
+                        "due": f.get("duedate") or "", "source": "jira:direct", "source_version": str(f.get("updated") or "")[:10]})
+    return out
+
+
+def _current(host, found, until):
+    """Before an answer leaves: every ticket in it gets its due date as a field, confirmed only when Jira gives the same one
+    now; and a Notion page is confirmed only at its current revision. What cannot be read now is inferred."""
+    tickets = [p for p in found if str(p.get("ref")).startswith("jira:") and _TICKET.match(p["ref"][5:])]
+    live = {}
+    if keys := sorted({p["ref"][5:] for p in tickets}):
+        params = {"jql": f"key in ({','.join(keys)})", "maxResults": 100, "fields": "summary,status,duedate"}
+        try:
+            got = _by(until, lambda: host.jira("/rest/api/3/search/jql", params), "tickets")
+            live = {i["key"]: i.get("fields", {}).get("duedate") for i in got.get("issues", [])}
+        except Exception:  # noqa: BLE001
+            live = {}
+    for p in tickets:
+        said = _HELD_DUE.search(f"{p.get('title')}\n{p.get('text')}")
+        held, key = said and said[1], p["ref"][5:]
+        p["due"], p["due_basis"] = (live[key], "confirmed") if key in live else (held, "inferred")
+        if p.get("basis") == "confirmed" and held:
+            if key not in live:
+                p.update(basis="inferred", why_it_matters="its due date could not be checked against the ticket now")
+            elif live[key] != held:
+                p.update(basis="unverified", why_it_matters="the held text has another due date than the ticket has now")
+    edited = {}
+    for p in found:
+        ref = str(p.get("ref"))
+        if p.get("basis") != "confirmed" or not ref.startswith("notion:"):
+            continue
+        if ref not in edited:
+            try:
+                page = _by(until, lambda: host.notion(f"pages/{ref[7:]}"), "pages")
+                edited[ref] = str(page.get("last_edited_time") or "")
+            except Exception:  # noqa: BLE001
+                edited[ref] = ""
+        mine = str(p.get("edited") or "")[:16]  # a day, or up to the minute
+        if not mine or not edited[ref] or mine < edited[ref][:len(mine)]:
+            p.update(basis="inferred", why_it_matters="the page's current revision is not the one this states")
 
 
 def _newer_first(every):
@@ -1287,6 +1398,29 @@ def _mark(host, found, allowed):
 
 
 def brain_search(host, caller, question, workspace=None, limit=None):
+    """At most SEARCHES run at once and the others wait their turn: each has its time limits from its own start, so many
+    callers at once cannot use up each other's and leave every answer empty."""
+    _allowed(host, caller, workspace)  # a caller with no grant takes no turn
+    with _COUNT:
+        if _WAITING[0] >= QUEUE:
+            raise Refused("SOURCE_UNAVAILABLE")
+        _WAITING[0] += 1
+    _stage(host, "queue")  # its seconds go to the lookup log with those of the other stages
+    try:
+        turn = _SEARCHING.acquire(timeout=WAIT)
+    finally:
+        _stage(host, None)
+        with _COUNT:
+            _WAITING[0] -= 1
+    if not turn:
+        raise Refused("SOURCE_UNAVAILABLE")
+    try:
+        return _search(host, caller, question, workspace, limit)
+    finally:
+        _SEARCHING.release()
+
+
+def _search(host, caller, question, workspace, limit):
     began = time.monotonic()
     allowed, n = _allowed(host, caller, workspace), max(1, min(int(limit or LIMIT), MOST))
     own, rest, failed = [], [], []
@@ -1308,12 +1442,12 @@ def brain_search(host, caller, question, workspace=None, limit=None):
         return found
 
     def v8_words(records):
-        return _by(began + END, lambda: _v8_words(host, question, allowed, n, records, began + END))
+        return _by(began + END, lambda: _v8_words(host, question, allowed, n, records, began + END), "index")
 
     def notion():
         if not {V7_WS, "TGP"} & allowed:
             return []
-        return _by(began + END, lambda: _v7_words(host, question, allowed, n, began + END)) if query is None else _v7(host, query, allowed, n)
+        return _by(began + END, lambda: _v7_words(host, question, allowed, n, began + END), "notion") if query is None else _v7(host, query, allowed, n)
 
     reads = (
         ("v8 index", own, lambda: v8_words(False) if query is None else _v8(host, query, allowed, n, False)),
@@ -1364,6 +1498,11 @@ def brain_search(host, caller, question, workspace=None, limit=None):
     except Exception:  # noqa: BLE001
         failed.append("source states")
     failed.extend(owner_failed)
+    _stage(host, "live check")
+    try:
+        _current(host, found, began + END)
+    finally:
+        _stage(host, None)
     status = "partial" if failed else ("ok" if found else "empty")
     return {"status": status, "passages": found, "could_not_read": list(dict.fromkeys(failed)), "as_of": _now(), "beyond": beyond,
             "differ": truth_differ, "superseded_history": superseded_history}
@@ -1580,14 +1719,14 @@ def _replacement_rows(host, ws, owner):
 def _truth(host, caller, passages, allowed, until, records=None, question=""):
     """Resolve exact same-workspace record references against one held, merged graph read before final ranking."""
     candidates = list(passages)
-    if not candidates:
+    if not candidates and not _TICKET_MENTION.search(question.upper()):
         return [], [], []
     if records is None:
         _stage(host, "owner records")
         try:
             if time.monotonic() >= until:
                 raise TimeoutError("owner")
-            held = _by(until, lambda: graph._graph(host, caller, frozenset(allowed)))
+            held = _by(until, lambda: graph._graph(host, caller, frozenset(allowed)), "graph")
             records = list(held.records.values())
         except Exception:  # noqa: BLE001
             failed = sorted({f"jira:{key}" for p in passages for key in _identity_tokens(p)[0]})
@@ -1617,7 +1756,16 @@ def _truth(host, caller, passages, allowed, until, records=None, question=""):
     for p in candidates:
         for record in matched[id(p)]:
             by_record.setdefault(record["id"], (record, []))[1].append(p)
-    meant, last = _meant(question, records), sorted(candidates, key=lambda p: -p["score"])[:LIMIT][-1:]  # a ticket no passage led to stands after one that was found
+    guessed = set()
+    if question:
+        records = records + _done_cards(host, allowed, records)
+        unheld = set(_TICKET_MENTION.findall(question.upper())) - {r.get("ticket") for r in records}
+        if unheld:
+            try:
+                records += _by(until, lambda: _asked_cards(host, allowed, unheld), "tickets")
+            except Exception:  # noqa: BLE001
+                pass
+    meant, last = _meant(question, records, guessed), sorted(candidates, key=lambda p: -p["score"])[:LIMIT][-1:]  # a ticket no passage led to stands after one that was found
     by_record.update({r["id"]: (r, []) for r in records if r["id"] in meant and r["id"] not in by_record})
 
     current, differ, failed, older, newer = [], [], [], {}, set()  # newer: the owner's text against its record
@@ -1744,7 +1892,20 @@ def _truth(host, caller, passages, allowed, until, records=None, question=""):
             why = (f"edited before the date of {older[id(p)]['ref']}, {older[id(p)]['date']}" if id(p) in older
                    else "states a value the owner record does not have" if id(p) in newer
                    else "the passage is tied to the record but is not its current owner")
-            p.update(basis="unverified", owner=_record_ref(first) or "unknown", why_it_matters=why)
+            other_page = str(p.get("ref")).startswith("notion:") and _record_ref(first).startswith("notion:") and p["ref"] != _record_ref(first)
+            p.update(basis="inferred" if other_page and id(p) not in newer and id(p) not in older else "unverified",
+                     owner=_record_ref(first) or "unknown", why_it_matters=why)
+    # Which ticket is meant is settled before any ticket is confirmed: by number, or by one whole name.
+    named = meant - guessed
+    numbered = {r["id"] for r in records if r.get("ticket") in set(_TICKET_MENTION.findall(question.upper()))}
+    settled = named if named and (len(named) == 1 or named <= numbered) else set()
+    if question and (meant or _OF_A_TASK.search(question)):
+        sure = {_record_ref(r) for r in records if r["id"] in settled}
+        why = (f"more than one ticket fits the question ({', '.join(sorted(_record_ref(r) for r in records if r['id'] in named))}): none is confirmed"
+               if len(named) > 1 and not settled else "the question does not settle that this ticket is the one meant")
+        for p in [*passages, *current]:
+            if p.get("basis") == "confirmed" and str(p.get("ref")).startswith("jira:") and p["ref"] not in sure:
+                p.update(basis="inferred", why_it_matters=why)
     return current, list(dict.fromkeys(failed)), differ
 
 
@@ -1811,7 +1972,8 @@ def _jira(host, key):
     notes = [f"{c.get('created', '')[:10]}: {_adf(c.get('body'))}" for c in (f.get("comment") or {}).get("comments", [])]
     text = f"{key} {f.get('summary', '')}\nStatus: {(f.get('status') or {}).get('name', '')}\nDue: {f.get('duedate') or 'none'}\n\n"
     text += _adf(f.get("description")) + ("\n\nComments:\n" + "\n".join(notes) if notes else "")
-    return {"source": "jira", "title": f.get("summary", ""), "edited": f.get("updated", ""), "text": text, "children": children}
+    return {"source": "jira", "title": f.get("summary", ""), "edited": f.get("updated", ""), "text": text, "children": children,
+            "due": f.get("duedate"), "due_basis": "confirmed"}  # read just now
 
 
 def _calendar(host, ident, allowed):

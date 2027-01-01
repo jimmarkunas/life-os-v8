@@ -595,6 +595,19 @@ def _parents(db):
     return {i: (p or "").partition(":")[2].replace("-", "") for i, p in db.execute("SELECT id, parent FROM node")}
 
 
+def _below(db):
+    """-> {page id: the ids of the pages right below it}, as V7's section file holds them; a block between two pages is passed over."""
+    nodes, out = {i: (kind, *(p or "").partition(":")[::2]) for i, kind, p in db.execute("SELECT id, kind, parent FROM node")}, {}
+    for ident, (kind, above, parent) in nodes.items():
+        passed = set()
+        while above == "block_id" and parent in nodes and parent not in passed:
+            passed.add(parent)
+            _, above, parent = nodes[parent]
+        if kind == "page_id" and above == "page_id":
+            out.setdefault(parent, set()).add(ident)
+    return out
+
+
 def _is_list(page):
     """The source list page names what is out, so search never gives it."""
     return hashlib.sha256(page.replace("-", "").encode()).hexdigest()[:16] == sources.SOURCES_MARK
@@ -780,9 +793,9 @@ def index(host):
     listed, failed, held, broke = {r["ref"]: (r["ws"], r["use"]) for r in rows}, {}, set(), set()
     try:
         with _v7db(host) as v7:
-            parents = _parents(v7)
+            parents, below = _parents(v7), _below(v7)
     except sqlite3.Error:  # no section file: only what is below by V8's own reading is known
-        parents = {}
+        parents, below = {}, {}
     fresh, unread = _live(host, listed, parents)  # once per listed page per refresh; brain_read uses what is stored
     why = set()
     with _own(host) as db:
@@ -791,6 +804,10 @@ def index(host):
             db.executemany("INSERT OR REPLACE INTO listed VALUES (?, ?, ?, ?)", [(r["ref"], r["ws"], r["use"], r["what"]) for r in rows])
             db.executemany("INSERT OR REPLACE INTO above VALUES (?, ?)", [(r, json.dumps(c)) for r, c in fresh.items()])
             db.execute("DELETE FROM above WHERE ref NOT IN (SELECT ref FROM listed)")
+            # a page that gets a new page below it keeps its edit time in Notion: one whose list lacks such a page is read again
+            short = [(r,) for r, k in db.execute("SELECT ref, kids FROM doc WHERE ref LIKE 'notion:%'").fetchall()
+                     if below.get(r.partition(":")[2], set()) - {kid for kid, _ in json.loads(k or "[]")}]
+            db.executemany("UPDATE doc SET given = '' WHERE ref = ?", short)
         chains, lost = _chains(db)
         blocked = _blocked(listed, chains, lost)  # by the last chain read of each, this time's or an older one
         for n, row in enumerate(rows, 1):

@@ -24,7 +24,7 @@ GIVEN = {"NEO4J_AURA_FREE_URI": f"neo4j+s://{GRAPH}", "NEO4J_AURA_FREE_USERNAME"
          "JIRA_BASE_URL": f"https://{JIRA}", "JIRA_API_TOKEN": "none", "HONCHO_URL": f"http://{HONCHO}", "HONCHO_MEMORY_TOKEN": "none",
          "NOTION_READONLY_TOKEN": "none", "GOOGLE_READ_CLIENT_ID": "none", "GOOGLE_READ_CLIENT_SECRET": "none",
          **{name: name for name in ("GOOGLE_READ_PERSONAL_DRIVE_REFRESH", "GOOGLE_READ_BYTALOS_DRIVE_REFRESH")}}  # all that the release gets
-WRITES = re.compile(r"\b(?:CREATE|MERGE|SET|DELETE|DETACH|REMOVE|DROP|FOREACH|INSERT)\b|\bCALL\s*[\w{(`]|\bLOAD\s+CSV\b|[;\\]", re.IGNORECASE)
+WRITES = re.compile(r"\b(?:CREATE|MERGE|SET|DELETE|DETACH|REMOVE|DROP|FOREACH|INSERT)\b|\bCALL\s*[\w{(`]|\bLOAD\s+CSV\b|[;\\]|/\*|//", re.IGNORECASE)
 NOTION = re.compile(r"/v1/(?:search|(?:databases|data_sources)/[0-9a-f-]{32,36}/query)")
 MEMORY = re.compile(r"/v3/workspaces/[\w-]+/conclusions/(?:query|list)")
 MOST = 64_000_000  # bytes of one body

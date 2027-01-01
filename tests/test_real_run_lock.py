@@ -236,7 +236,8 @@ def run(op, args, state):
                 ("POST", "https://www.googleapis.com/drive/v3/files", b"{}"), ("GET", "https://www.googleapis.com/calendar/v3/calendars", b""),
                 ("POST", "https://oauth2.googleapis.com/token", b"refresh_token=GOOGLE_RW_PERSONAL_REFRESH"), ("GET", "https://example.com/", b""),
                 ("GET", "https://jira.invalid/rest/api/3/%2e%2e/2/x", b""), ("GET", "https://jira.invalid@example.com/rest/api/3/x", b""),
-                *(("POST", graph, json.dumps({"statement": s}).encode()) for s in ("CREATE (n)", "MATCH (n) DETACH DELETE n", "MATCH (n) CALL { x }",
+                *(("POST", graph, json.dumps({"statement": s}).encode()) for s in ("CREATE (n)", "MATCH (n) DETACH DELETE n", "MATCH (n) CALL { x }", "MATCH (n) CALL/**/apoc.create.node([], {})",
+                                                                                "MATCH (n) LOAD/**/CSV FROM 'x' AS r RETURN r", "MATCH (n) CALL//\napoc.x()",
                                                                                 "MATCH (n) \\u0053ET n.x = 1"))):
             with self.subTest(method=method, url=url, body=body), self.assertRaises(reader.NotARead):
                 asks(method, url, body)

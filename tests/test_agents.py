@@ -1417,19 +1417,19 @@ class Connector(unittest.TestCase):
 
     RELEASE, whole = "release-7-bbbbbbbbbbbb-1", staticmethod(agents.unreleased)
 
-    def unreleased(self, changed="gateway/files/x.py", status="behind", runs=(False, "the live Edge Gateway runs an older one"), new=()):
+    def unreleased(self, changed="gateway/x.grants.json", status="behind", runs=(False, "the live Edge Gateway runs an older one"), new=()):
         """Merged, and the gateway runs a commit of before; `changed`: what main changed since, `new`: what that allows. APP-CC2 is open too."""
         agents.write(agents.STATE / "windows" / "app-cc2.json", {"name": "app-cc2", "kind": "claude", "session": "P", "pid": 5, "began": "then"})
         self.status, self.main, self.gap = status, "SUCCESS", self.whole
         def github(path, field):
             if field == "check_runs":
                 return [{"conclusion": self.main}]
-            return {"status": self.status, "sha": "c" * 40}.get(field) or [{"path": name, "sha": path[10:12] if name == changed else "1"} for name in ("gateway/files/x.py", changed)]
+            return {"status": self.status, "sha": "c" * 40}.get(field) or [{"path": name, "sha": path[10:12] if name == changed else "1"} for name in ("gateway/x.grants.json", changed)]
         for patch in (mock.patch.object(agents, "github_field", github), mock.patch.object(agents, "on_server", lambda place, _: ("c" * 40, [], "")),
                       mock.patch.object(agents, "widened", lambda *_: new if new is None else list(new))):
             patch.start()
             self.addCleanup(patch.stop)
-        self.built(files=[{"path": "gateway/files/x.py"}])
+        self.built(files=[{"path": "gateway/x.grants.json"}])
         self.verdict("clean")
         self.pr.update(state="MERGED", mergeCommit={"oid": self.MERGE})
         self.runs = runs
@@ -1476,6 +1476,7 @@ class Connector(unittest.TestCase):
         self.assertEqual(agents.more({"grants": [{**row, "revoked": True}]}, {"grants": [row]}), ["grants g-1 revoked"])
         self.assertEqual(agents.more({"grants": [row]}, {"grants": []}), [])
         self.assertEqual(agents.more({}, {"grants": []}), ["grants"])
+        self.assertEqual(agents.more([{"name": "a summary", "kind": "read", "summary": "x"}], [{"name": "a summary", "kind": "publish", "summary": "y"}]), ["a summary kind"])
         with mock.patch.object(agents, "ORCA_REPO", agents.STATE):  # no repository
             self.assertIsNone(agents.widened("c" * 40, self.MERGE))
 
@@ -1483,7 +1484,7 @@ class Connector(unittest.TestCase):
         older = (False, "the live Edge Gateway runs an older one")
         for given, main, why in (({"runs": (True, "it runs")}, "", "proof-7-bbbbbbbbbbbb-1 with"), ({"status": "ahead"}, "", "held: the live Edge Gateway runs an older one"),
                                  ({"status": "diverged"}, "", "does not hold"), ({"new": ["grants g-1"]}, "", "needs Jim's yes, because it also brings grants g-1"),
-                                 ({"new": None}, "", "could not be compared"), ({"changed": "brain/text.py"}, "", "no real-data record"), ({"runs": (None, "could not be read")}, "", "held: could not be read")):
+                                 ({"new": None}, "", "could not be compared"), ({"changed": "brain/text.py"}, "", "no real-data record"), ({"changed": "gateway/files/x.py"}, "", "no real-data record"), ({"runs": (None, "could not be read")}, "", "held: could not be read")):
             with self.subTest(given=given):
                 self.setUp()
                 self.unreleased(**{"runs": older, **given})

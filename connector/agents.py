@@ -108,6 +108,7 @@ RUNS = (  # a file -> every place that runs it, with its path there; "" when it 
     (r"deploy/v8-fixer-install\.sh", {CLEANUP: ""}),
     (r"smoke/.+|deploy/(?:lifeos-v8-test\.service|v8-(?:ship|test-deploy|test-rollback)\.sh)", {SMOKE: r"\g<0>"}))
 RELEASER = "app-cc2"  # its fixed job in AGENTS.md; only when its chat is closed, the builder releases
+PROVEN_FIRST = ("brain/", "gateway/files/")  # V8's own code there is released only after a passed run on real data (LOS8-44); no such record exists yet
 ABOUT_RELEASE = re.compile(r"(?is)(?=.*(?:gateway|refresh))(?=.*(?:releas|deploy|switch|roll(?:ed|ing)? ?back))")
 REFRESH_RAN = "/var/lib/lifeos-graph-refresh/brain-sources.json"  # written when the brain's load is done, and only then
 REFRESH_MAX = 540  # seconds the refresh's unit gives that load: one that ended later than this after the switch began after it
@@ -1488,8 +1489,8 @@ def unreleased(pr, revision):
             barred.append("its release needs Jim's yes, because what it would allow could not be compared with what runs")
         elif new:
             barred.append(f"its release needs Jim's yes, because it also brings {', '.join(new[:8])}" + (f" and {len(new) - 8} more" if new[8:] else ""))
-        if any(name.startswith("brain/") and before.get(name) != after.get(name) for name in {*before, *after}):
-            barred.append("its release changes brain/, and there is no real-data record of that which the connector can read")  # LOS8-44 builds it
+        if any(name.startswith(PROVEN_FIRST) and place in places(name) and before.get(name) != after.get(name) for name in {*before, *after}):
+            barred.append("its release changes code of V8 (brain/ or gateway/files/), and there is no real-data record of that which the connector can read")
         missing[place] = live
     return ({}, "; ".join(dict.fromkeys(barred))) if barred else (missing, "")
 
@@ -1497,7 +1498,7 @@ def unreleased(pr, revision):
 def widened(live, revision):
     """What a gateway release of `revision` allows that the one of `live` does not, or changes where that cannot be told, by name; None when the two
     cannot be compared. Both are made by their own gateway/release.py, without V7's other files: those are compared by their sha256. What V8's own
-    code does with a login's rows is not seen here: that is for the review."""
+    code does with a login's rows is not seen here: a change of that code is stopped by PROVEN_FIRST."""
     def git(*words):
         return subprocess.run(["git", "-C", str(ORCA_REPO), *words], check=True, capture_output=True, timeout=60).stdout
     def made(commit):
@@ -1523,12 +1524,12 @@ def more(before, after, at=""):
     def named(row):
         return str(row.get("id") or row.get("name") or [row.get(key) for key in ("principal", "tool", "action", "alias")]) if isinstance(row, dict) else str(row)
     key = at.rpartition(" ")[2]
-    if before == after or key == "summary" or key == "revoked" and after is True:
+    if before == after or key == "revoked" and after is True:
         return []
     if key == "expires" and isinstance(before, str) and isinstance(after, str) and len(before) == len(after) and after < before:
         return []
     if isinstance(before, dict) and isinstance(after, dict):
-        return [one for name in sorted({*before, *after}) for one in (
+        return [one for name in sorted({*before, *after} - {"summary"}) for one in (
             more(before[name], after[name], f"{at} {name}".strip()) if name in before and name in after else [f"{at} {name}".strip()])]
     if not (isinstance(before, list) and isinstance(after, list)):
         return [at]

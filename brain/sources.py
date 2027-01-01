@@ -12,28 +12,12 @@ import hashlib
 import os
 import re
 
+from brain import reading
 from brain.contract import SOURCES_MARK, SOURCES_TITLE, Refused
 
 COLUMNS = ("ref", "what", "workspace", "use")
 USES = ("load", "text", "meta", "people", "out")
 _TEXT = ("paragraph", "bulleted_list_item", "numbered_list_item", "callout")
-
-
-def _plain(rich):
-    return "".join(part.get("plain_text", "") for part in rich or ()).strip()
-
-
-def _children(readers, block_id):
-    out, cursor = [], None
-    for _ in range(50):
-        data = readers.notion(
-            f"blocks/{block_id}/children?page_size=100" + (f"&start_cursor={cursor}" if cursor else "")
-        )
-        out += data["results"]
-        cursor = data.get("next_cursor")
-        if not data.get("has_more") or not cursor:
-            return out
-    raise ValueError("too many blocks")
 
 
 def read(readers):
@@ -50,7 +34,7 @@ def read(readers):
             page
             for page in found
             if any(
-                p.get("type") == "title" and _plain(p["title"]) == SOURCES_TITLE for p in page["properties"].values()
+                p.get("type") == "title" and reading.plain_text(p["title"]).strip() == SOURCES_TITLE for p in page["properties"].values()
             )
             and hashlib.sha256(page["id"].replace("-", "").encode()).hexdigest()[:16] == SOURCES_MARK
             and not page.get("archived")
@@ -59,10 +43,10 @@ def read(readers):
         if len(pages) != 1:
             raise ValueError("page not proved")
         step = "table"
-        blocks = _children(readers, pages[0]["id"])
+        blocks = reading.children(readers, pages[0]["id"], max_pages=50, require_cursor=False)
         at = next(i for i, b in enumerate(blocks) if b["type"] == "table")
-        table = _children(readers, blocks[at]["id"])
-        cells = [[_plain(cell) for cell in row["table_row"]["cells"]] for row in table]
+        table = reading.children(readers, blocks[at]["id"], max_pages=50, require_cursor=False)
+        cells = [[reading.plain_text(cell).strip() for cell in row["table_row"]["cells"]] for row in table]
         step = "columns"
         if tuple(c.lower() for c in cells[0]) != COLUMNS:
             raise ValueError("columns")
@@ -71,7 +55,7 @@ def read(readers):
         if not rows or any(r["use"] not in USES or not r["ref"] for r in rows):
             raise ValueError("rows")
         rules = [
-            t for t in (_plain(b[b["type"]].get("rich_text")) for b in blocks[at + 1 :] if b["type"] in _TEXT) if t
+            t for t in (reading.plain_text(b[b["type"]].get("rich_text")).strip() for b in blocks[at + 1 :] if b["type"] in _TEXT) if t
         ]
     except Exception:  # noqa: BLE001 - any failure of the reader or the shape is the same fixed answer
         raise Refused("SOURCE_UNAVAILABLE", step=step) from None

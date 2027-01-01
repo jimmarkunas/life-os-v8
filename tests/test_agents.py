@@ -1191,15 +1191,18 @@ class Connector(unittest.TestCase):
             self.assertEqual(sum(words in one["text"] for one in self.posts), 1, words)
 
     def test_a_conflict_or_red_or_missing_checks_go_to_the_builder_with_the_reason(self):
-        old = [{"committedDate": "2026-12-31T00:00:00Z", "authors": [{"name": "VSC-CX1"}]}]
         for change, why in (({"mergeable": "CONFLICTING"}, "merge conflict"), ({"statusCheckRollup": [{"conclusion": "FAILURE", "name": "tests"}]}, "checks failed: tests"),
-                            ({"statusCheckRollup": [], "commits": old}, "ran no check")):
+                            ({"statusCheckRollup": [], "updatedAt": "2026-12-31T00:00:00Z"}, "ran no check")):
             with self.subTest(why=why):
                 self.setUp()
                 self.built()
                 self.pr.update(change)
                 self.verdict("clean")
                 self.assertIn(why, agents.read(agents.task_path("fix-7-aaaaaaaaaaaa-1"))["text"])
+
+    def test_an_old_commit_that_was_only_now_pushed_is_not_missing_its_checks(self):
+        old, new = "2026-12-31T00:00:00Z", agents.time.strftime("%Y-%m-%dT%H:%M:%SZ", agents.time.gmtime())
+        self.assertEqual(agents.blocker({"statusCheckRollup": [], "commits": [{"committedDate": old}], "updatedAt": new}), "")
 
     def test_the_gateway_key_may_ask_for_one_look_at_the_delivery_line(self):
         self.assertEqual(agents.gateway("advance", ""), ("advance_started", 0))

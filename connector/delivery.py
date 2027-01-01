@@ -30,7 +30,7 @@ BEYOND = 10  # numbers after the highest known ticket that are tried too: a dele
 SETTLED = 120  # seconds a ticket must be seen as released before a chat is picked, so whoever released it can still name one
 REST = 86400  # seconds a Done ticket is not read again, and a message that Buzz refuses is tried
 HELD = 300  # seconds something is held before Buzz hears it: most holds end by themselves
-NO_CHECKS = 900  # seconds after a commit by which GitHub has surely started its checks
+NO_CHECKS = 900  # seconds after a pull request last changed, a push included, by which GitHub has surely started its checks
 ROOM, READER = "life-os-main", "chat-cl1"  # where a stop is told, and to whom: the coordinator brings Jim what only he can answer
 
 
@@ -169,7 +169,8 @@ def blocker(pr):
            if (one.get("conclusion") or one.get("state") or "").upper() not in ("SUCCESS", "NEUTRAL", "SKIPPED", "PENDING", "EXPECTED", "")]
     if bad:
         return f"Its checks failed: {', '.join(bad)}."
-    if not pr.get("statusCheckRollup") and pr.get("commits") and time.time() - committed(pr["commits"][-1]) > NO_CHECKS:
+    # not the commit's date: it may be pushed long after it was made, and then its checks are only just starting
+    if not pr.get("statusCheckRollup") and pr.get("updatedAt") and time.time() - committed({"committedDate": pr["updatedAt"]}) > NO_CHECKS:
         return "GitHub ran no check on its newest commit."
     return ""
 

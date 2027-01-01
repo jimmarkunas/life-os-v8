@@ -423,6 +423,48 @@ class Text(unittest.TestCase):
         self.assertLess(took, 1)
         self.assertEqual((got["status"], got["could_not_read"]), ("partial", ["memory"]))
 
+    def test_a_search_during_the_first_warm_up_waits_for_its_memories_and_none_is_sent_twice(self):
+        embed, words = self.host.embed, [f"Kite memory {n}" for n in range(25)]
+
+        def until(true):
+            end = time.monotonic() + 5
+            while not true() and time.monotonic() < end:
+                time.sleep(0.001)
+
+        def memories(texts):
+            sent.extend(texts)
+            if words[0] in texts:  # the question comes during the first call, the memories it needs during the second
+                until(lambda: any(a.key is None for a in list(text._ASKING)))
+            elif words[10] in texts:
+                second.set()
+                until(lambda: answered.is_set() if short else len(text._ASKING) == 5)
+            return [embed(t, False) for t in texts]
+
+        def listed(caller, question):
+            second.wait(5)
+            return [{"text": t, "source": "memory", "day": ""} for t in words[10:15]]
+
+        def search():
+            got = text.brain_search(self.host, "pat", "kite")
+            return got["could_not_read"], sum(p["source"] == "memory" for p in got["passages"])
+
+        self.host.memories, self.host.memory, self.host.embed_memories = lambda: words, listed, memories
+        for short in (False, True):  # True: the wait of the search runs out before the model answers
+            text._VECTORS.clear()
+            sent, second, answered = [], threading.Event(), threading.Event()
+            with ThreadPoolExecutor(1) as pool, mock.patch.object(text, "END", 0.5 if short else text.END):
+                warm = pool.submit(text.warm, self.host)
+                until(lambda: sent)
+                began = time.monotonic()
+                got = search()
+                took = time.monotonic() - began
+                answered.set()
+                warm.result(5)
+            self.assertEqual(got, (["memory"], 0) if short else ([], 5))
+            self.assertLess(took, 2)
+            self.assertEqual(search(), ([], 5))
+            self.assertEqual(sorted(sent), sorted(words))
+
     def test_a_model_that_hangs_costs_its_own_call_only_and_what_is_missing_is_named(self):
         text._VECTORS.clear()
         embed, hang = self.host.embed, threading.Event()

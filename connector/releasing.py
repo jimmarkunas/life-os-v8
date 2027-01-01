@@ -12,7 +12,9 @@ from connector import naming, outside, store, work
 
 PACKED = "v8_agents.py"  # in ~/.lifeos/bin, as the next two: every connector/*.py in one zip file, made by connector/install-connector
 ON_MAC = {"connector/start-agent": "start-agent", "connector/install-connector": "install-connector"}
-NOT_RUN = re.compile(r"(?:tests|docs|skills|scripts|\.github)/.*|[^/]+\.md|LICENSE|\.gitignore")  # files that no target runs
+NOT_RUN = re.compile(
+    r"(?:tests|docs|skills|scripts|\.github)/.*|deploy/LOS8-50-agent-advance\.md|[^/]+\.md|LICENSE|\.gitignore"
+)  # files that no target runs
 LIVE_GATEWAY, REFRESH, CLEANUP, SMOKE = "the live Edge Gateway", "the four-hour refresh", "the nightly Notion cleanup", "the test target"
 FOLDERS = {LIVE_GATEWAY: "/opt/lifeos-buzz-mcp/releases/{}", REFRESH: "/opt/lifeos-graph-refresh/current",
            CLEANUP: "/opt/lifeos-notion-fixer/current", SMOKE: "v8-acceptance/app/releases/{}"}  # on the server; {} is the commit that the program itself names

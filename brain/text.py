@@ -1015,12 +1015,13 @@ def warm(host):
 
 # a word of its own: not part of a compound, a path or a file name
 _WHEN = re.compile(r"(?<![\w./\\-])([Tt]oday|(?:[Tt]his|[Cc]urrent) (?:week|month|quarter|year))(?![\w-]|[./\\]\w)")
-_SHORT = r"(?:jan|feb|mar|march|apr|may|jun|jul|aug|sept?|oct|nov|dec)"
-# a date, month or year the question names itself; "may" and "march" are also plain words, so they need a capital or a day
+_MONTH = r"(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec)"
+# a date or year the question names itself; a month name alone is often a plain word, so it counts only with a day or a
+# year beside it, or after a word that leads to a time
 _NAMED = re.compile(
-    r"(?<!\d)(?:19|20)\d\d(?!\d)|\b\d{1,2}/\d{1,2}\b|(?<=.)\b(?:May|March)\b"
-    r"|(?i:\b(?:january|february|april|june|july|august|september|october|november|december)\b"
-    rf"|\b{_SHORT}\.? \d{{1,2}}\b|\b\d{{1,2}}(?:st|nd|rd|th)? {_SHORT}\b)")
+    r"(?<!\d)(?:19|20)\d\d(?!\d)|\b\d{1,2}/\d{1,2}\b"
+    rf"|(?i:\b{_MONTH}\b\.? (?:the )?\d{{1,2}}(?:st|nd|rd|th)?\b|\b\d{{1,2}}(?:st|nd|rd|th)? {_MONTH}\b"
+    rf"|\b(?:in|by|since|until|before|after|from|during|of) {_MONTH}\b)")
 
 
 def _dated(host, question):

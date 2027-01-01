@@ -23,7 +23,7 @@ so names never pile up. In a full VS Code window the newest chat has the name. I
 has it again when it opens, and only Jim's word or archiving the chat frees it (Jim, Dec 31 2026). With both names held a third chat gets none.
 A chat that another chat started is a helper and never has a name (Jim, Dec 26 2026).
 Until the app says who started a chat it gets none. A helper found holding one loses it, and Jim's chat that had it gets it back.
-When Jim types "You are APP-CC1" (or 2) and nothing else in an app chat, that chat has the name at once; the old one still finishes and answers its open task.
+When Jim types one short line that begins "You are APP-CC1" (or 2) in an app chat, that chat has the name at once; the old one still finishes and answers its open task.
 A task for a closed Orca name goes to the newest finished chat in that name's own folder; only when there is none, or Orca refuses, a new chat opens there
 with the task as its first message. "codex" or "claude" is any idle chat, or a new one.
 An answered LOS8 task goes on by itself: see `step` in delivery.py (Jim, Dec 31 2026).

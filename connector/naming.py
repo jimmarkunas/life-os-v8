@@ -482,8 +482,8 @@ def no_name(session, by, what):
     store.write(path, told)
     if known or what != "UserPromptSubmit":
         return None
-    how = ' Tell Jim in one line: to give this chat a name, type only "You are APP-CC1" or "You are APP-CC2" here.'
-    said = "You have no agent name now. Do not use one you had before: other chats hold both." + how
+    how = " The app has not identified who started this chat, so prompt text cannot assign it a name; it stays unnamed until the app records its starter."
+    said = "You have no verified agent name now. Do not use one you had before: other chats hold both." + how
     if was := store.read(former(session)).get("was"):
         said = (f"Jim gave the name {was.upper()} to another chat. You have no agent name now, so do not use it. "
                 "New work goes to that chat. If you still have an open task, finish it and end with its closing mark." + how)

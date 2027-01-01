@@ -44,6 +44,8 @@ RECENT, PROVED = 7, 40  # days that brain_read "recent" covers; entries it reads
 # one model call; memory vectors held; passages read into one _Pile; passages held of each of the two indexes, about 1 KB each: 120 MB at most for both
 TURN, END, CALL, VECTORS, PART, ROWS = 8.0, 11.0, 4.0, 1000, 5000, 60000
 TOGETHER = 10  # memories that warm() asks for at once
+READ_MEMORIES = 10  # the nearest memories that brain_read of a memory ref gives
+QUESTION_BATCH = 0.05  # give simultaneous callers one short turn to join the same embedding request
 SETTLED = 120  # seconds after its last edit from which a page's edit time, which Notion gives by the minute, tells every later edit
 # the questions that wait for the model; hash of a memory's text -> its vector
 _MODEL, _BUSY, _ASKING, _VECTORS = threading.Condition(), [False], [], OrderedDict()
@@ -342,7 +344,7 @@ class _Ask:
 
     def __init__(self, text, query):
         self.text, self.key = text, None if query else hashlib.sha256(text.encode()).digest()
-        self.began, self.done, self.vector, self.error = None, False, None, None
+        self.began, self.done, self.vector, self.error, self.batch_ready = None, False, None, None, False
 
 
 def _call(host, batch):
@@ -388,6 +390,10 @@ def _meanings(host, texts, query, until):
                 if not left or rest <= 0:
                     return asks
                 mine = [a for a in left if not a.began]
+                if query and len(mine) == 1 and not mine[0].batch_ready:
+                    mine[0].batch_ready = True
+                    _MODEL.wait(min(QUESTION_BATCH, rest))
+                    continue
                 if not mine or _BUSY[0] or not query and any(a.key is None for a in _ASKING):
                     _MODEL.wait(rest)
                     continue
@@ -930,6 +936,67 @@ def _v8(host, query, allowed, n, records):
     return found
 
 
+def _v7_words(host, question, allowed, n, until):
+    """The held V7 passages whose indexed words match when the model cannot return a question vector."""
+    terms = _word_terms(question)
+    if not terms:
+        return []
+    match = " OR ".join('"' + word.replace('"', '""') + '"' for word in terms)
+    held = _held(host)
+    with _v7db(host) as db:
+        db.set_progress_handler(lambda: 1 if time.monotonic() >= until else 0, 1000)
+        parents, _, marked = _v7_rows(host, db)
+        tgp_rows = db.execute("SELECT DISTINCT p.page FROM words w JOIN passage p ON p.id = w.rowid WHERE words MATCH 'tgp'").fetchall()
+        tgp = {row[0] for row in tgp_rows}
+        keep = lambda page: ("TGP" if page in tgp else V7_WS) in allowed and not _is_list(page) and _owner(parents, marked, page, held)[0] == "v7"
+        rows = db.execute("SELECT p.id, p.page, w.title, w.heading, w.text FROM words w JOIN passage p ON p.id = w.rowid WHERE words MATCH ? LIMIT ?", (match, ROWS)).fetchall()
+        found, seen = [], set()
+        for ident, page, title, heading, body in rows:
+            if (page, heading) in seen or not keep(page):
+                continue
+            seen.add((page, heading))
+            pieces = db.execute("SELECT p.id, w.text FROM passage p JOIN words w ON w.rowid = p.id WHERE p.page = ? AND w.heading = ? ORDER BY p.id", (page, heading)).fetchall()
+            at = next(k for k, (i, _) in enumerate(pieces) if i == ident)
+            edited = (db.execute("SELECT edited FROM page WHERE id = ?", (page,)).fetchone() or ("",))[0]
+            score = _word_score(body, terms) / len(terms)
+            if score:
+                found.append(_passage(f"notion:{page}", "notion", "TGP" if page in tgp else V7_WS, title, heading,
+                                      _window([text for _, text in pieces], at), edited, score))
+        db.set_progress_handler(None, 0)
+        return sorted(found, key=lambda p: -p["score"])[:n]
+
+
+def _v8_words(host, question, allowed, n, records, until):
+    """The held V8 passages whose words match, under the same deadline as the normal search."""
+    terms = _word_terms(question)
+    if not terms:
+        return []
+    clauses = " OR ".join("instr(lower(text), ?) > 0" for _ in terms)
+    with _state(host) as (db, stamp, fresh):
+        db.set_progress_handler(lambda: 1 if time.monotonic() >= until else 0, 1000)
+        try:
+            shut = _held_in(db, stamp, fresh).shut
+            rows = db.execute(f"SELECT id, ref, ws, title, heading, edited, section, part, text, "
+                              f"ref IN (SELECT ref FROM doc WHERE src LIKE 'jira:%' OR src LIKE 'notiondb:%') "
+                              f"FROM passage WHERE {clauses} LIMIT ?", (*terms, ROWS)).fetchall()
+            best, seen = {}, set()
+            for ident, ref, ws, title, heading, edited, section, part, body, is_record in rows:
+                if ws not in allowed or bool(is_record) != records or ref in shut or _is_list(ref.partition(":")[2]):
+                    continue
+                key = (ref, section)
+                if key in seen:
+                    continue
+                seen.add(key)
+                pieces = db.execute("SELECT part, text FROM passage WHERE ref = ? AND section = ? ORDER BY part", (ref, section)).fetchall()
+                at = next(k for k, (p, _) in enumerate(pieces) if p == part)
+                score = _word_score(body, terms) / len(terms)
+                if score:
+                    best[key] = _passage(ref, ref.partition(":")[0], ws, title, heading, _window([t for _, t in pieces], at), edited, score)
+            return sorted(best.values(), key=lambda p: -p["score"])[:n]
+        finally:
+            db.set_progress_handler(None, 0)
+
+
 def _by(until, read):
     """read(), or TimeoutError at `until`; a read that was given up ends by its client's own limit."""
     box = []
@@ -950,21 +1017,48 @@ def _by(until, read):
     return box[0][0]
 
 
-def _memory(host, caller, question, query, allowed, n, until):
-    """-> (passages, True when a memory is missing because the model did not answer). The memories are read live each time."""
-    score = _ranker(query)
+_WORD_SKIP = frozenset(("a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does", "for", "from", "how",
+                       "i", "in", "is", "it", "me", "my", "of", "on", "or", "our", "the", "this", "to", "was", "what",
+                       "when", "where", "which", "who", "why", "with", "you", "your"))
+
+
+def _word_terms(question):
+    words = list(dict.fromkeys(re.findall(r"[a-z0-9]+", str(question).casefold())))
+    useful = [word for word in words if len(word) > 2 and word not in _WORD_SKIP]
+    return (useful or words)[:12]
+
+
+def _word_score(text, terms):
+    words = set(re.findall(r"[a-z0-9]+", str(text).casefold()))
+    return sum(term in words for term in terms)
+
+
+def _nearest(host, caller, question, query, allowed, until):
+    """-> ((score, memory) of every current memory, best first; True when one is missing because the model did not answer).
+    All are compared, by meaning, or by the question's words when the model gave it no vector (`query` is None). The
+    memories are read live each time."""
     _stage(host, "memory list")
     held = [m for m in _by(until, lambda: host.memory(caller, question)) if sources.workspace(None, m["text"], default=V7_WS) in allowed]
-    _stage(host, "memory vectors")
-    asks = _meanings(host, [m["text"] for m in held], False, until)
-    found = [
-        _passage(f"memory:{question}", "memory", sources.workspace(None, m["text"], default=V7_WS), m.get("source", ""), "",
-                 _window(_pieces(m["text"]) or [""], 0), m.get("day", ""), score(ask.vector))
-        for m, ask in zip(held, asks) if ask.vector
-    ]
+    if query is None:
+        terms = _word_terms(question)
+        _stage(host, "memory words")
+        found = [(_word_score(m["text"], terms) / len(terms), m) for m in held if _word_score(m["text"], terms)]
+        missing = False
+    else:
+        score = _ranker(query)
+        _stage(host, "memory vectors")
+        asks = _meanings(host, [m["text"] for m in held], False, until)
+        found = [(score(ask.vector), m) for m, ask in zip(held, asks) if ask.vector]
+        missing = len(found) < len(held)
     _stage(host, None)
-    # the nearest five of all the store gave, not the first five in its order
-    return sorted(found, key=lambda p: -p["score"])[: min(n, 5)], len(found) < len(held)
+    return sorted(found, key=lambda x: -x[0]), missing
+
+
+def _memory(host, caller, question, query, allowed, n, until):
+    """-> (the nearest memories as passages, True when one is missing)."""
+    found, missing = _nearest(host, caller, question, query, allowed, until)
+    return [_passage(f"memory:{question}", "memory", sources.workspace(None, m["text"], default=V7_WS), m.get("source", ""), "",
+                     _window(_pieces(m["text"]) or [""], 0), m.get("day", ""), score) for score, m in found[: min(n, 5)]], missing
 
 
 def warm(host):
@@ -1042,26 +1136,79 @@ def _dated(host, question):
     return f"{question} ({'; '.join(means[w] for w in said)})"
 
 
-def _turns(own, rest, n):
+_SMALL = frozenset("the and for with about from that this what which who when where why how are was were has have had not but "
+                   "does did do is it its his her our your you jim say says said".split())  # fmt: skip
+NEAR = 0.03  # two passages this close in meaning answer about equally well
+
+
+def _said(text):
+    """The words that say what a text is about, without a plural's ending."""
+    return {w[:-1] if len(w) > 3 and w.endswith("s") else w for w in re.findall(r"\w+", text.casefold())
+            if (len(w) > 2 or any(map(str.isdigit, w))) and w not in _SMALL}
+
+
+def _asked(question, record):
+    """Whether the question itself names the record: by its ticket, or by every word of a name of two words at least."""
+    name = _said(str(record.get("title") or ""))
+    keys = set(_TICKET_MENTION.findall(f"{record['ref']}\n{record.get('text') or ''}"))
+    return bool(keys & set(_TICKET_MENTION.findall(question.upper())) or len(name) >= 2 and name <= _said(question))
+
+
+def _newer_first(every):
+    """Of two pages of one workspace that answer about equally well, the one edited later goes first. It says nothing of what
+    either holds: each passage carries its own date."""
+    day = lambda p: str(p.get("edited") or "")[:10]
+    page = lambda p: p["source"] != "memory" and not p.get("owner_current")
+    for i in range(len(every)):
+        for j in range(len(every) - 1, i, -1):
+            late = every[j]
+            if page(late) and all(page(p) and p.get("ws") == late.get("ws") and day(p) and day(p) < day(late)
+                                  and p["score"] - late["score"] <= NEAR for p in every[i:j]):
+                every.insert(i, every.pop(j))
+                break
+    return every
+
+
+def _places(every, history, records, asked, n):
+    """A record's current values, placed by what earned them a place: the question names the record, or a passage among the
+    first `n` is the record's own or is corrected by it. Any other record follows every passage, so it takes no one's place."""
+    later = []
+    for record in sorted(records, key=lambda p: p["score"]):  # the nearest is placed last, so it stands first
+        ref = record["ref"]
+        refs = {ref, *(f"jira:{key}" for key in _TICKET_MENTION.findall(record.get("text") or ""))}
+        differ = {c.get("source") for c in record.get("conflicts", ())}
+        corrects = lambda p: (p["ref"] in differ or (p.get("superseded_by") or {}).get("ref") == ref
+                              or any(c.get("record_ref") == ref for c in p.get("record_claims", ())))
+        at = next((i for i, p in enumerate(every[:n]) if p["ref"] in refs or corrects(p)), None)
+        floor = every[n - 1]["score"] if len(every) >= n else 0
+        gone = max((p["score"] for p in history if corrects(p) and p["score"] >= floor), default=None)
+        if ref in asked:
+            at = 0
+        elif at is None and gone is not None:  # the corrected passage left for history: the record takes the place it earned
+            at = next((i for i, p in enumerate(every) if p["score"] <= gone), len(every))
+        if at is None:
+            later.insert(0, record)
+            continue
+        older = next((i for i, p in enumerate(every) if p.get("older_than", {}).get("ref") == ref), at)
+        every.insert(min(at, older), record)
+    return every + later
+
+
+def _turns(own, rest, n, asked=()):
     """His listed documents and everything else in turn, the closer of each two first. By score alone, the far larger body
     of other pages (job postings, plans) reads like a question and pushes his documents out of the answer. Each document
     has one place before any has a second, and the best memory is among the first `n` when it is as near as one of them."""
     near = lambda p: (p.get("basis") == "superseded", -p["score"], not p.get("owner_current", False))
-    own, rest = sorted(own, key=near), sorted(rest, key=near)
+    records = [p for p in [*own, *rest] if p.get("owner_current")]
+    own, rest = (sorted((p for p in lane if not p.get("owner_current")), key=near) for lane in (own, rest))
     every = [p for pair in itertools.zip_longest(own, rest) for p in sorted((x for x in pair if x), key=near)]
     history = [p for p in every if p.get("basis") == "superseded"]  # takes no document's place and no memory's
     seen, first, further = set(), [], []
     for p in (p for p in every if p.get("basis") != "superseded"):
-        # a record's current values are not a section of the document that has its ref
-        document = id(p) if p["source"] == "memory" else (p["ref"], bool(p.get("owner_current")))
+        document = id(p) if p["source"] == "memory" else p["ref"]
         (further if document in seen else first).append(p)
         seen.add(document)
-    every = first + further
-    for record in [p for p in every if p.get("owner_current")]:  # the record stands before what is older than it
-        older = next((i for i, p in enumerate(every) if p.get("older_than", {}).get("ref") == record["ref"]), len(every))
-        if older < every.index(record):
-            every.remove(record)
-            every.insert(older, record)
+    every = _places(_newer_first(first + further), history, records, set(asked), n)
     shown = every[:n]
     best = max((p for p in every if p["source"] == "memory"), key=lambda p: p["score"], default=None)
     if best and len(shown) > 1 and best not in shown and best["score"] >= min(p["score"] for p in shown):
@@ -1119,7 +1266,8 @@ def brain_search(host, caller, question, workspace=None, limit=None):
     try:
         query = _meaning(host, _dated(host, question), True, began + TURN)
     except Exception:  # noqa: BLE001
-        return {"status": "partial", "passages": [], "could_not_read": ["embedding"], "as_of": _now()}
+        query = None
+        failed.append("embedding")
     finally:
         _stage(host, None)
 
@@ -1131,10 +1279,18 @@ def brain_search(host, caller, question, workspace=None, limit=None):
             failed.append("memory")
         return found
 
+    def v8_words(records):
+        return _by(began + END, lambda: _v8_words(host, question, allowed, n, records, began + END))
+
+    def notion():
+        if not {V7_WS, "TGP"} & allowed:
+            return []
+        return _by(began + END, lambda: _v7_words(host, question, allowed, n, began + END)) if query is None else _v7(host, query, allowed, n)
+
     reads = (
-        ("v8 index", own, lambda: _v8(host, query, allowed, n, False)),
-        ("notion sections", rest, lambda: _v7(host, query, allowed, n) if {V7_WS, "TGP"} & allowed else []),
-        ("v8 records", rest, lambda: _v8(host, query, allowed, n, True)),
+        ("v8 index", own, lambda: v8_words(False) if query is None else _v8(host, query, allowed, n, False)),
+        ("notion sections", rest, notion),
+        ("v8 records", rest, lambda: v8_words(True) if query is None else _v8(host, query, allowed, n, True)),
         ("memory", rest, memory),
     )
     for name, lane, read in reads:
@@ -1147,7 +1303,8 @@ def brain_search(host, caller, question, workspace=None, limit=None):
             _stage(host, None)
     held = _allowed(host, caller, workspace)  # again before the answer leaves
     current, owner_failed, truth_differ = _truth(host, caller, own + rest, held, began + END)
-    every = _turns([p for p in own if p["ws"] in held], [p for p in [*rest, *current] if p["ws"] in held], n)
+    every = _turns([p for p in own if p["ws"] in held], [p for p in [*rest, *current] if p["ws"] in held], n,
+                   {p["ref"] for p in current if _asked(question, p)})
     current_rows = [p for p in every if p.get("basis") != "superseded"]
     history = [p for p in every if p.get("basis") == "superseded"]
     found = [*current_rows[:n], *history[:max(0, n - min(n, len(current_rows)))]]
@@ -1166,7 +1323,7 @@ def brain_search(host, caller, question, workspace=None, limit=None):
                 superseded_history.append(item)
     selected = {id(p) for p in found}
     least = min((p["score"] for p in current_rows[:n]), default=0)
-    beyond = [{k: p[k] for k in ("ref", "title", "edited")} for p in current_rows if id(p) not in selected and p["score"] >= least]
+    beyond = [{k: p[k] for k in ("ref", "title", "edited")} for p in current_rows if id(p) not in selected and not p.get("owner_current") and p["score"] >= least]
     _stage(host, "checked records")
     try:
         _mark(host, found, held)
@@ -1254,10 +1411,15 @@ def _explicit_identity(passage):
     return bool(keys or _PAGE_ID.search(body))
 
 
+def _number(record):
+    """A record's ticket number; its key, which for a record of the graph is a hash, only when it has none."""
+    return str(record.get("ticket") or record.get("key") or "")
+
+
 def _record_ref(record):
     source, key = str(record.get("source") or ""), str(record.get("key") or "")
     if source.startswith("jira:") and key:
-        return f"jira:{key}"
+        return f"jira:{_number(record)}"
     if source.startswith("notion:") and key:
         return f"notion:{key.replace('-', '')}"
     if source and key:
@@ -1268,7 +1430,7 @@ def _record_ref(record):
 def _tokens(record):
     """The record's key and id, as they may stand in a text."""
     ident = str(record.get("id") or "")
-    return [t for t in dict.fromkeys((ident, ident.rsplit(":", 1)[-1], str(record.get("key") or ""))) if t]
+    return [t for t in dict.fromkeys((ident, ident.rsplit(":", 1)[-1], str(record.get("key") or ""), str(record.get("ticket") or ""))) if t]
 
 
 def _word(token):
@@ -1357,8 +1519,8 @@ def _owner_passage(record, related):
         return None
     fields = [f.removesuffix("[]") for f in FIELDS.get(record.get("kind"), ())]
     details = [f"{field}: {record[field]}" for field in fields if record.get(field) not in (None, "", "unknown", [])]
-    text = "\n".join([str(record.get("name") or record.get("key") or record.get("kind") or "record"), *details])
-    return {"ref": ref, "source": ref.partition(":")[0], "ws": record.get("ws"), "title": record.get("name") or record.get("key") or "record",
+    text = "\n".join([str(record.get("name") or _number(record) or record.get("kind") or "record"), *details])
+    return {"ref": ref, "source": ref.partition(":")[0], "ws": record.get("ws"), "title": record.get("name") or _number(record) or "record",
             "heading": "Current owner record", "text": text, "more": False, "edited": version or "", "score": max((p.get("score", 0) for p in related), default=0),
             "basis": "confirmed" if version else "unknown", "owner": ref, "owner_current": True,
             "conflicts": list(record.get("conflicts", ())), "missing": [] if version else ["owner revision"],
@@ -1405,7 +1567,7 @@ def _truth(host, caller, passages, allowed, until, records=None):
         for record in matched[id(p)]:
             by_record.setdefault(record["id"], (record, []))[1].append(p)
 
-    current, differ, failed, older = [], [], [], {}
+    current, differ, failed, older, newer = [], [], [], {}, set()  # newer: the owner's text against its record
     resolved = {id(p): [] for p in passages}
     for record, related in by_record.values():
         record_owner = _record_owner(record)
@@ -1418,7 +1580,7 @@ def _truth(host, caller, passages, allowed, until, records=None):
         if unknown_owner:
             failed.append(owner_ref or "owner")
 
-        title = str(record.get("name") or record.get("key") or record.get("id"))
+        title = str(record.get("name") or _number(record) or record.get("id"))
         stated = []  # (what the owner's text says it replaces, the day it says so)
         if not unknown_owner:
             _stage(host, "replacement statements")
@@ -1454,6 +1616,18 @@ def _truth(host, caller, passages, allowed, until, records=None):
                          if passage_day < owner_day and record.get(field) not in (None, "") and not _same_value(field, value, record[field])}
                 alone = not any(_record_ref(o) != owner_ref and _on(o, line) for o in matched[id(p)])
                 dates = [_span(a, b) for _, _, a, b in _dates(line)]
+                # The ticket's own text, edited since the record was read, says otherwise: neither stands alone.
+                if p.get("ref") == owner_ref and passage_day >= owner_day:
+                    for field, value in vals.items():
+                        if record.get(field) in (None, "") or _same_value(field, value, record[field]):
+                            continue
+                        newer.add(id(p))
+                        conflict = {"field": field, "value": value, "source": owner_ref, "date": passage_day}
+                        if conflict not in owner_item["conflicts"]:
+                            owner_item["conflicts"].append(conflict)
+                            differ.append({"about": title, "field": field, "values": [
+                                {"value": record[field], "source": owner_ref, "date": owner_day},
+                                {"value": value, "source": owner_ref, "date": passage_day}]})
                 for field, value in vals.items():
                     when = next((day for old, day in stated if old == value.casefold() and day > passage_day), None)
                     if when:
@@ -1482,13 +1656,13 @@ def _truth(host, caller, passages, allowed, until, records=None):
                          why_it_matters="the current owner could not be established")
             for field, values in field_sources.items():
                 if len(set(values.values())) > 1:
-                    differ.append({"about": str(record.get("name") or record.get("key") or record.get("id")), "field": field,
+                    differ.append({"about": str(record.get("name") or _number(record) or record.get("id")), "field": field,
                                    "values": [{"value": value, "source": src,
                                                "date": next((p.get("edited", "")[:10] or "unknown" for p in related if p.get("ref") == src), "unknown")}
                                               for src, value in values.items()]})
         elif record.get("conflicts"):
             for conflict in record["conflicts"]:
-                differ.append({"about": str(record.get("name") or record.get("key") or record.get("id")), "field": conflict["field"],
+                differ.append({"about": str(record.get("name") or _number(record) or record.get("id")), "field": conflict["field"],
                                "values": [{"value": record.get(conflict["field"], "unknown"), "source": owner_ref, "date": owner_day or "unknown"},
                                           {"value": conflict["value"], "source": conflict["source"], "date": conflict["date"]}]})
     for p in passages:
@@ -1509,11 +1683,12 @@ def _truth(host, caller, passages, allowed, until, records=None):
         if any(not _record_owner(r) or not r.get("source_version") for r in related_records):
             p.update(basis="unknown", owner=_record_ref(first) or "unknown", missing=["current owner"],
                      why_it_matters="the current owner could not be established")
-        elif (not claims and len(related_records) == 1 and p.get("ref") == _record_ref(first)
+        elif (not claims and id(p) not in newer and len(related_records) == 1 and p.get("ref") == _record_ref(first)
               and str(p.get("edited") or "")[:10] >= str(first.get("source_version"))[:10]):
             p.update(basis="confirmed", owner=_record_ref(first), why_it_matters="the owning source states this record value")
         else:
             why = (f"edited before the date of {older[id(p)]['ref']}, {older[id(p)]['date']}" if id(p) in older
+                   else "states a value the owner record does not have" if id(p) in newer
                    else "the passage is tied to the record but is not its current owner")
             p.update(basis="unverified", owner=_record_ref(first) or "unknown", why_it_matters=why)
     return current, list(dict.fromkeys(failed)), differ
@@ -1827,8 +2002,15 @@ def _original(host, caller, kind, ident, allowed, meta, known=""):
             lines.append("A prior version is missing.")
         return {"source": "memory", "title": ident, "edited": host.today(),
                 "text": "\n\n".join(lines) or "Nothing stored answers this."}
-    lines = [f"{m.get('day', '')} ({m.get('source', '')}): {m['text']}" for m in host.memory(caller, ident)
-             if sources.workspace(None, m["text"], default=V7_WS) in allowed]
+    until = time.monotonic() + END
+    try:
+        query = _meaning(host, _dated(host, ident), True, time.monotonic() + TURN)
+    except Exception:  # noqa: BLE001  the words of the question then choose
+        query = None
+    found, missing = _nearest(host, caller, ident, query, allowed, until)
+    lines = [f"{m.get('day', '')} ({m.get('source', '')}): {m['text']}" for _, m in found[:READ_MEMORIES]]
+    if missing or query is None:
+        lines.append("Not every memory could be compared with the question by meaning.")
     return {"source": "memory", "title": ident, "edited": host.today(), "text": "\n".join(lines) or "Nothing stored answers this."}
 
 

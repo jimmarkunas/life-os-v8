@@ -21,6 +21,7 @@ import urllib.parse
 import urllib.request
 
 from lifeos.platform import ct_stamp, drive_text
+from lifeos.platform.jira import approval_event
 from lifeos.platform.jira import ticket_check
 
 TICKET = re.compile(r"^(?:LIFE|LOS8)-[0-9]{1,6}$")
@@ -34,6 +35,7 @@ WORK_JQL = (
 )
 WORK_FIELDS = "summary,status,priority,duedate,updated,statuscategorychangedate"
 OWED_PROJECTS = ("LIFE", "JFM")  # Personal only: a dated ticket of any other project is not read as owed
+wants_relay = True  # the frozen MCP lift supplies the already-connected Buzz relay
 OWED_JQL = (  # JFM is Jim's own board: a ticket there that nobody holds is his too
     "((project = LIFE AND assignee = currentUser()) OR (project = JFM AND (assignee = currentUser() OR assignee is EMPTY))) "
     "AND statusCategory != Done AND issuetype != Epic AND duedate is not EMPTY ORDER BY duedate ASC"
@@ -149,6 +151,7 @@ def reader(base, email, token, opener=urllib.request.urlopen):
             "type": kind if isinstance(kind, str) else None,
             "created": created if isinstance(created, str) else None,  # a ticket moved from another project keeps its first date
             "open_steps": _open_steps(fields),
+            "_approval_event_id": approval_event.event_id("".join(_plain(fields.get("description"), []))),
             **({"done_when": done_when(fields.get("description"))} if listed else {}),
         }
 
@@ -403,8 +406,10 @@ def run(op, args, state):
         raise TicketError("source_unavailable")
     now = state["now"]() if state.get("now") else datetime.now(timezone.utc)
     record = read(key, True) if "done_when" in args else read(key)
+    approval_id = record.pop("_approval_event_id", None)
+    approval = approval_event.verify(state.get("relay"), state.get("approval_public_key", ""), key, approval_id)
     record = {k: v for k, v in record.items() if k != "summary"}  # the title is for the in-process graph check only
-    return {**record, "provenance": {"source": "jira", "key": key, "fetched_at": ct_stamp.stamp(now)}}
+    return {**record, "approval_verified": approval, "provenance": {"source": "jira", "key": key, "fetched_at": ct_stamp.stamp(now)}}
 
 
 def _admission(args, state):
@@ -481,6 +486,7 @@ def lister(base, email, token, opener=urllib.request.urlopen):
 
 def wire(environ, state):
     """Fill the state from JIRA_BASE_URL (https), JIRA_EMAIL and JIRA_API_TOKEN; any missing leaves it unset."""
+    state["approval_public_key"] = (environ.get(approval_event.PUBLIC_KEY_SETTING) or "").strip()
     base = (environ.get("JIRA_BASE_URL") or "").strip()
     email = (environ.get("JIRA_EMAIL") or "").strip()
     token = (environ.get("JIRA_API_TOKEN") or "").strip()

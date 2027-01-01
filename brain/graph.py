@@ -8,7 +8,7 @@ import time
 from collections import Counter
 from datetime import date, timedelta
 
-from brain import contract as c
+from brain import contract as c, states
 
 PAGE = 1000  # rows of one read
 SHOWN = 150  # linked records in one answer, shared by its rows: one row with all of them must fit server.MAX_REPLY
@@ -141,8 +141,10 @@ def _namesakes(companies):
 class _Graph:
     """The caller's workspaces, both areas made one: matching records merge by owner and date; V8 breaks ties."""
 
-    def __init__(self, parts, missing):
-        self.records, self.links, self.near, self.missing = {}, {}, {}, missing
+    def __init__(self, parts, missing, refreshed=None, old=None, ours=frozenset()):
+        """`refreshed`: states.held(). `old`: the day of V7's copy of JFM where it stands in for V8's. `ours`: the sources of
+        the rows in V8's own area, which its refresh wrote; a source that is only in V7's it never records."""
+        self.records, self.links, self.near, self.missing, self.old = {}, {}, {}, missing, old
         for _, records, links in parts:  # V7's area first, so V8's goes on top
             for mine, theirs in ((self.records, records), (self.links, links)):
                 for key, row in theirs.items():
@@ -152,6 +154,10 @@ class _Graph:
         for record in self.records.values():
             self.kinds[record["kind"]].append(record)
         self.links = {k: v for k, v in self.links.items() if k[1] in self.records and k[2] in self.records}
+        sources = {row.get("source") for row in (*self.records.values(), *self.links.values())} - {None}
+        never = {s for s in sources - ours if not states.recorded(refreshed or {}, s)} - ({"jira:jfm"} if old else set())
+        self.never = sorted(never)  # no refresh failure: only brain_map says it
+        self.stale = states.stale(refreshed or {}, sources - never) | ({"jira:jfm": old} if old else {})
         self.twins = list(_namesakes(self.kinds["Company"]))
         for target, other, sure in self.twins:  # who works at the one works at the other
             for (name, src, dst, *rest), link in list(self.links.items()):
@@ -160,6 +166,16 @@ class _Graph:
         for (name, src, dst, *_), link in self.links.items():
             self.near.setdefault((name, "out", src), []).append((dst, link))
             self.near.setdefault((name, "in", dst), []).append((src, link))
+
+    def say(self, sources):
+        """What to say of an answer that has rows of these sources."""
+        unknown = [s for s, day in self.stale.items() if not day and s in sources]
+        return [
+            f"jira:jfm rows are V7's old copy of {day}: V8 has not loaded JFM yet" if source == "jira:jfm" and self.old
+            else f"{source} rows are stale: the last good load was {day}"
+            for source, day in sorted(self.stale.items())
+            if day and source in sources
+        ] + ([f"refresh state unknown for {states.named(unknown)}"] if unknown else [])
 
     def around(self, step, rid):
         """-> [(id at the other end, link)] of the kind the step asks for"""
@@ -192,31 +208,37 @@ def _graph(host, caller, scope):
         _READING.release()
 
 
-def _without_old_jfm(parts):
-    """The areas of one workspace, V7's first. V7's copy of JFM stays as it was last loaded, and V8's load can hide only its own
-    rows. So once V8 holds JFM, a goal, project or task that V8 does not hold is gone from Jira, and a task is part of what V8
-    says. V8 writes its links after all records: a load that broke off before them, or a failed read, takes nothing away."""
-    if len(parts) < len(c.AREAS):
-        return parts
-    (load, records, links), (_, ours, our_links) = parts
+def _without_old_jfm(parts, loaded=False):
+    """-> (the areas of one workspace, V7's first; the day of V7's copy of JFM where it is the one shown, else None).
+    V7's copy stays as it was last loaded, and V8's load can hide only its own rows. So once V8 holds JFM, a goal, project
+    or task that V8 does not hold is gone from Jira, and a task is part of what V8 says. V8 holds it when its links are
+    there, or when `loaded`: the refresh says that it loaded JFM well once. V8 writes its links after all records: a first
+    load that broke off before them takes nothing away."""
     jfm = lambda row: row.get("source") == "jira:jfm"
-    moved = {src for (name, src, *_), link in our_links.items() if name == "PART_OF" and jfm(link)}
-    if not moved:
-        return parts
+    part_of = lambda links: {src for (name, src, *_), link in links.items() if name == "PART_OF" and jfm(link)}
+    whole = len(parts) == len(c.AREAS)
+    moved = part_of(parts[1][2]) if whole else set()
+    if not whole or not (moved or loaded):
+        days = (str(r.get("source_version", "")) for _, records, _ in parts[:1] for r in records.values() if jfm(r))
+        return parts, None if loaded else max(days, default=None)
+    (load, records, links), (_, ours, _) = parts
+    moved = moved or part_of(links)
     records = {i: r for i, r in records.items() if i in ours or r["kind"] not in ("Goal", "Project", "Task") or not jfm(r)}
     links = {k: v for k, v in links.items() if k[0] != "PART_OF" or k[1] not in moved or not jfm(v)}
-    return [(load, records, links), parts[1]]
+    return [(load, records, links), parts[1]], None
 
 
 def _parts(host, caller, scope, may_read):
     """The graph from the held parts; where one must be read and `may_read` is false: None."""
     check = lambda: _scope(host, caller, scope)
+    refreshed = states.held()
+    loaded = states.loaded(refreshed, "jira:jfm")
     for _ in range(2):  # a load may start or end while we read; then read once more
         check()
         loads = _loads(host)
         if not loads:
             raise c.Refused("NOT_LOADED")
-        parts, new = [], {}
+        parts, new, old, ours = [], {}, [], set()
         for ws in sorted(scope):
             areas = []
             for area in (a for a in c.AREAS if a in loads):
@@ -227,11 +249,15 @@ def _parts(host, caller, scope, may_read):
                         return None
                     held = new[area, ws] = (loads[area], *_read(host, area, ws, check))
                 areas.append(held)
-            parts += _without_old_jfm(areas)
+                if area == c.AREA_V8:
+                    ours |= {row.get("source") for rows in held[1:] for row in rows.values()}
+            areas, day = _without_old_jfm(areas, loaded)
+            parts += areas
+            old += [day] * bool(day)
         check()
         if not new or _loads(host) == loads:
             _CACHE.update(new)
-            return _Graph(parts, len(loads) < len(c.AREAS))
+            return _Graph(parts, len(loads) < len(c.AREAS), refreshed, max(old, default=None), ours)
     raise c.Refused("SOURCE_UNAVAILABLE")
 
 
@@ -679,10 +705,24 @@ def brain_find(host, caller, query):
         answer["groups"] = dict(groups.most_common(c.MAX_ROWS))
         if len(groups) > c.MAX_ROWS:
             notes.append(f"only the {c.MAX_ROWS} largest of {len(groups)} groups are shown")
-    return _finish(host, caller, scope, graph, today, notes, answer)
+    return _finish(host, caller, scope, graph, today, notes, answer, ids)
 
 
-def _finish(host, caller, scope, graph, today, notes, answer):
+def _sources(graph, value):
+    """The sources of every row that an answer shows."""
+    if isinstance(value, dict):
+        ident = value.get("id")
+        if isinstance(ident, str) and ident in graph.records:
+            yield graph.records[ident].get("source")
+        if isinstance(value.get("source"), str):
+            yield value["source"]
+    for inner in value.values() if isinstance(value, dict) else value if isinstance(value, list) else ():
+        yield from _sources(graph, inner)
+
+
+def _finish(host, caller, scope, graph, today, notes, answer, ids=()):
+    """`ids`: the records that were found, shown or only counted."""
+    notes += graph.say({*_sources(graph, answer), *(graph.records[i].get("source") for i in ids)})
     notes += ["a part of the graph is not loaded yet"] * graph.missing
     answer |= {"not_recorded": list(dict.fromkeys(notes)), "as_of": graph.as_of(today)}
     _scope(host, caller, scope)
@@ -734,7 +774,9 @@ def brain_map(host, caller):
     scope = _scope(host, caller)
     today = host.today()
     graph = _graph(host, caller, scope)
-    fresh = {"as_of": graph.as_of(today), "newest_by_source": graph.fresh(today), "part_not_loaded": graph.missing}
+    fresh = {"as_of": graph.as_of(today), "newest_by_source": graph.fresh(today), "part_not_loaded": graph.missing, "stale": graph.say(graph.stale)}
+    if graph.never:
+        fresh["not_recorded_by_refresh"] = states.named(graph.never)
     answer = {
         "status": "ok",
         "read_first": c.ADVISE + ' Before you rank, choose or advise, open brain_read "saturn" (his judgment rules) and '

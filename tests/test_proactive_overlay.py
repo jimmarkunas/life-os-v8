@@ -1,10 +1,17 @@
+import ast
 import importlib.util
+import json
 import sys
+import tempfile
+import time
 import types
 import unittest
-from datetime import date
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timezone
 from pathlib import Path
 from unittest import mock
+
+from tests import test_brain_graph as made
 
 
 _MODULES = (
@@ -180,11 +187,11 @@ class ProactiveOverlay(unittest.TestCase):
                "key": None, "task_id": ident, "thread_id": None, "item": {"text": ident, "due": due, **item}}  # fmt: skip
         return proactive.late_signals([row], {"Todoist": "Dec 29, 2026"}, TODAY)[0]
 
-    def briefing(self, found, late=(), answers=(), down=(), graph=True):
+    def briefing(self, found, late=(), answers=(), down=(), graph=True, stale=()):
         def rows(_host, _caller, _own):
             if not graph:
                 raise OSError
-            return [], [], {"Personal"}
+            return [], [], {"Personal"}, dict(stale)
 
         def answered():
             if answers is None:
@@ -196,13 +203,66 @@ class ProactiveOverlay(unittest.TestCase):
             return proactive.for_caller(None, answered, "client", TODAY, access=None, late=list(late), down=down,
                                         brain_host=host)
 
+    def test_a_row_kept_from_an_earlier_load_raises_nothing_and_is_named_stale(self):
+        kept = signal("goal:sail", source="jira:jfm", ref="JFM-1", score=9)
+        answer = self.briefing([kept], stale={"jira:jfm": "2026-12-28"})
+        self.assertEqual((answer["status"], answer["items"], answer["not_checked"]),
+                         ("partial", [], ["jira:jfm (stale, last good load 2026-12-28)"]))
+
+    def test_unknown_refresh_states_are_one_line_and_the_rows_stay(self):
+        from brain import graph as brain_graph, states
+
+        folder = tempfile.mkdtemp()
+        path = Path(folder, Path(states.RESULT).name)
+        now = datetime.now(timezone.utc).isoformat()
+        good = {"state": "readable", "reason": None, "at": now, "good": now}
+        entry = lambda source, **kept: json.dumps({states.mark(f"source:{source}"): {**good, **kept}})
+        # seven sources in V8's own area, and one that only V7's holds: the refresh never records that one
+        rows = [made.rec("Personal", "Task", f"t{n}", f"Task {n}", made.V8, source=f"made:s{n}") for n in range(1, 8)]
+        rows.append(made.rec("Personal", "Task", "old", "Old task", source="todoist:made-up"))
+        seven = "7 sources: made:s1, made:s2, made:s3, ..."
+        table = (("no file", None, seven), ("broken", "{broken", seven), ("empty", "{}", seven), ("others only", entry("other"), seven),
+                 ("a damaged entry", entry("made:s1", at="damaged"), seven), ("mixed", entry("made:s1"), "6 sources: made:s2, made:s3, made:s4, ..."))  # fmt: skip
+        for case, held, unknown in table:
+            path.unlink(missing_ok=True)
+            if held is not None:
+                path.write_text(held)
+            brain_graph._CACHE.clear()
+            with mock.patch.object(states, "RESULT", str(path)), mock.patch.object(made, "RECORDS", rows), \
+                 mock.patch.object(made, "LINKS", []), mock.patch.object(workspace_read, "Reader", lambda *_a, **_k: FakeReader()):
+                host = made.Host("Personal")
+                found = brain_graph.brain_find(host, "caller", '{"kind": "Task"}')
+                fresh = brain_graph.brain_map(host, "caller")["freshness"]
+                briefing = proactive.for_caller(None, lambda: set(), proactive.BRIEFING, TODAY, access=None, brain_host=host)
+                context = self.context(lambda client, today, **_: proactive.for_caller(
+                    None, lambda: set(), client, today, access=None, brain_host=host), proactive.BRIEFING)
+            line = f"refresh state unknown for {unknown}"
+            self.assertEqual((len(found["rows"]), [n for n in found["not_recorded"] if "refresh" in n]), (8, [line]), case)
+            self.assertEqual((fresh["stale"], fresh["not_recorded_by_refresh"]), ([line], "1 source: todoist:made-up"), case)
+            self.assertEqual((briefing["not_checked"], context["not_checked"]), ([line], [line]), case)
+        brain_graph._CACHE.clear()
+
+    def context(self, signals, client):
+        """jim_context's own `run` for the daily briefing: the reads beside the graph give nothing and work."""
+        tree = ast.parse((SOURCE.parents[1] / "jim_context.py").read_text())
+        body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "run"]
+        ok = lambda *_: {"status": "ok", "source": "made up"}
+        scope = {name: ok for name in ("_vision", "_pointers", "_people", "_todoist", "_followup", "_projects", "_jira_owed")}
+        scope |= {"OPS": {"daily_briefing"}, "BRIEFING_PARTS": ("todoist", "followup", "projects", "jira_owed"), "CT": timezone.utc,
+                  "datetime": datetime, "timezone": timezone, "time": time, "ThreadPoolExecutor": ThreadPoolExecutor,
+                  "graph_proactive": proactive, "_commitment_answer": lambda *_: {"late": [], "overdue": {}},
+                  "_briefing_input": lambda late, dated, today: ([], []), "_visible_source": lambda *_: None,
+                  "JIRA_OWED_SHOWN": 30, "_ct": str}  # fmt: skip
+        exec(compile(ast.Module(body=body, type_ignores=[]), "jim_context", "exec"), scope)
+        return scope["run"]("daily_briefing", {}, {"signals": signals, "now": lambda: datetime(2026, 12, 29, tzinfo=timezone.utc)})
+
     def test_daily_briefing_uses_the_merged_brain_graph_and_names_a_failed_read(self):
         from brain import graph as brain_graph
 
         current = record("Task", "current", "Current JFM task", source="jira:jfm", status="To Do")
         stale = record("Task", "stale", "Old V7 JFM task", source="jira:jfm", status="To Do")
         rows_seen = []
-        snapshot = types.SimpleNamespace(records={current["id"]: current}, links={})
+        snapshot = types.SimpleNamespace(records={current["id"]: current}, links={}, stale={})
         host = types.SimpleNamespace(scope=lambda _caller: {"Personal"}, aura=lambda *_a, **_k: [],
                                      today=lambda: TODAY.isoformat())
         reader = FakeReader()

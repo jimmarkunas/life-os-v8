@@ -1129,6 +1129,25 @@ class Text(unittest.TestCase):
         self.assertEqual([(claim["record_ref"], claim["value"]) for claim in passage["record_claims"]],
                          [("jira:SYN-7", "2027-05-25"), ("jira:SYN-8", "2027-10-01")])
 
+    def test_non_ticket_titles_and_ids_are_scoped_or_left_ambiguous(self):
+        from types import SimpleNamespace
+
+        records = {}
+        for ident, name, date in (("alpha", "Kite alpha", "2027-11-08"), ("beta", "Kite beta", "2027-12-01")):
+            row = {"id": f"Personal/Task:{ident}", "ws": "Personal", "kind": "Task", "key": ident, "name": name,
+                   "source": "jira:synthetic", "source_version": "2027-12-30", "due": date, "status": "In Progress"}
+            records[row["id"]] = row
+        clear = text._passage("notion:synthetic-title-id", "notion", "Personal", "Synthetic plans", "", (
+            "Kite alpha due May 25, 2027; Personal/Task:beta due Oct 1, 2027", False), "2027-12-21", 0.9)
+        unclear = text._passage("notion:synthetic-ambiguous", "notion", "Personal", "Synthetic plans", "", (
+            "Kite alpha and Personal/Task:beta due May 25, 2027", False), "2027-12-21", 0.9)
+        with mock.patch.object(text.graph, "_graph", return_value=SimpleNamespace(records=records)):
+            text._truth(self.host, "pat", [clear], {"Personal"}, time.monotonic() + 1)
+            text._truth(self.host, "pat", [unclear], {"Personal"}, time.monotonic() + 1)
+        self.assertEqual([(claim["record_ref"], claim["value"]) for claim in clear["record_claims"]],
+                         [("jira:alpha", "2027-05-25"), ("jira:beta", "2027-10-01")])
+        self.assertEqual(unclear["record_claims"], [])
+
     def test_newer_replacement_memory_is_shown_as_a_conflict_with_the_owner(self):
         from types import SimpleNamespace
 
@@ -1157,6 +1176,19 @@ class Text(unittest.TestCase):
         self.assertEqual(got["superseded_by"], {"ref": "jira:SYN-7", "date": "2027-12-30"})
         checked = server._checked("brain_read", got, None, ref="jira:SYN-7")
         self.assertEqual(checked["check"]["superseded"]["count"], 1)
+
+    def test_brain_read_runs_memory_through_the_same_record_resolver(self):
+        from types import SimpleNamespace
+
+        record = {"id": "Personal/Task:SYN-7", "ws": "Personal", "kind": "Task", "key": "SYN-7", "name": "Kite trip",
+                  "source": "jira:synthetic", "source_version": "2027-12-30", "due": "2027-11-08", "status": "In Progress"}
+        with mock.patch.object(text, "_original", return_value={"source": "memory", "title": "Synthetic memory", "edited": "2027-12-21",
+                                                                   "text": "SYN-7 is due May 25, 2027"}), \
+             mock.patch.object(text.graph, "_graph", return_value=SimpleNamespace(records={record["id"]: record})) as graph_read:
+            got = text.brain_read(self.host, "pat", "memory:synthetic")
+        graph_read.assert_called_once()
+        self.assertEqual(got["basis"], "superseded")
+        self.assertEqual(got["record_claims"][0]["value"], "2027-05-25")
 
 
 if __name__ == "__main__":

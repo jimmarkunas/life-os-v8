@@ -1318,7 +1318,7 @@ def _matches_record(passage, record):
                 ref == _record_ref(record))
 
 
-def _record_lines(passage, record):
+def _record_lines(passage, record, records=()):
     """Lines tied to one exact record identity; long pages do not inherit a neighboring record's facts."""
     lines = [str(passage.get(k) or "") for k in ("title", "heading")] + str(passage.get("text") or "").splitlines()
     key = str(record.get("key") or "")
@@ -1333,19 +1333,70 @@ def _record_lines(passage, record):
 
     def scoped(line):
         tickets = list(_TICKET_MENTION.finditer(line))
-        if len(tickets) < 2 or not key:
+        if len(tickets) > 1 and key:
+            target = next((n for n, match in enumerate(tickets) if match.group(0).casefold() == key.casefold()), None)
+            if target is not None:
+                match = tickets[target]
+                before = max((m.end() for m in re.finditer(r"[;|]", line[:match.start()])), default=0)
+                after = next((m.start() for m in re.finditer(r"[;|]", line[match.end():])), None)
+                after = match.end() + after if after is not None else len(line)
+                if target and before < tickets[target - 1].end():
+                    before = match.start()
+                if target + 1 < len(tickets) and after > tickets[target + 1].start():
+                    after = tickets[target + 1].start()
+                return line[before:after].strip(" ;|")
+
+        def span_for(row):
+            spans = []
+            for value in (row.get("key"), row.get("name"), row.get("id")):
+                value = " ".join(str(value or "").split())
+                if not value:
+                    continue
+                phrase = re.escape(value).replace(r"\ ", r"\s+")
+                spans.extend((match.start(), match.end()) for match in re.finditer(
+                    rf"(?<!\w){phrase}(?!\w)", line, re.IGNORECASE))
+            return (min(start for start, _ in spans), max(end for _, end in spans)) if spans else None
+
+        rows = list(records) or [record]
+        mentions = [(row, span) for row in rows if (span := span_for(row))]
+        if len(mentions) < 2:
             return line
-        target = next((n for n, match in enumerate(tickets) if match.group(0).casefold() == key.casefold()), None)
+        mentions.sort(key=lambda item: item[1][0])
+        if any(mentions[n][1][0] < mentions[n - 1][1][1] for n in range(1, len(mentions))):
+            return ""  # two records share or overlap the only identity in this line
+        target = next((n for n, (row, _) in enumerate(mentions) if row is record or row.get("id") == record.get("id")), None)
         if target is None:
             return line
-        match = tickets[target]
-        before = max((m.end() for m in re.finditer(r"[;|]", line[:match.start()])), default=0)
-        after = next((m.start() for m in re.finditer(r"[;|]", line[match.end():])), None)
-        after = match.end() + after if after is not None else len(line)
-        if target and before < tickets[target - 1].end():
-            before = match.start()
-        if target + 1 < len(tickets) and after > tickets[target + 1].start():
-            after = tickets[target + 1].start()
+
+        def has_value(text, row):
+            fields = [field.removesuffix("[]") for field in FIELDS.get(row.get("kind"), ())]
+            label = r"(?i)\b(?:" + "|".join(re.escape(field) for field in fields) + r")\b\s*[:=]?\s*\S+"
+            status = any(re.search(rf"(?<!\w){re.escape(value)}(?!\w)", text, re.IGNORECASE)
+                         for value in _STATUS_VALUES.get(row.get("kind"), ()))
+            return bool(_date_mentions(text) or status or re.search(label, text))
+
+        # If an unseparated list has one shared value after all its names, it cannot be assigned safely.
+        for n in range(len(mentions) - 1):
+            left, left_span = mentions[n]
+            right_span = mentions[n + 1][1]
+            between = line[left_span[1]:right_span[0]]
+            separator = re.search(r"[;|]", between)
+            if not separator and not has_value(line[left_span[0]:right_span[0]], left):
+                return ""
+
+        row, (start, end) = mentions[target]
+        before = 0 if target == 0 else mentions[target - 1][1][1]
+        after = len(line) if target + 1 == len(mentions) else mentions[target + 1][1][0]
+        left_sep = list(re.finditer(r"[;|]", line[before:start]))
+        right_sep = re.search(r"[;|]", line[end:after])
+        if left_sep:
+            before += left_sep[-1].end()
+        elif target:
+            before = start
+        if right_sep:
+            after = end + right_sep.start()
+        elif target + 1 < len(mentions):
+            after = mentions[target + 1][1][0]
         return line[before:after].strip(" ;|")
 
     direct = passage.get("ref") in (_record_ref(record), record.get("source"), record.get("id"))
@@ -1368,11 +1419,11 @@ def _record_lines(passage, record):
     return [scoped(lines[n]) for n in sorted(selected)]
 
 
-def _field_values(passage, record):
+def _field_values(passage, record, records=()):
     """Read fields from lines tied to the record, with dates parsed only in a relevant date context."""
     fields = [f.removesuffix("[]") for f in FIELDS.get(record.get("kind"), ())]
     values = {}
-    lines = _record_lines(passage, record)
+    lines = _record_lines(passage, record, records)
     for field in fields:
         label_name = "deadline" if field == "due" else field
         label = re.compile(rf"(?i)(?:^|[\s;|])(?:{re.escape(field)}|{re.escape(label_name)})\s*:\s*([^;|]+)")
@@ -1538,7 +1589,7 @@ def _truth(host, caller, passages, allowed, until, records=None):
         key, ident = str(record.get("key") or ""), str(record.get("id") or "").rsplit(":", 1)[-1]
         field_sources = {}
         for p in related:
-            vals = _field_values(p, record)
+            vals = _field_values(p, record, matched[id(p)])
             passage_day = str(p.get("edited") or "")[:10]
             passage_day = passage_day if re.fullmatch(r"\d{4}-\d{2}-\d{2}", passage_day) else ""
             record_lines = _record_lines(p, record)
@@ -1978,7 +2029,7 @@ def brain_read(host, caller, ref, part=None):
         raise Refused("UNKNOWN_REF")
     if "children" in got:
         got["children"] = _seen(host, ws, ref, got["children"], allowed)
-    if kind not in ("memory", "history", "calendar", "recent"):
+    if kind not in ("history", "calendar", "recent"):
         original = got.get("text", "")
         evidence = _passage(ref, kind, ws or V7_WS, got.get("title", ""), "", (original, len(original) > SHOWN),
                             got.get("edited", ""), 0)

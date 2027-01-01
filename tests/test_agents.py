@@ -1,18 +1,20 @@
 """The connector's promises: one owner, no duplicates, no false done, nothing old runs. A fake process table; no real chat."""
 
-import importlib.util
 import json
 import os
 import re
+import sys
 import tempfile
 import threading
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
-spec = importlib.util.spec_from_file_location("agents", Path(__file__).resolve().parents[1] / "connector" / "agents.py")
-agents = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(agents)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import connector_parts  # noqa: E402
+
+agents = connector_parts.Connector()
 
 
 class Connector(unittest.TestCase):
@@ -1345,15 +1347,27 @@ class Connector(unittest.TestCase):
     def test_what_runs_is_read_from_the_installed_file_and_the_health_answer(self):
         home, revision, other = agents.STATE / "home", "b" * 40, "c" * 40
         (home / ".lifeos" / "bin").mkdir(parents=True)
-        (home / ".lifeos" / "bin" / "v8_agents.py").write_text("x\n")
+        program = home / ".lifeos" / "bin" / "v8_agents.py"
+        with zipfile.ZipFile(program, "w") as parts:
+            parts.writestr("connector/agents.py", "x\n")
         agents.write(home / ".v8" / "ship.env", {})
         (home / ".v8" / "ship.env").write_text("V8_TEST_HOST=box\n")
-        good = {"sha": "587be6b4c3f93f93c489c0111bba5596147a26cb"}  # git's checksum of "x"
+        good = "587be6b4c3f93f93c489c0111bba5596147a26cb"  # git's checksum of "x"
+        for path, main, answer, want in (  # `main`: what the merge holds
+                ("connector/agents.py", {"connector/agents.py": good}, "", True), ("connector/agents.py", {"connector/agents.py": other}, "", False),
+                ("connector/agents.py", None, "", None), ("connector/agents.py", {"connector/agents.py": good}, None, None),
+                ("connector/new.py", {"connector/new.py": good}, "", False), ("connector/old.py", {"connector/agents.py": good}, "", True),  # taken away by this change
+                ("connector/new.txt", {"connector/new.txt": good}, "", False)):
+            with self.subTest(path=path, main=main, answer=answer), mock.patch.object(agents.Path, "home", return_value=home), \
+                 mock.patch.object(agents, "tree", return_value=main), mock.patch.object(agents, "ran", return_value=answer):
+                self.assertIs(agents.running({"files": [{"path": path}], "changedFiles": 1}, revision)[0], want)
+        program.write_text("x\n")  # the one file of before the parts
+        with mock.patch.object(agents.Path, "home", return_value=home), mock.patch.object(agents, "tree", return_value={"connector/agents.py": good}):
+            self.assertIs(agents.running({"files": [{"path": "connector/agents.py"}], "changedFiles": 1}, revision)[0], False)
         def health(code=200, sha=revision):
             return json.dumps({"ok": True, "sha": sha}) + f"\n{code}"
         for path, fields, answer, want in (
-                ("connector/agents.py", good, "", True), ("connector/agents.py", {"sha": other}, "", False), ("connector/agents.py", {}, "", None), ("connector/agents.py", good, None, None),
-                ("connector/new.py", good, "", False), ("docs/x.md", good, health(), False), ("smoke/app.py", {}, health(), True), ("smoke/app.py", {}, health(503), None),
+                ("docs/x.md", {}, health(), False), ("smoke/app.py", {}, health(), True), ("smoke/app.py", {}, health(503), None),
                 ("smoke/app.py", {}, None, None), ("smoke/app.py", {}, health(sha="b" * 12), None), ("smoke/app.py", {"status": "diverged"}, health(sha=other), False),
                 ("smoke/app.py", {}, health(sha=other), False), ("smoke/app.py", {"status": "ahead"}, health(sha=other), True),
                 ("deploy/new.sh", {}, health(), False), (".codex/config.toml", {}, health(), False)):

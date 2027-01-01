@@ -5,15 +5,18 @@
   install-connector --rollback    the file that the last install replaced
 
 A sandboxed Claude window may run this one file outside its sandbox. So it must be run from ~/.lifeos/bin, where such a window cannot change it,
-and it trusts nothing the caller controls: no local checkout, no environment, no choice of commit. Last line: installed, unchanged, restored or refused."""
+and it trusts nothing the caller controls: no local checkout, no environment, no choice of commit.
+All parts (connector/*.py) go into one zip file, v8_agents.py, which Python runs as it is: they change in one step, and go back in one. Last line: installed, unchanged, restored or refused."""
 
 import fcntl
 import hashlib
+import io
 import json
 import os
 import pwd
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 REPO = "repos/jimmarkunas/life-os-v8"
@@ -49,7 +52,20 @@ def merged():
         or any(run.get("status") != "completed" or run.get("conclusion") not in {"success", "skipped", "neutral"} for run in runs)
     ):
         raise Refused(f"the checks of {commit} are not all green")
-    return commit, github(f"contents/connector/agents.py?ref={commit}", "application/vnd.github.raw")
+    parts = [one["path"] for one in json.loads(github(f"contents/connector?ref={commit}")) if one["type"] == "file" and one["name"].endswith(".py")]
+    return commit, packed({path: github(f"contents/{path}?ref={commit}", "application/vnd.github.raw") for path in parts})
+
+
+def packed(parts):
+    """One program of {path: bytes}. The same parts always give the same bytes, so a second install of them changes nothing."""
+    if "connector/agents.py" not in parts:
+        raise Refused("main has no connector/agents.py")
+    start = b"import sys\nfrom connector import agents\nsys.exit(agents.main(sys.argv[1:]))\n"
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as whole:
+        for path, body in sorted({**parts, "__main__.py": start}.items()):
+            whole.writestr(zipfile.ZipInfo(path), body)  # a fixed date, nothing compressed
+    return out.getvalue()
 
 
 def works(path):

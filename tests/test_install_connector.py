@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -25,12 +26,14 @@ class Install(unittest.TestCase):
         self.checks = [("completed", "success"), ("completed", "skipped")]
         self.total_count = None
         self.calls = []
+        self.parts = ["agents.py", "install-connector", "store.py"]
+        self.new = install.packed({f"connector/{name}": f"new contents/connector/{name}?ref=c1".encode() for name in ("agents.py", "store.py")})
         self.works = True
         (self.bin / "v8_agents.py").write_bytes(b"old")
         for name, value in (
             ("BIN", self.bin),
             ("github", self.github),
-            ("works", lambda path: self.works and path.read_bytes() in (b"new", b"old")),
+            ("works", lambda path: self.works and path.read_bytes() in (self.new, b"old")),
         ):
             patch = mock.patch.object(install, name, value)
             patch.start()
@@ -43,7 +46,9 @@ class Install(unittest.TestCase):
         if "check-runs" in asked:
             count = len(self.checks) if self.total_count is None else self.total_count
             return json.dumps({"total_count": count, "check_runs": [{"status": status, "conclusion": result} for status, result in self.checks]})
-        return b"new"
+        if asked == "contents/connector?ref=c1":
+            return json.dumps([{"name": name, "path": f"connector/{name}", "type": "file"} for name in self.parts])
+        return b"new " + asked.encode()
 
     def files(self):
         return {one.name: one.read_bytes() for one in self.bin.iterdir() if not one.name.endswith(".lock")}
@@ -52,7 +57,14 @@ class Install(unittest.TestCase):
         self.assertEqual(install.main([]), 0)
         self.assertEqual(self.calls[0], "git/ref/heads/main")
         self.assertIn("commits/c1/check-runs", self.calls[1])
-        self.assertIn("contents/connector/agents.py?ref=c1", self.calls[2])
+        self.assertEqual(self.calls[2:], ["contents/connector?ref=c1", "contents/connector/agents.py?ref=c1", "contents/connector/store.py?ref=c1"])
+
+    def test_every_part_on_main_is_in_the_one_file_and_a_main_without_the_program_is_refused(self):
+        self.assertEqual(install.main([]), 0)
+        with zipfile.ZipFile(self.bin / "v8_agents.py") as whole:
+            self.assertEqual(whole.namelist(), ["__main__.py", "connector/agents.py", "connector/store.py"])
+        self.parts = ["store.py"]
+        self.assertEqual((install.main([]), self.files()["v8_agents.py"]), (2, self.new))
 
     def test_skipped_and_neutral_checks_pass_but_failed_cancelled_or_missing_checks_refuse(self):
         self.checks = [("completed", "skipped"), ("completed", "neutral")]
@@ -79,12 +91,12 @@ class Install(unittest.TestCase):
             self.assertNotEqual(staged, live)
             self.assertEqual(staged.parent, live.parent)
             self.assertEqual(live.read_bytes(), b"old")
-            return staged.read_bytes() == b"new"
+            return staged.read_bytes() == self.new
 
         with mock.patch.object(install, "works", works):
             self.assertEqual(install.main([]), 0)
         self.assertTrue(checked[0].name.startswith(".v8_agents.py."))
-        self.assertEqual(live.read_bytes(), b"new")
+        self.assertEqual(live.read_bytes(), self.new)
 
     def test_two_runs_cannot_enter_install_logic_at_the_same_time(self):
         entered, release, second_started = threading.Event(), threading.Event(), threading.Event()
@@ -95,7 +107,7 @@ class Install(unittest.TestCase):
             if len(calls) == 1:
                 entered.set()
                 release.wait(2)
-            return "c1", b"new"
+            return "c1", self.new
 
         with mock.patch.object(install, "merged", slow_merged):
             first = threading.Thread(target=install.main, args=([],))
@@ -128,7 +140,7 @@ class Install(unittest.TestCase):
 
     def test_a_green_main_is_installed_repeat_keeps_backup_and_rollback_restores(self):
         self.assertEqual(install.main([]), 0)
-        self.assertEqual(self.files(), {"v8_agents.py": b"new", "v8_agents.py.previous": b"old"})
+        self.assertEqual(self.files(), {"v8_agents.py": self.new, "v8_agents.py.previous": b"old"})
         self.assertEqual(install.main([]), 0)
         self.assertEqual(self.files()["v8_agents.py.previous"], b"old")
         self.assertEqual(install.main(["--rollback"]), 0)

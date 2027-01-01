@@ -39,6 +39,18 @@ class Projects(unittest.TestCase):
         self.assertEqual(len(self.tasks(project_id="full")["tasks"]) + len(self.tasks()["tasks"]), 2)
         self.assertEqual(self.asked, ["tasks", "tasks"])
 
+    def test_an_enabled_guard_that_failed_to_start_refuses_writes(self):
+        with unittest.mock.patch.object(self.todoist, "_run") as run:
+            with self.assertRaises(self.todoist.GovernedError) as refused:
+                self.todoist.run("todoist_task_complete", {"task_id": "task-1"}, {"guard_error": "inbox_not_configured"})
+        self.assertEqual(refused.exception.reason, "guard_unavailable")
+        run.assert_not_called()
+
+    def test_guard_enabled_during_todoist_wiring_is_fail_closed_until_attached(self):
+        state = self.todoist.wire({"TODOIST_GUARD": "on"}, {})
+        self.assertIsNone(state["guard"])
+        self.assertEqual(state["guard_error"], "guard_not_wired")
+
 
     def test_a_chat_login_is_checked_as_its_client_and_no_other_name_changes(self):
         seen = []

@@ -66,6 +66,11 @@ def wire(environ, state, run=subprocess.run):
     TODOIST_WRITES is exactly `on`, and create or move go only to the ids in TODOIST_ALLOWED_PROJECTS (comma separated)."""
     token = (environ.get("BWSALERTS") or "").strip()
     state["bws"] = {"token": token, "environ": environ, "run": run} if token else None
+    if (environ.get("TODOIST_GUARD") or "").strip() == "on":
+        state["guard"] = None
+        state["guard_error"] = "guard_not_wired"
+    else:
+        state.pop("guard_error", None)
     state["writes_enabled"] = (environ.get("TODOIST_WRITES") or "").strip() == "on"
     state["allowed_projects"] = {p.strip() for p in (environ.get("TODOIST_ALLOWED_PROJECTS") or "").split(",") if p.strip()}
     state["cache"] = {}
@@ -167,7 +172,12 @@ def run(op, args, state):
     client = given.pop("_client", None)
     client = LOGINS.get(client, client)
     guard = state.get("guard")
-    if guard is None or op not in OPS:
+    if guard is None:
+        if op in OPS and op not in READS and state.get("guard_error"):
+            raise GovernedError("guard_unavailable")
+        given.pop("source", None)
+        return _run(op, given, state)
+    if op not in OPS:
         given.pop("source", None)
         return _run(op, given, state)
     guard.tick()

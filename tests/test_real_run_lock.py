@@ -169,6 +169,13 @@ class Lock(unittest.TestCase):
         self.assertEqual(self.asked[-1], stop)
 
 
+class Place(unittest.TestCase):
+    def test_a_copy_that_others_than_root_can_change_is_no_lock(self):
+        for job, rest in (("switch", 2), ("back", 2), ("confirm", 1), ("record", 2), ("prepare", 4)):
+            done = subprocess.run([sys.executable, "-I", "-B", HERE / "lock.py", job, *["x"] * rest], capture_output=True, text=True, timeout=20)
+            self.assertRegex(done.stderr, r"^refused: \S*/tools/real_run can be changed by others than root")
+
+
 class Reader(unittest.TestCase):
     """A run with a made-up release that wants to write and lies about its counts."""
     ENV = {name: f"real-{name}" for name in reader.GIVEN} | {"NEO4J_AURA_FREE_URI": "neo4j+s://abc.databases.neo4j.io", "JIRA_BASE_URL": "https://jira.example",

@@ -12,7 +12,8 @@ of the gateway folder with the same brain counts; another changed file that its 
 HOME belongs to root alone: questions.json is the agreed private set, runs.jsonl every run ever started and how it ended (only added to), before-*.json
 the way back. A question is {"id", "tool", "args", "expect": [words], "forbid": [words], "page": ref}; the page is where its answer stands, the answer
 must name it, and a TGP page is refused.
-Limits: whoever is root can move the link by hand or write the history, and the names of starter and authors are what the starter says they are."""
+Limits: whoever is root can move the link by hand or write the history, and the names of starter and authors are what the starter says they are.
+Every job but `check` works only from a folder that root alone can change, as /opt/lifeos-release-lock."""
 
 import ast
 import contextlib
@@ -103,9 +104,12 @@ def changed(now, new):
     return sorted(name for name in used(now, was) | used(new, will) if was.get(name) != will.get(name))
 
 
+PARTS = ("lock.py", "run.sh", "ask.py", "reader.py")
+
+
 def own():
     """sha256 of the lock itself: a record counts only for the lock that it was made with."""
-    return whole({name: hashlib.sha256((HERE / name).read_bytes()).hexdigest() for name in ("lock.py", "run.sh", "ask.py", "reader.py")})
+    return whole({name: hashlib.sha256((HERE / name).read_bytes()).hexdigest() for name in PARTS})
 
 
 def now_utc():
@@ -370,6 +374,8 @@ if __name__ == "__main__":
     if job == "check" and len(rest) in (2, 3):
         print("allowed:", decide(rest[2] if rest[2:] else "gateway", *rest[:2]))
     elif job in JOBS and (len(rest) == JOBS[job][1] or job == "prepare" and len(rest) > 4):
+        for path in [HERE, *(HERE / name for name in PARTS), *HERE.parents]:
+            roots(path)  # a lock that an agent can edit is none
         JOBS[job][0](*rest)
     else:
         raise SystemExit(__doc__)

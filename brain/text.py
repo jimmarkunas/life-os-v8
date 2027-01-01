@@ -44,6 +44,7 @@ RECENT, PROVED = 7, 40  # days that brain_read "recent" covers; entries it reads
 # one model call; memory vectors held; passages read into one _Pile; passages held of each of the two indexes, about 1 KB each: 120 MB at most for both
 TURN, END, CALL, VECTORS, PART, ROWS = 8.0, 11.0, 4.0, 1000, 5000, 60000
 TOGETHER = 10  # memories that warm() asks for at once
+READ_MEMORIES = 10  # the nearest memories that brain_read of a memory ref gives
 QUESTION_BATCH = 0.05  # give simultaneous callers one short turn to join the same embedding request
 SETTLED = 120  # seconds after its last edit from which a page's edit time, which Notion gives by the minute, tells every later edit
 # the questions that wait for the model; hash of a memory's text -> its vector
@@ -1032,37 +1033,32 @@ def _word_score(text, terms):
     return sum(term in words for term in terms)
 
 
-def _memory(host, caller, question, query, allowed, n, until):
-    """-> (passages, True when a memory is missing because the model did not answer). The memories are read live each time."""
+def _nearest(host, caller, question, query, allowed, until):
+    """-> ((score, memory) of every current memory, best first; True when one is missing because the model did not answer).
+    All are compared, by meaning, or by the question's words when the model gave it no vector (`query` is None). The
+    memories are read live each time."""
     _stage(host, "memory list")
     held = [m for m in _by(until, lambda: host.memory(caller, question)) if sources.workspace(None, m["text"], default=V7_WS) in allowed]
     if query is None:
         terms = _word_terms(question)
         _stage(host, "memory words")
-        found = [_passage(f"memory:{question}", "memory", sources.workspace(None, m["text"], default=V7_WS), m.get("source", ""), "",
-                          _window(_pieces(m["text"]) or [""], 0), m.get("day", ""), _word_score(m["text"], terms) / max(1, len(terms)))
-                 for m in held if _word_score(m["text"], terms)]
-        _stage(host, None)
-        return sorted(found, key=lambda p: -p["score"])[: min(n, 5)], False
-    score = _ranker(query)
-    _stage(host, "memory vectors")
-    asks = _meanings(host, [m["text"] for m in held], False, until)
-    found = [
-        _passage(f"memory:{question}", "memory", sources.workspace(None, m["text"], default=V7_WS), m.get("source", ""), "",
-                 _window(_pieces(m["text"]) or [""], 0), m.get("day", ""), score(ask.vector))
-        for m, ask in zip(held, asks) if ask.vector
-    ]
+        found = [(_word_score(m["text"], terms) / len(terms), m) for m in held if _word_score(m["text"], terms)]
+        missing = False
+    else:
+        score = _ranker(query)
+        _stage(host, "memory vectors")
+        asks = _meanings(host, [m["text"] for m in held], False, until)
+        found = [(score(ask.vector), m) for m, ask in zip(held, asks) if ask.vector]
+        missing = len(found) < len(held)
     _stage(host, None)
-    # the nearest five of all the store gave, not the first five in its order; and with them the one that holds most of the
-    # question's own words (two and half of them at least): what a plain question asks for may be nearer in words than in sense
-    nearest = sorted(found, key=lambda p: -p["score"])[: min(n, 5)]
-    want = _said(question)
-    worded = max(found, key=lambda p: (len(want & _said(p["text"])), p["score"]), default=None)
-    if worded and len(want & _said(worded["text"])) >= max(2, (len(want) + 1) // 2):
-        worded["worded"] = True
-        if worded not in nearest:
-            nearest[-1:] = [worded]
-    return nearest, len(found) < len(held)
+    return sorted(found, key=lambda x: -x[0]), missing
+
+
+def _memory(host, caller, question, query, allowed, n, until):
+    """-> (the nearest memories as passages, True when one is missing)."""
+    found, missing = _nearest(host, caller, question, query, allowed, until)
+    return [_passage(f"memory:{question}", "memory", sources.workspace(None, m["text"], default=V7_WS), m.get("source", ""), "",
+                     _window(_pieces(m["text"]) or [""], 0), m.get("day", ""), score) for score, m in found[: min(n, 5)]], missing
 
 
 def warm(host):
@@ -1201,8 +1197,7 @@ def _places(every, history, records, asked, n):
 def _turns(own, rest, n, asked=()):
     """His listed documents and everything else in turn, the closer of each two first. By score alone, the far larger body
     of other pages (job postings, plans) reads like a question and pushes his documents out of the answer. Each document
-    has one place before any has a second. Among the first `n` are the best memory, when it is as near as one of them, and
-    the memory that holds the question's words."""
+    has one place before any has a second, and the best memory is among the first `n` when it is as near as one of them."""
     near = lambda p: (p.get("basis") == "superseded", -p["score"], not p.get("owner_current", False))
     records = [p for p in [*own, *rest] if p.get("owner_current")]
     own, rest = (sorted((p for p in lane if not p.get("owner_current")), key=near) for lane in (own, rest))
@@ -1215,20 +1210,12 @@ def _turns(own, rest, n, asked=()):
         seen.add(document)
     every = _places(_newer_first(first + further), history, records, set(asked), n)
     shown = every[:n]
-    memories = [p for p in every if p["source"] == "memory"]
-    best = max(memories, key=lambda p: p["score"], default=None)
-    wanted = [] if not best or len(shown) < 2 or best["score"] < min(p["score"] for p in shown) else [best]
-    wanted += [p for p in memories if p.get("worded") and p is not best]
-    wanted = [p for p in wanted if p not in shown][: max(0, n - 1)]
-    if wanted:
-        at = n - len(wanted)
-        for p in wanted:
-            every.remove(p)
-        older = {p.get("older_than", {}).get("ref") for p in wanted}
-        for i in range(at, min(n, len(every))):  # a record stands before what is older than it: it is not the one pushed out
-            if every[i].get("owner_current") and every[i]["ref"] in older:
-                every.insert(max(0, at - 1), every.pop(i))
-        every[at:at] = wanted
+    best = max((p for p in every if p["source"] == "memory"), key=lambda p: p["score"], default=None)
+    if best and len(shown) > 1 and best not in shown and best["score"] >= min(p["score"] for p in shown):
+        every.remove(best)
+        if every[n - 1].get("owner_current") and best.get("older_than", {}).get("ref") == every[n - 1]["ref"]:
+            every.insert(n - 2, every.pop(n - 1))
+        every.insert(n - 1, best)
     return every + history
 
 
@@ -1318,8 +1305,6 @@ def brain_search(host, caller, question, workspace=None, limit=None):
     current, owner_failed, truth_differ = _truth(host, caller, own + rest, held, began + END)
     every = _turns([p for p in own if p["ws"] in held], [p for p in [*rest, *current] if p["ws"] in held], n,
                    {p["ref"] for p in current if _asked(question, p)})
-    for p in every:
-        p.pop("worded", None)
     current_rows = [p for p in every if p.get("basis") != "superseded"]
     history = [p for p in every if p.get("basis") == "superseded"]
     found = [*current_rows[:n], *history[:max(0, n - min(n, len(current_rows)))]]
@@ -1999,8 +1984,15 @@ def _original(host, caller, kind, ident, allowed, meta, known=""):
             lines.append("A prior version is missing.")
         return {"source": "memory", "title": ident, "edited": host.today(),
                 "text": "\n\n".join(lines) or "Nothing stored answers this."}
-    lines = [f"{m.get('day', '')} ({m.get('source', '')}): {m['text']}" for m in host.memory(caller, ident)
-             if sources.workspace(None, m["text"], default=V7_WS) in allowed]
+    until = time.monotonic() + END
+    try:
+        query = _meaning(host, _dated(host, ident), True, time.monotonic() + TURN)
+    except Exception:  # noqa: BLE001  the words of the question then choose
+        query = None
+    found, missing = _nearest(host, caller, ident, query, allowed, until)
+    lines = [f"{m.get('day', '')} ({m.get('source', '')}): {m['text']}" for _, m in found[:READ_MEMORIES]]
+    if missing or query is None:
+        lines.append("Not every memory could be compared with the question by meaning.")
     return {"source": "memory", "title": ident, "edited": host.today(), "text": "\n".join(lines) or "Nothing stored answers this."}
 
 

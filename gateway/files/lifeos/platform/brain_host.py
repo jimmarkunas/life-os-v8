@@ -424,16 +424,14 @@ class Host(Readers):
             return []
         return [
             {"text": m["text"], "source": "memory", "day": m["stored_at_ct"], "id": m["id"]}
-            for m in memory_honcho.live_texts(self._honcho, what)
+            for m in memory_honcho.live_texts(self._honcho)
         ]
 
     def memories(self):
         """The texts of all current Personal memories, for their vectors only: nothing of it is given to a caller."""
         if self._honcho is None:
             return []
-        rows = self._honcho.listing(memory_honcho.WORKSPACES["Personal"])
-        dead, facts = memory_honcho._dead(rows), ((r.get("id"), memory_honcho._envelope(r) or {}) for r in rows)
-        return [str(e.get("text")) for i, e in facts if e.get("kind") == "fact" and e.get("text") and i not in dead]
+        return [m["text"] for m in memory_honcho.live_texts(self._honcho)]
 
     def memory_history(self, caller, what):
         """Current memories and their superseded versions; a revoked/missing version contributes no text."""

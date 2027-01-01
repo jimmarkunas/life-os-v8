@@ -1002,16 +1002,12 @@ class Text(unittest.TestCase):
         self.assertEqual(order(september, row("dec", 0.79, "2027-12-01", "TGP")), ["sep", "dec"])  # another workspace
         self.assertEqual(order(september, row("dec", 0.79, "")), ["sep", "dec"])  # no date, no move
 
-    def test_the_memory_that_holds_the_questions_words_has_a_place_beside_the_nearest(self):
-        texts = ["zinc lantern marmot otter", "zinc lantern marmot", "Correction: after a long talk by the water over many other small matters that evening, the sail colour Pat prefers is green"]
+    def test_a_memory_read_gives_the_nearest_of_all_memories_and_not_the_stores_first(self):
+        texts = [f"Plain filler {n}" for n in range(30)] + ["zinc marmot lantern"]
         self.host.memory = lambda caller, question: [{"text": t, "source": "memory", "day": "2027-03-01"} for t in texts]
-        with text._own(self.host) as db:
-            for i in range(9):
-                text._put(self.host, db, f"notion:{i:032x}", "Personal", f"notion:{i:032x}", f"Lantern {i}", "2027-01-01",
-                          [("", f"zinc lantern marmot otter {i}")])
-        got = text.brain_search(self.host, "pat", "zinc lantern marmot: which sail colour does Pat prefer?", limit=3)
-        self.assertIn(texts[2], [p["text"] for p in got["passages"]])
-        self.assertFalse([p for p in got["passages"] if "worded" in p])
+        got = text.brain_read(self.host, "pat", "memory:zinc marmot lantern")["text"].splitlines()
+        self.assertEqual(len(got), text.READ_MEMORIES)
+        self.assertIn("zinc marmot lantern", got[0])
 
     def test_the_nearest_memory_is_found_wherever_the_store_put_it(self):
         texts = [f"Plain filler {n}" for n in range(7)] + ["zinc marmot lantern"]

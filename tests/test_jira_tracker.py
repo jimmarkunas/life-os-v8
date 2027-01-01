@@ -38,6 +38,16 @@ class TrackerTests(unittest.TestCase):
         ]
         self.assertEqual(build_rows([row])[1][3], "blocked_by=LOS8-5;blocks=LOS8-12")
 
+    def test_dependencies_sort_links_from_other_projects(self):
+        row = issue("LOS8-8")
+        row["fields"]["issuelinks"] = [
+            {"type": {"name": "Blocks"}, "inwardIssue": {"key": "LIFE-5"}},
+            {"type": {"name": "Blocks"}, "inwardIssue": {"key": "JFM-12"}},
+            {"type": {"name": "Blocks"}, "outwardIssue": {"key": "LIFE-3"}},
+            {"type": {"name": "Blocks"}, "outwardIssue": {"key": "LOS8-2"}},
+        ]
+        self.assertEqual(build_rows([row])[1][3], "blocked_by=JFM-12,LIFE-5;blocks=LIFE-3,LOS8-2")
+
     def test_hand_edit_is_reported_and_replaced(self):
         written = []
         current = [list(HEADERS), ["LOS8-3", "In Progress", "Owner", "", "jira:LOS8-3"]]

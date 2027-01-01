@@ -13,7 +13,7 @@ from typing import Any
 
 HEADERS = ("Ticket", "Status", "Owner", "Dependency", "Proof")
 _KEY = re.compile(r"^LOS8-([0-9]{1,6})$")
-_LINK = re.compile(r"^[A-Z][A-Z0-9]{1,9}-[0-9]{1,7}$")
+_LINK = re.compile(r"^([A-Z][A-Z0-9]{1,9})-([0-9]{1,7})$")
 
 
 class TrackerInputError(ValueError):
@@ -25,6 +25,13 @@ def _issue_number(key: str) -> int:
     if not match:
         raise TrackerInputError("invalid_jira_record")
     return int(match.group(1))
+
+
+def _link_order(key: str) -> tuple[str, int]:
+    match = _LINK.fullmatch(key)
+    if not match:
+        raise TrackerInputError("invalid_jira_record")
+    return match.group(1), int(match.group(2))
 
 
 def _text(value: Any) -> str:
@@ -56,9 +63,9 @@ def _dependency(fields: Mapping[str, Any]) -> str:
             blocked_by.add(in_key)
     parts = []
     if blocked_by:
-        parts.append("blocked_by=" + ",".join(sorted(blocked_by, key=_issue_number)))
+        parts.append("blocked_by=" + ",".join(sorted(blocked_by, key=_link_order)))
     if blocks:
-        parts.append("blocks=" + ",".join(sorted(blocks, key=_issue_number)))
+        parts.append("blocks=" + ",".join(sorted(blocks, key=_link_order)))
     return ";".join(parts)
 
 

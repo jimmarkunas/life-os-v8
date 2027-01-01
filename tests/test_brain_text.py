@@ -455,7 +455,8 @@ class Text(unittest.TestCase):
             text._VECTORS.clear()
             text._MADE_BY[0], state = "", {}
             began = time.monotonic()
-            with mock.patch.object(text, "index", return_value={"status": "ok"}), mock.patch.object(text, "_recent"):
+            with mock.patch.object(text, "index", return_value={"status": "ok"}), mock.patch.object(text, "_recent"), \
+                    mock.patch.object(server.graph, "warm"):
                 server.wire(self.host, state)
                 took = time.monotonic() - began
                 self.addCleanup(state["stop"].set)

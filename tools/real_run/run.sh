@@ -1,21 +1,27 @@
 #!/bin/bash
 # Ask an unswitched gateway folder the agreed private questions, against a copy of the live index, AuraDB and Honcho. Run as root:
-#   run.sh staged   # what lifeos-real-run.service does: the folder that was just put into releases/; no caller names anyone
+#   run.sh staged   # what lifeos-real-run.service does: the newest folder put into releases/, then the live one to compare; no caller names anyone
 #   run.sh <release folder>   # one folder, as `staged` calls it; lock.py refuses it outside that unit
+#   run.sh compare   # the folder that is live now, as `staged` calls it after that one: recorded, but no verdict
 #   run.sh feature <ticket> <who wrote the set> <builder> [<builder> ...]   # the folder that is live now, by feature.py
 # reader.py alone holds the logins, lets only reads through and counts them; the release has no network. lock.py judges and keeps PASS or FAIL and counts.
 # The answers and the index copy are deleted on exit.
 set -euo pipefail
 umask 077
-judge=lock.py; code=$1; shift; here=$(dirname "$(realpath "$0")")
+judge=lock.py; begin=prepare; code=$1; shift; here=$(dirname "$(realpath "$0")")
 if [ "$code" = staged ]; then
   while true; do  # again after each run: a folder may have come meanwhile
     code=$(python3 -I "$here/lock.py" staged)
     [ -n "$code" ] || exit 0
-    /bin/bash "$here/run.sh" "$code"
+    failed=
+    /bin/bash "$here/run.sh" "$code" || failed=1
+    # the live folder, with the same set and limits: lock.py records it for comparison only
+    /bin/bash "$here/run.sh" compare || echo "the comparison run of the live folder did not end"
+    [ -z "$failed" ] || exit 1
   done
 fi
 if [ "$code" = feature ]; then judge=feature.py; code=/opt/lifeos-buzz-mcp/current; fi
+if [ "$code" = compare ]; then begin=compare; code=/opt/lifeos-buzz-mcp/current; fi
 code=$(realpath "$code")
 run=/run/d01-run
 live=/var/lib/lifeos-buzz-mcp
@@ -52,7 +58,7 @@ PY
   chown buzz-mcp:buzz-mcp "$run/state/$file"
 done
 
-python3 -I "$here/$judge" prepare "$run" "$code" "$@"
+python3 -I "$here/$judge" "$begin" "$run" "$code" "$@"
 
 credentials=()
 while IFS= read -r line; do

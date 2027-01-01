@@ -63,7 +63,7 @@ def one(call, q):
     names = unread.get("first", []) if isinstance(unread, dict) else unread
     print(json.dumps({"id": q["id"], "seconds": round(time.monotonic() - started, 2), "status": re.sub(r"[^A-Za-z0-9_]", "_", status)[:40],
                       "results": len(rows) if isinstance(rows, list) else int("error" not in answer), "unread": [plain(name) for name in names][:10]}))
-    return {"id": q["id"], "answer": answer}
+    return {"id": q["id"], "answer": answer, "seconds": round(time.monotonic() - started, 2), "status": status}
 
 
 def ask(call, questions):

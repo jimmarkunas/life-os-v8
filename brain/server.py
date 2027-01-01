@@ -52,10 +52,14 @@ def wire(host: Host, state=STATE, loop=True):
         threading.Thread(target=_watch, args=(host, state["stop"]), name="brain-graph", daemon=True).start()
 
 
+def _warm_graph(host):
+    graph.warm(host, getattr(host, "held_scopes", frozenset)())  # no more than a live login holds
+
+
 def _warm(host, state):
     """The graph, then the memory vectors, into what is held. Warm only when both are; a search meanwhile says what it lacks."""
     held = True
-    for read in (graph.warm, text.warm):
+    for read in (_warm_graph, text.warm):
         try:
             read(host)
         except Exception:  # noqa: BLE001  a search then reads for itself, and this is tried again
@@ -68,7 +72,7 @@ def _watch(host, stop):
     """A graph load comes from another process at any time: look for a newer one and read it before anyone asks."""
     while not stop.wait(GRAPH_SECONDS):
         try:
-            graph.warm(host)  # only a newer load is read
+            _warm_graph(host)  # only a newer load is read
         except Exception:  # noqa: BLE001  the next look, or a search, reads it
             pass
 

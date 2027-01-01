@@ -329,6 +329,7 @@ class Host(Protocol):
     """What the gateway gives the brain. Each call uses a login the gateway already has, and reads only."""
 
     def scope(self, caller: str) -> frozenset: ...  # the caller's workspaces now, from live grants; Refused when none
+    def held_scopes(self) -> frozenset: ...  # what some live caller's scope holds now, for the warm-up; optional
     def aura(self, statement: str, **params) -> list: ...  # rows as dicts; only STATEMENTS
     def embed(self, text: str, query: bool) -> list: ...  # 768 numbers, made on Oracle; raises when it is down
     def embed_questions(self, texts: list) -> list: ...  # the vectors of several questions from one model call; optional

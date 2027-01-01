@@ -418,6 +418,11 @@ def prepare(run, code, aside=False):
 UNREAD = ("embedding", "memory", "v8 index", "notion sections", "v8 records", "checked records", "source states")
 MARKS = {"are stale": "stale rows", "refresh state unknown": "refresh state", "rows of the source list": "source list", "the last index pass": "index pass",
          "a part of the graph": "graph", "the evidence of this answer": "evidence"}
+NAMES = frozenset((  # the brain's answer states and fixed codes, and the classes of error a call raises
+    "ok", "empty", "partial", "NOT_ALLOWED", "BAD_QUERY", "UNKNOWN_KIND", "UNKNOWN_FIELD", "UNKNOWN_LINK", "UNKNOWN_REF", "TOO_DEEP",
+    "SOURCE_UNAVAILABLE", "TIMEOUT", "NOT_LOADED", "Refused", "BrainError", "TimeoutError", "ConnectionError", "OSError", "URLError", "HTTPError",
+    "RuntimeError", "ValueError", "TypeError", "KeyError", "IndexError", "AttributeError", "AssertionError", "JSONDecodeError", "OperationalError",
+    "DatabaseError", "ImportError", "ModuleNotFoundError", "FileNotFoundError", "PermissionError", "MemoryError", "RecursionError", "not ended"))
 REFS = ("jira", "notion", "drive", "gmail", "calendar", "granola", "github", "memory", "history")
 
 
@@ -442,8 +447,8 @@ def passed(question, answers):
 
 
 def token(value):
-    """A status or the name of an error, never a text."""
-    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z]{1,24}(_[A-Za-z]{1,16}){0,3}", value) else "other"
+    """A status or the name of an error from NAMES. The release under test writes it and holds the private data, so no other word is kept."""
+    return value if isinstance(value, str) and value in NAMES else "other"
 
 
 def unread(name):

@@ -26,6 +26,7 @@ install -d -m 0700 -o buzz-mcp -g buzz-mcp "$run/state" "$run/state/brain" "$run
 install -m 0644 "$here/ask.py" "$run/ask.py"
 grep -E "^($allow)=" /etc/lifeos-buzz-mcp/config.env > "$run/env" || true
 for file in brain/text.sqlite notion-search.db; do
+  if [ "$file" = notion-search.db ] && [ ! -e "$live/$file" ]; then echo "no live $file: Notion sections will be named unread"; continue; fi
   python3 -I - "$live/$file" "$run/state/$file" <<'EOF'
 import sqlite3, sys
 a = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)

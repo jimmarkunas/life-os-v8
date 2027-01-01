@@ -1,4 +1,4 @@
-"""brain/made_up.py: the proofs' own data and the real brain never meet, and its grants are off."""
+"""brain/made_up.py: the proofs' own data and the real brain never meet, and its grants are the two that Jim approved."""
 
 import importlib.util
 import json
@@ -69,10 +69,10 @@ class MadeUp(unittest.TestCase):
         self.assertEqual(host.run("test_brain", {"tool": "brain_map", "_client": "codex"}, live)["workspace"], "Test")
         self.assertEqual(live["server"].mock_calls + live["host"].mock_calls, [])
 
-    def test_the_grants_are_off_and_for_the_two_logins_only(self):
+    def test_the_grants_are_what_jim_approved_and_nothing_else(self):
         rows = json.loads((ROOT / "gateway/test_brain.grants.json").read_text())
-        self.assertEqual([(g["principal"], g["tool"], g["revoked"]) for g in rows["grants"]],
-                         [("mac-claude-code", "test_brain", True), ("codex", "test_brain", True)])  # fmt: skip
+        self.assertEqual([(g["principal"], g["tenant"], g["tool"], g["actions"], g["expires"], g["revoked"]) for g in rows["grants"]],
+                         [(who, "personal", "test_brain", ["read"], "2027-03-31", False) for who in ("mac-claude-code", "codex")])  # fmt: skip
 
 
 if __name__ == "__main__":

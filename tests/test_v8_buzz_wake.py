@@ -65,6 +65,51 @@ class BuzzWake(unittest.TestCase):
         router.emit(event)
         self.assertEqual(len(pending), 1)
 
+    def _delivered_router(self, dispatch=None):
+        wake = module()
+        watched, audits = [], []
+
+        def run(operation, args):
+            if operation == "agent_status":
+                return {"agents": [{"online": True, "window": "window-cx1", "agent": "vsc-cx1"}]}
+            if dispatch:
+                return dispatch(operation, args)
+            return {"state": "started"}
+
+        router = wake.Wake(
+            ["codex"], ["claude-chat"], [("buzz-production", "project")],
+            {("codex", "buzz-production"): "codex-key", ("claude-chat", "buzz-production"): "sender-key"},
+            run, audits.append, watch=watched.append,
+        )
+        event = {"id": "event-1234567890abcdef", "sender": "claude-chat", "recipient": "codex-key",
+                 "community": "buzz-production", "channel": "project", "type": "completion", "case": "LOS8-999999"}
+        router.deliver(event, "codex")
+        return router, watched, audits, event
+
+    def test_ack_requires_exact_recipient_community_and_channel(self):
+        router, watched, _, original = self._delivered_router()
+        pending = router.pending[original["id"]]
+        base = {"type": "handoff_ack", "sender": "codex", "reply_to": original["id"], "case": original["case"],
+                "community": original["community"], "channel": original["channel"], "recipient": "sender-key"}
+        for change in ({"recipient": None}, {"recipient": "wrong-key"}, {"community": "other-community"}, {"channel": "other-channel"}):
+            with self.subTest(change=change):
+                router.emit({**base, **change})
+                self.assertFalse(pending["ack"].is_set())
+        router.emit(base)
+        self.assertTrue(pending["ack"].is_set())
+        watched[0]()
+        self.assertNotIn(original["id"], router.pending)
+
+    def test_dispatch_exception_clears_pending_ack(self):
+        def fail(operation, _args):
+            if operation == "agent_dispatch":
+                raise RuntimeError("dispatch failed")
+            return {"agents": [{"online": True, "window": "window-cx1", "agent": "vsc-cx1"}]}
+
+        router, _, audits, event = self._delivered_router(fail)
+        self.assertNotIn(event["id"], router.pending)
+        self.assertEqual(audits[-1]["outcome"], "error")
+
     def test_missing_client_configuration_does_not_default_to_coding_clients(self):
         wake = module()
         relay = types.SimpleNamespace(keys={"buzz-production": "key"})

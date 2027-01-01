@@ -124,14 +124,19 @@ class Wake:
     def emit(self, e):
         """The accepted-post hook. Never raises into the post."""
         if e.get("type") == "handoff_ack":
-            pending = self.pending.get(e.get("reply_to"))
-            if (
-                pending
-                and e.get("case") == pending["case"]
-                and e.get("sender") == pending["target"]
-                and e.get("recipient") in (None, pending["sender_key"])
-            ):
-                pending["ack"].set()
+            with self.lock:
+                pending = self.pending.get(e.get("reply_to"))
+                if (
+                    pending
+                    and e.get("case") == pending["case"]
+                    and e.get("sender") == pending["target"]
+                    and e.get("community") == pending["community"]
+                    and e.get("channel") == pending["channel"]
+                    and isinstance(pending.get("sender_key"), str)
+                    and pending["sender_key"]
+                    and e.get("recipient") == pending["sender_key"]
+                ):
+                    pending["ack"].set()
             return
         case, to = e.get("case"), self.by_key.get(e.get("recipient"))
         if (
@@ -185,6 +190,7 @@ class Wake:
         self.spawn(lambda: self.deliver(e, to))
 
     def deliver(self, e, to):
+        pending = None
         try:
             case = e["case"]
             data = orchestrator._data(
@@ -206,10 +212,13 @@ class Wake:
             pending = {
                 "case": case,
                 "target": to,
+                "community": e["community"],
+                "channel": e["channel"],
                 "sender_key": self.pubkeys.get((e["sender"], e["community"])),
                 "ack": ack,
             }
-            self.pending[e["id"]] = pending
+            with self.lock:
+                self.pending[e["id"]] = pending
             out = self.run(
                 "agent_dispatch",
                 {
@@ -230,19 +239,28 @@ class Wake:
             if out.get("state") == "started":
                 self.watch(lambda: self._await_ack(e, to, agent, window, out, pending))
             else:
-                self.pending.pop(e["id"], None)
+                self._drop_pending(e["id"], pending)
             self._rec(
                 "wake" if out.get("state") == "started" else "not_delivered",
                 e,
                 f"{agent}: {out.get('state')}",
             )
         except orchestrator.OrchestratorError as failed:
+            self._drop_pending(e.get("id"), pending)
             self._rec("refused", e, failed.reason)
             if failed.reason == "ticket_not_released":
                 why = f"refused:ticket_not_released; {e['case']} is not Agent Go or In Progress, so no window got this request."
                 self._escalate(e, to, self._hkey(e, to), why)
         except Exception as failed:  # noqa: BLE001 - a fault is audited by its type, never reaches the post
+            self._drop_pending(e.get("id"), pending)
             self._rec("error", e, type(failed).__name__)
+
+    def _drop_pending(self, event_id, pending):
+        if pending is None:
+            return
+        with self.lock:
+            if self.pending.get(event_id) is pending:
+                self.pending.pop(event_id, None)
 
     def target(self, rows, text, to, window=None):
         """Resolve the named window, else the program's only live window; two or more are refused, whatever ticket they hold."""
@@ -258,19 +276,19 @@ class Wake:
             if out.get("state") == "started" and not started:
                 started, deadline = True, self.clock() + 60
             if pending["ack"].is_set():
-                self.pending.pop(e["id"], None)
+                self._drop_pending(e["id"], pending)
                 self._rec("ack", e, f"{agent}: handoff_ack")
                 return
             if out.get("state") != "started":
-                self.pending.pop(e["id"], None)
+                self._drop_pending(e["id"], pending)
                 return
             if started and self.clock() >= deadline:
                 break
             self.sleep(1)
         if not started:
-            self.pending.pop(e["id"], None)
+            self._drop_pending(e["id"], pending)
             return
-        self.pending.pop(e["id"], None)
+        self._drop_pending(e["id"], pending)
         self._rec("blocker", e, f"{agent} ({window}) did not handoff_ack within 60 s")
         self._escalate(e, to, self._hkey(e, to), f"No handoff_ack from {agent} ({window}) within 60 seconds.")
 

@@ -17,14 +17,15 @@ ORCA = "/usr/local/bin/orca"
 ORCA_MODELS = {"codex": "gpt-6-luna", "claude": "claude-sonnet-5-5"}
 ORCA_CHAT = re.compile(r"(?:orca_session_id:)?([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})")
 GIVEN = re.compile(r"\(task (" + store.TASK.pattern + r"), ")
-CLAIM = re.compile(r"\s*you are (app-cc[12])\.?\s*", re.IGNORECASE)  # the whole message: a task, or another chat's message, has more around it
+# The message begins with the name and is one short line: a task, or another chat's message, has more before or around it.
+CLAIM = re.compile(r"[ \t]*you are (app-cc[12])(?![\w'’-])[^\n<]{0,60}\s*", re.IGNORECASE)
 REPLY_TO = re.compile(r"^Reply to: (" + store.NAME.pattern + r")[ .]*$", re.IGNORECASE | re.MULTILINE)
 MARK = re.compile(r"\*{0,2}\[done\b ?([^\]\n]*)\]\*{0,2}")
 ROUND = 30  # looks, a second each, of a waiting chat between two rounds that expire tasks; and seconds between two looks at the delivery line, for all chats together
 TAKE_BY = 600  # seconds a chat has to take a task; later it is refused, so a chat opened again tomorrow never runs an old one
 TWICE = 3  # seconds in which a second hook for the same prompt is the same delivery
 DONE_BY = 7200  # seconds a taken task holds its chat and ticket
-IDLE = 5 * 60
+IDLE = 30 * 60
 BUILT = re.compile(r"\[built ([0-9]+) ([0-9a-f]{12})[0-9a-f]*\]")
 
 

@@ -409,13 +409,26 @@ class Text(unittest.TestCase):
         self.assertNotEqual(copy["basis"], "confirmed")  # as new, and not the owning source
 
     def test_a_source_that_hangs_never_has_more_threads_than_its_workers_and_the_queue_has_a_limit(self):
-        release, started = threading.Event(), []
+        release, started, active = threading.Event(), [], [0]
+        lock = threading.Lock()
+
+        def hang():
+            with lock:
+                started.append(True)
+                active[0] += 1
+            try:
+                release.wait(5)
+            finally:
+                with lock:
+                    active[0] -= 1
+
         with mock.patch.object(text, "WORKERS", 3), mock.patch.object(text, "_WORKERS", {}):
             try:
                 for _ in range(10):
                     with self.assertRaises(TimeoutError):
-                        text._by(time.monotonic() + 0.02, lambda: started.append(release.wait(5)), "slow")
-                self.assertEqual(sum(t.is_alive() and "run" in t.name for t in threading.enumerate()), 3)
+                        text._by(time.monotonic() + 0.02, hang, "slow")
+                with lock:
+                    self.assertEqual((len(started), active[0]), (3, 3))
             finally:
                 release.set()
         with mock.patch.object(text, "QUEUE", 0), self.assertRaises(Refused):

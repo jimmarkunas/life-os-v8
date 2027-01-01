@@ -30,4 +30,4 @@ Canon revision: 4d162119
 a decision is written only on the canon page it changes; sheet rows, Jira text, AGENTS.md, gateway rules, role files and the Saturn machine copy are generated from canon with a source revision stamp; a drift check reads canon and every generated copy through the gateway each hour and writes one row per stale copy, with the canon source and its revision, to the Drift Check tab of the System Plan sheet, clearing the row when the copy matches again; a copy is stale only when its rule text differs from canon; no Agent Inbox item (Jim, Dec 15 2026 9:02 PM and 10:34 PM CT, superseding the Dec 14 Agent Inbox wording).
 <!-- END GENERATED CANON RULE: REQ-83 -->
 ---
-Not covered: Hosted chats and the Hermes, OpenClaw and Muse runtimes do not read this file; the gateway sends them the same rules when they connect.
+Not covered: The paths the rules name (docs/agent/assistant-rules.md, docs/agent/canon-first.md, the AGENTS.md section Tool order) are in life-os-v7, not in this repository.  Hosted chats and the Hermes, OpenClaw and Muse runtimes do not read this file; the gateway sends them the same rules when they connect.

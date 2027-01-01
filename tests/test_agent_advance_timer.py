@@ -2,6 +2,8 @@ from pathlib import Path
 import re
 import unittest
 
+from connector import releasing
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVICE = (ROOT / "deploy/lifeos-agent-advance.service").read_text()
@@ -39,6 +41,13 @@ class AgentAdvanceTimerTests(unittest.TestCase):
         self.assertIn("disabled-by-default", README)
         self.assertIn("systemctl disable --now lifeos-agent-advance.timer", README)
         self.assertNotIn("systemctl enable", README)
+
+    def test_uninstalled_oracle_units_are_not_live_runtime_proof_targets(self):
+        for path in (
+            "deploy/lifeos-agent-advance.service",
+            "deploy/lifeos-agent-advance.timer",
+        ):
+            self.assertTrue(releasing.NOT_RUN.fullmatch(path))
 
 
 if __name__ == "__main__":

@@ -1197,19 +1197,19 @@ def _recent(host, allowed):
     try:
         params = {"jql": f"project in ({','.join(projects)}) AND updated >= -{RECENT}d ORDER BY updated DESC",
                   "maxResults": 100, "fields": "summary,status,duedate,statuscategorychangedate", "expand": "changelog"}  # fmt: skip
-        issues = reading.jira_search(host, params, max_pages=PAGES if projects else 0, limit_error=None)
-        for issue in issues:
-            f, key = issue.get("fields", {}), issue["key"]
-            title, ref = f.get("summary", ""), f"jira:{key}"
-            done = str(f.get("statuscategorychangedate") or "")[:10]
-            if ((f.get("status") or {}).get("statusCategory") or {}).get("key") == "done" and done >= since:
-                found.append((done, ref, title, f"ticket done: {key} {{}}"))
-            moves = [(h["created"], x) for h in (issue.get("changelog") or {}).get("histories", [])
-                     for x in h.get("items", []) if x.get("field") == "duedate" and h["created"][:10] >= since]  # fmt: skip
-            if moves:
-                when, x = max(moves, key=lambda m: m[0])
-                said = f"due date changed, {x.get('from') or 'none'} to {x.get('to') or 'none'}: {key} {{}}"
-                found.append((when[:10], ref, title, said))
+        for issues in reading.jira_pages(host, params, max_pages=PAGES if projects else 0, limit_error=None):
+            for issue in issues:
+                f, key = issue.get("fields", {}), issue["key"]
+                title, ref = f.get("summary", ""), f"jira:{key}"
+                done = str(f.get("statuscategorychangedate") or "")[:10]
+                if ((f.get("status") or {}).get("statusCategory") or {}).get("key") == "done" and done >= since:
+                    found.append((done, ref, title, f"ticket done: {key} {{}}"))
+                moves = [(h["created"], x) for h in (issue.get("changelog") or {}).get("histories", [])
+                         for x in h.get("items", []) if x.get("field") == "duedate" and h["created"][:10] >= since]  # fmt: skip
+                if moves:
+                    when, x = max(moves, key=lambda m: m[0])
+                    said = f"due date changed, {x.get('from') or 'none'} to {x.get('to') or 'none'}: {key} {{}}"
+                    found.append((when[:10], ref, title, said))
     except Exception:  # noqa: BLE001
         notes.append("Tickets could not be read.")
     lines, spaces, live, new = [], set(), {}, []  # new: rows for `judged`

@@ -343,7 +343,7 @@ def vetted(page, day):
 
 def _database(readers, source_id):
     out = []
-    for page in reading.database_rows(readers, source_id, max_pages=100, require_cursor=True, limit_error="too many rows"):
+    for page in reading.database_rows(readers, source_id, max_pages=100, require_cursor=True, limit_error="too many rows", strict=True):
         props = {n: _prop(p) for n, p in page["properties"].items()}
         title = next((props[n] for n, p in page["properties"].items() if p.get("type") == "title"), "")
         mentions = {n: _mentions(p) for n, p in page["properties"].items()}
@@ -354,7 +354,7 @@ def _database(readers, source_id):
 def _issues(readers, project):
     params = {"jql": f"project = {project} AND (issuetype = Epic OR statusCategory != Done)", "maxResults": 100,
               "fields": "summary,status,duedate,parent,issuetype,issuelinks"}  # fmt: skip
-    out = reading.jira_search(readers, params, max_pages=100, require_cursor=True, limit_error="too many issues")
+    out = reading.jira_search(readers, params, max_pages=100, require_cursor=True, limit_error="too many issues", strict=True)
     epics = {i["key"] for i in out if i["fields"]["issuetype"]["name"] == "Epic"}
     parent = {i["key"]: (i["fields"].get("parent") or {}).get("key") for i in out}
     rows = []

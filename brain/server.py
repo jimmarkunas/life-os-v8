@@ -205,7 +205,9 @@ def _run(op, args, state, timed):
                 row["row"] = numbers.get(row["row"], "unknown")
             return {**answer, "sources": rows or "unknown", "text_index": {**shown, **failed}}
         if op == "brain_find":
-            return _checked(op, {**graph.brain_find(host, caller, given["query"]), "advise": ADVISE_LINE}, "rows")
+            answer = graph.brain_find(host, caller, given["query"])
+            text.find_rows(timed, answer.get("rows") or [])
+            return _checked(op, {**answer, "advise": ADVISE_LINE}, "rows")
         if op == "brain_search":
             found = text.brain_search(timed, caller, given["question"], given.get("workspace"), given.get("limit"))
             index = state.get("index") or {}

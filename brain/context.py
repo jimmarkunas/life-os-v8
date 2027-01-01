@@ -171,7 +171,7 @@ def _of_rows(rows):
         missing += unsure
         owners = OWNERS.get(row.get("kind"), ())
         owner = next((row.get("source") for prefix in owners if str(row.get("source", "")).startswith(prefix)), _UNKNOWN)
-        basis = "inferred" if guess or unsure else ("confirmed" if owner != _UNKNOWN else "unverified")
+        basis = "inferred" if guess or unsure or row.get("live") is False else ("confirmed" if owner != _UNKNOWN else "unverified")
         records.append(_claim(_name(row), row.get("source"), row.get("source_version"), basis, owner,
                               "a record that was asked for" if before is None else "at the end of a link", held, missing))  # fmt: skip
         for c in held:

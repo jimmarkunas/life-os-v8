@@ -1,4 +1,6 @@
+import contextlib
 import importlib.util
+import io
 import json
 import pathlib
 import sqlite3
@@ -53,8 +55,13 @@ class Server(unittest.TestCase):
                     {"ref": "jira:SYN-2", "title": "Paint the shed", "text": f"The {word}: see below"}]
         gate = server._GATE  # the gateway searches its reply, which holds the answer as JSON
         self.assertTrue(gate.search(repr(json.dumps(passages))))
-        with mock.patch.object(server, "_run", return_value={"status": "ok", "passages": passages}), mock.patch.object(server, "_log"):
+        said = io.StringIO()
+        with mock.patch.object(server, "_run", return_value={"status": "ok", "passages": passages}), mock.patch.object(server, "_log"), \
+                contextlib.redirect_stderr(said):
             got = server.run("brain_search", {"_client": "claude"}, {})
+        lines = [json.loads(line) for line in said.getvalue().splitlines()]
+        self.assertEqual({(line["part"], line["ref"]) for line in lines}, {(f"label:{word}", "jira:SYN-1")})
+        self.assertNotIn("qqqq", said.getvalue())  # never what matched
         self.assertFalse(gate.search(repr(json.dumps(got))))
         self.assertEqual([p["ref"] for p in got["passages"]], ["jira:SYN-1", "jira:SYN-2"])
         self.assertIn("[hidden]", got["passages"][0]["text"])

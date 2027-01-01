@@ -14,6 +14,7 @@ import json
 import os
 import queue
 import re
+import sys
 import threading
 import time
 from bisect import bisect_right
@@ -126,16 +127,26 @@ def _found(value):
     return _GATE.search(repr(value)) or _GATE.search(repr(json.dumps(value)))
 
 
-def _sendable(value):
-    """The answer with no text in it that the gateway's secret check would refuse it for."""
+def _sendable(value, ref=""):
+    """The answer with no text in it that the gateway's secret check would refuse it for. The server's log says which part
+    of the check matched and in which source, never what matched."""
     if isinstance(value, dict):
-        return {k: _sendable(v) for k, v in value.items()}
+        ref = value.get("ref") or ref
+        return {k: _sendable(v, ref) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_sendable(v) for v in value]
-    if not isinstance(value, str) or not _found(value):
+        return [_sendable(v, ref) for v in value]
+    if not isinstance(value, str) or not (found := _found(value)):
         return value
+    _say_hidden(found[0], str(ref))
     shown = _GATE.sub("[hidden]", value)
     return "[hidden]" if _found(shown) else shown
+
+
+def _say_hidden(match, ref):
+    word = re.match(r"(?i)api[_-]?key|secret|password|token", match)  # the label only, one of four fixed words
+    part = f"label:{word[0].lower()}" if word else "private_key" if match.startswith("-----") else "token_prefix"
+    line = {"event": "brain_text_hidden", "part": part, "ref": ref if _ID.fullmatch(ref) else "other"}
+    print(json.dumps(line), file=sys.stderr, flush=True)
 
 
 def _within(op, args, run_with):

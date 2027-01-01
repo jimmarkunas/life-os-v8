@@ -51,11 +51,14 @@ QUESTIONS = 8  # in one call at most: on the server twelve took 2.7 of the clien
 SEARCHES, WAIT = QUESTIONS, 60.0  # searches that run at once, as many as one model call holds; seconds one waits for its turn
 QUEUE, WORKERS = 100, 2 * SEARCHES  # searches that may wait; threads at most in one source, also those a caller gave up on
 LIMITS = {"tickets": 4.0, "pages": 4.0, "memory": 4.0, "graph": 6.0, "notion": 6.0, "index": 6.0}  # seconds one source may take from its own start, inside END; a source not named has END
+POOL, RRF = 3, 60  # sections each ranking, by meaning and by words, gives the fusion, as multiples of the answer; reciprocal rank fusion's constant
 SETTLED = 120  # seconds after its last edit from which a page's edit time, which Notion gives by the minute, tells every later edit
 # the questions that wait for the model; hash of a memory's text -> its vector
 _MODEL, _BUSY, _ASKING, _VECTORS = threading.Condition(), [False], [], OrderedDict()
 _SEARCHING = threading.BoundedSemaphore(SEARCHES)
 _WAITING, _WORKERS, _COUNT = [0], {}, threading.Lock()
+REUSE, CHECKS = 30.0, 10.0  # seconds a page's revision read serves other searches; seconds all such reads of one search may take
+_REVISIONS = {}  # (state folder, page ref) -> (when its read began, [the revision], set when the read ended)
 _MADE_BY = [""]  # the model that made _VECTORS, as the host names it
 _KEPT, _KEEP, _PASS = {}, threading.Lock(), threading.Lock()  # name -> (the state of its file, what was made of it)
 CHECKED = "A reviewed Career Evidence record exists for this employer. Open it, and take its facts over this passage."
@@ -898,7 +901,7 @@ def _v7(host, query, allowed, n):
             at = next(k for k, (i, _) in enumerate(pieces) if i == ident)
             edited = (db.execute("SELECT edited FROM page WHERE id = ?", (page,)).fetchone() or ("",))[0]
             shown_text = _window([t for _, t in pieces], at)
-            found.append(_passage(f"notion:{page}", "notion", "TGP" if page in tgp else V7_WS, words[0], words[1], shown_text, edited, score))
+            found.append(_passage(f"notion:{page}", "notion", "TGP" if page in tgp else V7_WS, words[0], words[1], shown_text, edited, score) | {"_id": (page, words[1])})
     return found
 
 
@@ -920,12 +923,13 @@ def _v8(host, query, allowed, n, records):
             seen.add((ref, section))
             pieces = db.execute("SELECT part, text FROM passage WHERE ref = ? AND section = ? ORDER BY part", (ref, section)).fetchall()
             at = next(k for k, (p, _) in enumerate(pieces) if p == part)
-            found.append(_passage(ref, ref.partition(":")[0], ws, title, heading, _window([t for _, t in pieces], at), edited, score))
+            found.append(_passage(ref, ref.partition(":")[0], ws, title, heading, _window([t for _, t in pieces], at), edited, score) | {"_id": (ref, section)})
     return found
 
 
 def _v7_words(host, question, allowed, n, until):
-    """The held V7 passages whose indexed words match when the model cannot return a question vector."""
+    """The held V7 sections whose indexed words match the question, each by its best passage (the most of the question's words; of equal ones the
+    nearer by FTS5's own rank), who may see a page and who owns it asked before the best are picked."""
     terms = _word_terms(question)
     if not terms:
         return []
@@ -936,26 +940,32 @@ def _v7_words(host, question, allowed, n, until):
         parents, _, marked = _v7_rows(host, db)
         tgp_rows = db.execute("SELECT DISTINCT p.page FROM words w JOIN passage p ON p.id = w.rowid WHERE words MATCH 'tgp'").fetchall()
         tgp = {row[0] for row in tgp_rows}
-        keep = lambda page: ("TGP" if page in tgp else V7_WS) in allowed and not _is_list(page) and _owner(parents, marked, page, held)[0] == "v7"
-        rows = db.execute("SELECT p.id, p.page, w.title, w.heading, w.text FROM words w JOIN passage p ON p.id = w.rowid WHERE words MATCH ? LIMIT ?", (match, ROWS)).fetchall()
-        found, seen = [], set()
+        allowed_page = {}
+
+        def keep(page):
+            if page not in allowed_page:
+                allowed_page[page] = ("TGP" if page in tgp else V7_WS) in allowed and not _is_list(page) and _owner(parents, marked, page, held)[0] == "v7"
+            return allowed_page[page]
+
+        rows = db.execute("SELECT p.id, p.page, w.title, w.heading, w.text FROM words w JOIN passage p ON p.id = w.rowid WHERE words MATCH ? AND p.page IN (SELECT id FROM page) ORDER BY rank LIMIT ?", (match, ROWS)).fetchall()
+        best = {}
         for ident, page, title, heading, body in rows:
-            if (page, heading) in seen or not keep(page):
-                continue
-            seen.add((page, heading))
+            key, score = (page, heading), _word_score(body, terms)
+            if score and (key not in best or score > best[key][0]) and keep(page):
+                best[key] = (score, ident, page, title, heading)
+        found = []
+        for score, ident, page, title, heading in sorted(best.values(), key=lambda b: -b[0])[:n]:
             pieces = db.execute("SELECT p.id, w.text FROM passage p JOIN words w ON w.rowid = p.id WHERE p.page = ? AND w.heading = ? ORDER BY p.id", (page, heading)).fetchall()
             at = next(k for k, (i, _) in enumerate(pieces) if i == ident)
             edited = (db.execute("SELECT edited FROM page WHERE id = ?", (page,)).fetchone() or ("",))[0]
-            score = _word_score(body, terms) / len(terms)
-            if score:
-                found.append(_passage(f"notion:{page}", "notion", "TGP" if page in tgp else V7_WS, title, heading,
-                                      _window([text for _, text in pieces], at), edited, score))
+            found.append(_passage(f"notion:{page}", "notion", "TGP" if page in tgp else V7_WS, title, heading,
+                                  _window([text for _, text in pieces], at), edited, score / len(terms)) | {"_id": (page, heading)})
         db.set_progress_handler(None, 0)
-        return sorted(found, key=lambda p: -p["score"])[:n]
+        return found
 
 
 def _v8_words(host, question, allowed, n, records, until):
-    """The held V8 passages whose words match, under the same deadline as the normal search."""
+    """The held V8 sections whose words match, each by its best passage, under the same deadline as the normal search."""
     terms = _word_terms(question)
     if not terms:
         return []
@@ -967,22 +977,41 @@ def _v8_words(host, question, allowed, n, records, until):
             rows = db.execute(f"SELECT id, ref, ws, title, heading, edited, section, part, text, "
                               f"ref IN (SELECT ref FROM doc WHERE src LIKE 'jira:%' OR src LIKE 'notiondb:%') "
                               f"FROM passage WHERE {clauses} LIMIT ?", (*terms, ROWS)).fetchall()
-            best, seen = {}, set()
+            best = {}
             for ident, ref, ws, title, heading, edited, section, part, body, is_record in rows:
-                if ws not in allowed or bool(is_record) != records or ref in shut or _is_list(ref.partition(":")[2]):
-                    continue
-                key = (ref, section)
-                if key in seen:
-                    continue
-                seen.add(key)
+                key, score = (ref, section), _word_score(body, terms)
+                if score and (key not in best or score > best[key][0]) and ws in allowed and bool(is_record) == records and ref not in shut and not _is_list(ref.partition(":")[2]):
+                    best[key] = (score, ref, ws, title, heading, edited, section, part)
+            found = []
+            for score, ref, ws, title, heading, edited, section, part in sorted(best.values(), key=lambda b: -b[0])[:n]:
                 pieces = db.execute("SELECT part, text FROM passage WHERE ref = ? AND section = ? ORDER BY part", (ref, section)).fetchall()
                 at = next(k for k, (p, _) in enumerate(pieces) if p == part)
-                score = _word_score(body, terms) / len(terms)
-                if score:
-                    best[key] = _passage(ref, ref.partition(":")[0], ws, title, heading, _window([t for _, t in pieces], at), edited, score)
-            return sorted(best.values(), key=lambda p: -p["score"])[:n]
+                found.append(_passage(ref, ref.partition(":")[0], ws, title, heading, _window([t for _, t in pieces], at), edited, score / len(terms)) | {"_id": (ref, section)})
+            return found
         finally:
             db.set_progress_handler(None, 0)
+
+
+def _fuse(meaning, words, n):
+    """One ranking of the sections of two: by meaning and by words, joined by reciprocal rank fusion (a section's places in each add
+    1 / (RRF + place)). A section that both give once, by its passage of the ranking that placed it nearer. The score stays on the scale of
+    meaning that every later step compares (NEAR, the far cut of _turns, the memories): the k-th place takes the k-th score of the meaning
+    ranking, so that the order fusion made is the order those steps see. Without a meaning ranking the words' own scores stand."""
+    joined = {}
+    for ranking in (meaning, words):
+        for place, p in enumerate(ranking, 1):
+            share = 1 / (RRF + place)
+            held = joined.setdefault(p["_id"], [0.0, share, p])
+            held[0] += share
+            if share > held[1]:
+                held[1], held[2] = share, p
+    fused = [p for _, _, p in sorted(joined.values(), key=lambda x: -x[0])][:n]
+    seats = sorted((p["score"] for p in meaning), reverse=True)
+    for place, p in enumerate(fused):
+        p.pop("_id", None)
+        if seats:
+            p["score"] = seats[min(place, len(seats) - 1)]
+    return fused
 
 
 def _by(until, read, source):
@@ -1285,6 +1314,46 @@ def find_rows(host, rows):
                 row.pop("due", None)
 
 
+def _revisions(host, refs, until):
+    """{ref: when Notion says the page was last edited, "" where that cannot be read}. Searches that ask within REUSE
+    seconds of a read's start share it, so one page is not asked once per search; a read that failed is not kept. The pages
+    are read together. A read that finds no free worker before its search gives up is not sent at all."""
+    until = min(until, time.monotonic() + CHECKS)
+    folder, asked, new = host.state_dir(), {}, []
+    with _COUNT:
+        slot, now = _WORKERS.setdefault("pages", threading.BoundedSemaphore(WORKERS)), time.monotonic()
+        for key in [k for k, (began, _, _) in _REVISIONS.items() if now - began >= REUSE]:
+            del _REVISIONS[key]
+        for ref in refs:
+            if (folder, ref) not in _REVISIONS:
+                _REVISIONS[folder, ref] = (now, [], threading.Event())
+                new.append((ref, _REVISIONS[folder, ref]))
+            asked[ref] = _REVISIONS[folder, ref]
+
+    def run(ref, entry):
+        _, box, done = entry
+        try:
+            if slot.acquire(timeout=max(0, until - time.monotonic())):
+                try:
+                    box.append(str(host.notion(f"pages/{ref[7:]}").get("last_edited_time") or ""))
+                finally:
+                    slot.release()
+        except Exception:  # noqa: BLE001 - not read: the item is not confirmed
+            pass
+        finally:
+            if not box:
+                with _COUNT:
+                    if _REVISIONS.get((folder, ref)) is entry:
+                        del _REVISIONS[folder, ref]
+            done.set()
+
+    for ref, entry in new:
+        threading.Thread(target=run, args=(ref, entry), daemon=True).start()
+    for _, _, done in asked.values():
+        done.wait(max(0, until - time.monotonic()))
+    return {ref: box[0] if box else "" for ref, (_, box, _) in asked.items()}
+
+
 def _current(host, found, until):
     """Before an answer leaves: every ticket in it gets its status and due date as fields, a record of it as the ticket has
     them now; a held text is confirmed only when it says the same. A Notion page is confirmed only at its current revision.
@@ -1306,17 +1375,10 @@ def _current(host, found, until):
             p.update(basis="inferred", why_it_matters="its due date and status could not be checked against the ticket now")
         elif now and (due and now["due"] != due[1] or status and now["status"] and status[1] != now["status"]):
             p.update(basis="unverified", why_it_matters="the held text has another due date or status than the ticket has now")
-    edited = {}
-    for p in found:
-        ref = str(p.get("ref"))
-        if p.get("basis") != "confirmed" or not ref.startswith("notion:"):
-            continue
-        if ref not in edited:
-            try:
-                page = _by(until, lambda: host.notion(f"pages/{ref[7:]}"), "pages")
-                edited[ref] = str(page.get("last_edited_time") or "")
-            except Exception:  # noqa: BLE001
-                edited[ref] = ""
+    pages = [p for p in found if p.get("basis") == "confirmed" and str(p.get("ref")).startswith("notion:")]
+    edited = _revisions(host, dict.fromkeys(str(p["ref"]) for p in pages), until) if pages else {}
+    for p in pages:
+        ref = str(p["ref"])
         mine = str(p.get("edited") or "")[:16]  # a day, or up to the minute
         if not mine or not edited[ref] or mine < edited[ref][:len(mine)]:
             p.update(basis="inferred", why_it_matters="the page's current revision is not the one this states")
@@ -1478,18 +1540,37 @@ def _search(host, caller, question, workspace, limit):
             failed.append("memory")
         return found
 
-    def v8_words(records):
-        return _by(began + END, lambda: _v8_words(host, question, allowed, n, records, began + END), "index")
+    def both(name, meaning, words, source):
+        """Every eligible search is asked by meaning and by words, and the two rankings are fused. The words have their own limit
+        (LIMITS, inside END); a ranking that cannot be read is named, and the other stands alone."""
+        if query is None:
+            return _fuse([], _by(began + END, words, source), n)
+        ranked = []
+        for read in (meaning, lambda: _by(began + END, words, source)):
+            try:
+                ranked.append(read())
+            except Exception as error:  # noqa: BLE001
+                ranked.append(None)
+                problem = error
+        if ranked == [None, None]:
+            raise problem
+        if None in ranked:
+            failed.append(name)
+        return _fuse(ranked[0] or [], ranked[1] or [], n)
+
+    def v8(records):
+        return both("v8 records" if records else "v8 index", lambda: _v8(host, query, allowed, n * POOL, records),
+                    lambda: _v8_words(host, question, allowed, n * POOL, records, began + END), "index")
 
     def notion():
         if not {V7_WS, "TGP"} & allowed:
             return []
-        return _by(began + END, lambda: _v7_words(host, question, allowed, n, began + END), "notion") if query is None else _v7(host, query, allowed, n)
+        return both("notion sections", lambda: _v7(host, query, allowed, n * POOL), lambda: _v7_words(host, question, allowed, n * POOL, began + END), "notion")
 
     reads = (
-        ("v8 index", own, lambda: v8_words(False) if query is None else _v8(host, query, allowed, n, False)),
+        ("v8 index", own, lambda: v8(False)),
         ("notion sections", rest, notion),
-        ("v8 records", rest, lambda: v8_words(True) if query is None else _v8(host, query, allowed, n, True)),
+        ("v8 records", rest, lambda: v8(True)),
         ("memory", rest, memory),
     )
     for name, lane, read in reads:
@@ -2165,7 +2246,9 @@ def _recent(host, allowed):
             began, (edited, given, was) = time.time(), judged.get(ref, ("", "", ""))
             got = _original(timed, None, kind, ident, allowed, kind == "notion" and _where(host, ref, held)[1], edited if given == ws else "")
             now = sources.workspace(None, got["title"], got["text"], default=was if got.get("same") else ws)
-            if got.get("whole") and got["edited"] and began - datetime.datetime.fromisoformat(got["edited"]).timestamp() > SETTLED:
+            if got.get("whole") and got["edited"] and began - datetime.datetime.fromisoformat(
+                got["edited"].replace("Z", "+00:00")
+            ).timestamp() > SETTLED:
                 new.append((ref, got["edited"], ws, now))
             result = (got["title"], now) if {now} | got.get("spaces", set()) <= allowed else None
         except Exception:  # noqa: BLE001

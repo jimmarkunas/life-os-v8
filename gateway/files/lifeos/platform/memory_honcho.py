@@ -31,7 +31,7 @@ QUARANTINE = (
     "lifeos-memory-quarantine"  # suppressed text waiting for a separately approved purge; never read by recall or ask
 )
 TEXT_MAX = 2000
-QUESTION_MAX, ASK_LEVELS, ASK_LIMIT, ASK_WINDOW, ANSWER_MAX, CONSIDERED = 500, ('minimal', 'low'), 5, 3600, 4000, 5
+QUESTION_MAX, ASK_LEVELS, ASK_LIMIT, ASK_WINDOW, ANSWER_MAX, CONSIDERED = 500, ('minimal', 'low'), 30, 3600, 4000, 5
 HINT = "Rephrase without the personal detail, or ask Jim. Nothing was stored."
 RECALL_MAX = 3  # Jim, Nov 27 2026: at most three candidates per recall, history rows included
 REFERENCED = re.compile(r"(?:\b[A-Z][A-Z0-9]+-\d+\b|https?://)")  # a ticket key or a link the source names
@@ -392,8 +392,7 @@ def _print_receipt(record):
     print(json.dumps(record, separators=(",", ":"), sort_keys=True), file=sys.stderr, flush=True)
 
 
-JIRA_KEY = re.compile(r"\bLIFE-[0-9]{1,6}\b")
-PROJECT_KEY = re.compile(r"\b(?:LOS8|JFM|MEJ)-[0-9]{1,6}\b", re.IGNORECASE)
+PROJECT_KEY = re.compile(r"\b(?:LIFE|LOS8|JFM|MEJ)-[0-9]{1,6}\b", re.IGNORECASE)
 TICKET_STATE = re.compile(
     r"(?:"
     r"\b(?:status|assignee|due(?: date)?|priority)\s+(?:for|of)\s+KEY\s*(?:is|was|:|=)"
@@ -404,14 +403,6 @@ TICKET_STATE = re.compile(
 )
 
 
-def points_to_jira(text, source):
-    """True when a memory would point at a Jira ticket: its source starts with `jira` or its text names a `LIFE-n` key."""
-    return bool(
-        (isinstance(source, str) and source.strip().lower().startswith("jira"))
-        or (isinstance(text, str) and JIRA_KEY.search(text))
-    )
-
-
 def _ticket_state(text):
     """True for a ticket's reported fields, while a decision that merely names a ticket remains ordinary memory."""
     if not isinstance(text, str):
@@ -420,12 +411,6 @@ def _ticket_state(text):
 
 
 def _screen(state, client, ct, text, source):
-    if points_to_jira(text, source):
-        raise MemoryError_(
-            "jira_reference_refused",
-            stored=False,
-            hint="Memory never holds a pointer to a Jira ticket: Jira is the canonical record. Say the fact without the ticket key, or leave it in Jira.",
-        )
     for prefix, owner, tool in (("todoist", "Todoist", "Todoist"), ("calendar", "Google Calendar", "Google Calendar")):
         if isinstance(source, str) and source.strip().lower().startswith(prefix):
             raise MemoryError_(

@@ -407,17 +407,32 @@ def prepare(run, code):
     keep(f"{run}/asked.json", [{key: q[key] for key in ("id", "tool", "args")} for q in asked])
 
 
-def right(question, one):
-    """A real answer, `ok` or `partial`, that names its source, holds every expected word and no forbidden one."""
+def verdict_word(question, one):
+    """"ok" for a real answer, `ok` or `partial`, that names its source, holds every expected word and no forbidden one; else one fixed word of why."""
+    if not isinstance(one, dict) or "error" in one:
+        return "error"
+    if one.get("status") not in ("ok", "partial"):
+        return "status"
+    if not names(one, question["page"]):
+        return "empty" if one.get("rows", one.get("passages")) == [] else "source"
     text = json.dumps(one, ensure_ascii=False).casefold()
-    return (isinstance(one, dict) and one.get("status") in ("ok", "partial") and "error" not in one and names(one, question["page"])
-            and all(w.casefold() in text for w in question["expect"]) and not any(w.casefold() in text for w in question.get("forbid", [])))
+    if not all(w.casefold() in text for w in question["expect"]):
+        return "words"
+    return "forbidden" if any(w.casefold() in text for w in question.get("forbid", [])) else "ok"
+
+
+def right(question, one):
+    return verdict_word(question, one) == "ok"
+
+
+def given(question, answers):
+    return [one["answer"] for one in answers if one["id"] == question["id"]]
 
 
 def passed(question, answers):
-    """Asked at once with the others and alone: right each time."""
-    given = [one["answer"] for one in answers if one["id"] == question["id"]]
-    return len(given) == 2 and all(right(question, one) for one in given)
+    """Asked with others and alone: right each time."""
+    said = given(question, answers)
+    return len(said) == 2 and all(right(question, one) for one in said)
 
 
 def record(run, code):
@@ -430,13 +445,16 @@ def record(run, code):
     text = roots(HOME / "questions.json").read_bytes()
     if kept["set"] != hashlib.sha256(text).hexdigest() or kept["folder"] != whole(files(code)):
         refuse("the questions or the folder changed during the run")
-    end = {"run": kept["run"], "results": ["PASS" if passed(q, answers) else "FAIL" for q in json.loads(text)],
+    asked = json.loads(text)
+    end = {"run": kept["run"], "results": ["PASS" if passed(q, answers) else "FAIL" for q in asked],
+           # per failed question, by its number: one fixed word for each time it was asked, first with others and then alone
+           "why": {str(n): [verdict_word(q, one) for one in given(q, answers)] for n, q in enumerate(asked, 1) if not passed(q, answers)},
            "rows": {"index": kept["index"], **{name: seen[name] for name in ("graph", "memories")}}, "not_a_read": seen["not_a_read"],
            "ended": now_utc().isoformat()}
     add(end)
     why = unproven(kept | end, kept["set"])
     tell(kept["folder"], {"result": "FAIL" if why else "PASS", "ended": end["ended"]})
-    print(json.dumps({key: end[key] for key in ("results", "rows", "not_a_read")} | {"proves": why or "yes"}))
+    print(json.dumps({key: end[key] for key in ("results", "why", "rows", "not_a_read")} | {"proves": why or "yes"}))
 
 
 JOBS = {"switch": (switch, 2), "back": (back, 2), "confirm": (confirm, 1), "record": (record, 2), "prepare": (prepare, 2)}

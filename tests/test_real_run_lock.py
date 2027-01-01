@@ -103,6 +103,8 @@ class Lock(unittest.TestCase):
         for one in bad:  # an error that says the word, or an answer without its source, is no answer
             self.real_run(new, **one)
             self.refused("last run|that run", self.switch, new)
+        self.assertEqual([one["why"]["1"][0] for one in lock.history() if "1" in one.get("why", {})],
+                         ["words", "forbidden", "status", "status", "error", "source"])  # why question 1 failed, one fixed word
         self.real_run(new)
         (new / "lifeos/buzz/mail.py").write_text("C = 3")
         self.refused("exactly this folder", self.switch, new)

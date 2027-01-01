@@ -67,8 +67,8 @@ def one(call, q):
 
 
 def ask(call, questions):
-    """Each question twice: all at once, then alone. One of the feature check (`once`) only alone."""
-    with ThreadPoolExecutor(len(questions)) as pool:
+    """Each question twice: four at a time, then alone. One of the feature check (`once`) only alone."""
+    with ThreadPoolExecutor(4) as pool:
         together = list(pool.map(lambda q: one(call, q), [q for q in questions if not q.get("once")]))
     return together + [one(call, q) for q in questions]
 

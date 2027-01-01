@@ -27,6 +27,7 @@ MAX_REPLY = 60_000  # characters of one answer; a client cuts longer ones, and a
 REST = 100_000  # a brain_read `part` from here on is the rest of a cut one: characters already given * REST + the part's number
 INDEX_SECONDS = 4 * 3600
 RETRY_SECONDS = (300, 900, 3600)  # after a failed or partial refresh: the first, the second, every later try
+GRAPH_SECONDS = 60  # how often a newly loaded graph is looked for, and read before anyone asks
 STATE = {}  # "host", set by wire()
 LOG, LOG_LINES, LOG_KEPT, LOG_REFS = "lookups.jsonl", 5000, 4500, 20  # over LOG_LINES, the newest LOG_KEPT stay
 _DAY = r"(?:\d{4}-\d{2}-\d{2}|today(?:[+-]\d{1,3})?)"
@@ -48,17 +49,38 @@ def wire(host: Host, state=STATE, loop=True):
     state["host"], state["stop"], state["warm"] = host, threading.Event(), threading.Event()
     if loop:
         threading.Thread(target=_index, args=(host, state), name="brain-index", daemon=True).start()
+        threading.Thread(target=_watch, args=(host, state["stop"]), name="brain-graph", daemon=True).start()
+
+
+def _warm_graph(host):
+    graph.warm(host, getattr(host, "held_scopes", frozenset)())  # no more than a live login holds
+
+
+def _warm(host, state):
+    """The graph, then the memory vectors, into what is held. Warm only when both are; a search meanwhile says what it lacks."""
+    held = True
+    for read in (_warm_graph, text.warm):
+        try:
+            read(host)
+        except Exception:  # noqa: BLE001  a search then reads for itself, and this is tried again
+            held = False
+    if held and "warm" in state:
+        state["warm"].set()
+
+
+def _watch(host, stop):
+    """A graph load comes from another process at any time: look for a newer one and read it before anyone asks."""
+    while not stop.wait(GRAPH_SECONDS):
+        try:
+            _warm_graph(host)  # only a newer load is read
+        except Exception:  # noqa: BLE001  the next look, or a search, reads it
+            pass
 
 
 def _index(host, state):
     tries, since = 0, INDEX_SECONDS  # `since`: seconds since the gateway's own work ran
     while not state["stop"].is_set():
-        try:
-            text.warm(host)
-        except Exception:  # noqa: BLE001  a search then asks for the vectors itself
-            pass
-        if "warm" in state:
-            state["warm"].set()
+        _warm(host, state)
         try:
             state["index"] = text.index(host)
         except Exception as error:  # noqa: BLE001  what is held stays; brain_map says how old it is

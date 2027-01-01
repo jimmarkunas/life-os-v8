@@ -22,7 +22,7 @@ VALUED = ("status", "search_tier", "visa_route", "markets", "owed", "due_basis",
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 _TODAY = re.compile(r"today([+-]\d{1,4})?")
 _CACHE = {}  # (area, workspace) -> (load number, records, links)
-_READING = threading.Lock()  # one read of the graph at a time: a second call waits and finds it held
+_READING = {}  # (area, workspace) -> its lock: one read of it at a time, a second call waits and finds it held
 WAIT = 60  # seconds for the lock, then TIMEOUT
 
 
@@ -196,16 +196,21 @@ class _Graph:
         return max((day for held in self.fresh(today).values() for day in held.values()), default="unknown")
 
 
-def _graph(host, caller, scope):
-    found = _parts(host, caller, scope, False)  # what is held is served without the lock
-    if found:
-        return found
-    if not _READING.acquire(timeout=WAIT):
-        raise c.Refused("TIMEOUT")
-    try:
-        return _parts(host, caller, scope, True)  # looks at the held copy again: the call before may have read it
-    finally:
-        _READING.release()
+def warm(host, scopes):
+    """Reads `scopes` into the held copy, so that no caller waits for it: one area of one workspace at a time, each kept as
+    soon as it is read, so that one that fails loses no other and a caller waits only for what it needs itself. Nothing of
+    it is given to anyone: a call is served from the copy only after its own caller's right was checked."""
+    if not scopes:
+        return
+    loads, failed = _loads(host), None
+    for ws in sorted(scopes):
+        for area in (a for a in c.AREAS if a in loads):
+            try:
+                _part(host, area, ws, loads[area], lambda: None)
+            except Exception as error:  # noqa: BLE001  the other parts are still read
+                failed = error
+    if failed:
+        raise failed
 
 
 def _without_old_jfm(parts, loaded=False):
@@ -228,8 +233,25 @@ def _without_old_jfm(parts, loaded=False):
     return [(load, records, links), parts[1]], None
 
 
-def _parts(host, caller, scope, may_read):
-    """The graph from the held parts; where one must be read and `may_read` is false: None."""
+def _part(host, area, ws, load, check):
+    """One area of one workspace at this load: the held one, or read once for all who need it at the same moment. It is kept
+    only when no other load began meanwhile."""
+    lock = _READING.setdefault((area, ws), threading.Lock())
+    if not lock.acquire(timeout=WAIT):
+        raise c.Refused("TIMEOUT")
+    try:
+        held = _CACHE.get((area, ws))
+        if held and held[0] == load:
+            return held
+        held = (load, *_read(host, area, ws, check))
+        if _loads(host).get(area) == load:
+            _CACHE[area, ws] = held
+        return held
+    finally:
+        lock.release()
+
+
+def _graph(host, caller, scope):
     check = lambda: _scope(host, caller, scope)
     refreshed = states.held()
     loaded = states.loaded(refreshed, "jira:jfm")
@@ -238,16 +260,14 @@ def _parts(host, caller, scope, may_read):
         loads = _loads(host)
         if not loads:
             raise c.Refused("NOT_LOADED")
-        parts, new, old, ours = [], {}, [], set()
+        parts, read, old, ours = [], False, [], set()
         for ws in sorted(scope):
             areas = []
             for area in (a for a in c.AREAS if a in loads):
                 check()  # a held copy too is used only while the right lasts
                 held = _CACHE.get((area, ws))
                 if not held or held[0] != loads[area]:
-                    if not may_read:
-                        return None
-                    held = new[area, ws] = (loads[area], *_read(host, area, ws, check))
+                    held, read = _part(host, area, ws, loads[area], check), True
                 areas.append(held)
                 if area == c.AREA_V8:
                     ours |= {row.get("source") for rows in held[1:] for row in rows.values()}
@@ -255,8 +275,7 @@ def _parts(host, caller, scope, may_read):
             parts += areas
             old += [day] * bool(day)
         check()
-        if not new or _loads(host) == loads:
-            _CACHE.update(new)
+        if not read or _loads(host) == loads:
             return _Graph(parts, len(loads) < len(c.AREAS), refreshed, max(old, default=None), ours)
     raise c.Refused("SOURCE_UNAVAILABLE")
 

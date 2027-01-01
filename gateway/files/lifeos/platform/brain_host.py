@@ -293,6 +293,19 @@ class Host(Readers):
             raise self._refused("NOT_ALLOWED")
         return found
 
+    def held_scopes(self):
+        """The workspaces that some live login may read now, for what is read ahead. Each login is asked through `scope`, so
+        what is taken from every caller's scope, as in a run on real data, is not read ahead either."""
+        found = set()
+        for client in mcp_access.load().clients:
+            caller = client["facts"].get("credential") or client["facts"].get("oauth_client")
+            if client["transport"] == "http" and caller:
+                try:
+                    found |= self.scope(caller)
+                except Exception:  # noqa: BLE001  a login that holds none
+                    continue
+        return frozenset(found)
+
     def aura(self, statement, **params):
         return self._run(statement, "READ", **params)
 

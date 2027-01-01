@@ -187,6 +187,13 @@ class Server(unittest.TestCase):
         self.assertEqual(hooks[:2], [0, 14400])
         self.assertTrue(all(b - a >= 14400 for a, b in zip(hooks, hooks[1:])), hooks)
 
+    def test_warm_is_said_only_when_the_graph_is_held_too(self):
+        for broken, warm in ((OSError, False), (None, True)):
+            state = {"warm": threading.Event()}
+            with mock.patch.object(server.graph, "warm", side_effect=broken), mock.patch.object(server.text, "warm"):
+                server._warm(None, state)
+            self.assertEqual(state["warm"].is_set(), warm)
+
     def test_no_caller_and_a_broken_source_give_a_fixed_code_only(self):
         with self.assertRaisesRegex(Refused, "NOT_ALLOWED"):
             server.run("brain_map", {}, {"host": object()})
@@ -215,6 +222,26 @@ class Server(unittest.TestCase):
                              ("ask_sources", {"_client": "unknown"}), ("ask_sources", {"_client": "holder", "out": long})):  # fmt: skip
                 self.assertIs(ask(op, args, {}), args.get("out", old))
             self.assertIs(host.pointing(lambda *_: old, {})("ask_sources", {"_client": "holder"}, {}), old)  # no brain running
+
+    def test_what_is_read_ahead_is_what_a_live_login_may_read_through_its_scope(self):
+        path = pathlib.Path(__file__).parents[1] / "gateway/files/lifeos/platform/brain_host.py"
+        spec = importlib.util.spec_from_file_location("made_up_scopes_host", path)
+        module, names = importlib.util.module_from_spec(spec), ("", ".platform", ".platform.clock", ".platform.gate", ".platform.graph")
+        names += (".platform.notion", ".platform.notion.notion_adapter")
+        with mock.patch.dict(sys.modules, {f"lifeos{n}": mock.MagicMock() for n in names}):
+            with mock.patch.object(pathlib.Path, "read_text", return_value='{"operations": []}'):
+                spec.loader.exec_module(module)
+        clients = [{"transport": "http", "facts": {"oauth_client": "pat"}}, {"transport": "http", "facts": {"credential": "gone"}},
+                   {"transport": "stdio", "facts": {"os_user": "made-up"}}]
+        module.mcp_access.load.return_value = types.SimpleNamespace(clients=clients)
+        held = {"pat": frozenset({"Personal", "TGP"})}
+        host = object.__new__(module.Host)
+        host._refused = Refused
+        with mock.patch.object(module, "scope", side_effect=lambda caller: held.get(caller, frozenset())):
+            self.assertEqual(host.held_scopes(), {"Personal", "TGP"})
+            own = module.Host.scope  # as the run on real data takes a workspace away
+            with mock.patch.object(module.Host, "scope", lambda self, caller: own(self, caller) - {"TGP"}):
+                self.assertEqual(host.held_scopes(), {"Personal"})
 
     def test_questions_go_to_the_model_in_one_call_and_come_back_in_order(self):
         path = pathlib.Path(__file__).parents[1] / "gateway/files/lifeos/platform/brain_host.py"

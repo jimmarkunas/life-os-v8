@@ -1,4 +1,6 @@
 import json
+import threading
+import contextlib
 import tempfile
 import unittest
 from unittest import mock
@@ -254,14 +256,55 @@ class Graph(unittest.TestCase):
             with mock.patch.object(graph, "_Net", late(net)):
                 self.assertEqual(self.refused(hubs).reason, "TIMEOUT")
 
+    @contextlib.contextmanager
+    def taken(self):
+        """Every part's lock held by another, and no time to wait for one."""
+        locks = [graph._READING.setdefault((area, ws), threading.Lock()) for area in c.AREAS for ws in c.WORKSPACES]
+        for lock in locks:
+            lock.acquire()
+        try:
+            with mock.patch.object(graph, "WAIT", 0):
+                yield
+        finally:
+            for lock in locks:
+                lock.release()
+
     def test_a_held_graph_is_served_while_the_lock_is_taken(self):
         self.ask(kind="Task")
-        with graph._READING, mock.patch.object(graph, "WAIT", 0):
+        with self.taken():
             self.assertEqual(self.ask(kind="Task")["total"], 4)
 
     def test_a_call_that_waits_too_long_for_the_lock_gives_up(self):
-        with graph._READING, mock.patch.object(graph, "WAIT", 0):
+        with self.taken():
             self.assertEqual(self.refused(json.dumps({"kind": "Task"})).reason, "TIMEOUT")
+
+    def test_a_warmed_graph_is_served_without_a_read_and_only_to_a_caller_with_the_right(self):
+        host = Host(P, B)
+        graph.warm(host, {P, B})
+        self.assertEqual({ws for _, ws in host.reads if ws}, {P, B})  # a workspace that was not given is never read
+        host.reads.clear()
+        with self.taken():
+            self.assertEqual(self.ask(host, kind="Task")["total"], 4)
+        self.assertEqual({statement for statement, _ in host.reads}, {c.READ_LOAD})
+        with self.assertRaises(c.Refused):
+            graph.brain_find(Host(), "nobody", json.dumps({"kind": "Task"}))
+
+    def test_a_workspace_that_fails_in_the_warm_up_loses_no_other(self):
+        host = Host(P, B)
+        answered = host.aura
+
+        def aura(statement, **p):
+            if p.get("ws") == B:
+                raise TimeoutError
+            return answered(statement, **p)
+
+        host.aura = aura
+        with self.assertRaises(c.Refused):
+            graph.warm(host, {P, B})
+        host = Host(P)
+        with self.taken():
+            self.assertTrue(self.ask(host, kind="Task")["total"])
+        self.assertEqual({statement for statement, _ in host.reads}, {c.READ_LOAD})
 
     def test_a_record_with_too_many_links_says_so(self):
         tasks = [rec(P, "Task", f"t{n:03}", "A made-up task " * 5, due="2027-01-10") for n in range(200)]

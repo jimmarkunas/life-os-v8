@@ -333,7 +333,7 @@ class Text(unittest.TestCase):
                 time.sleep(0.001)
             held.set()
             self.assertEqual([f.result() for f in (first, *rest)], [embed(f"kite {n}", True) for n in range(10)])
-        self.assertEqual(batches, [1, 9])
+        self.assertEqual(batches, [1, 8, 1])  # never more in one call than the model answers within its limit
         live[:] = [{"text": "Kite memory corrected", "source": "memory", "day": "2027-03-02"}]  # one corrected, the rest revoked
         self.assertEqual([p["text"] for p in search(11)["passages"] if p["source"] == "memory"], ["Kite memory corrected"])
         model = ["one"]

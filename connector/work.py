@@ -17,15 +17,13 @@ ORCA = "/usr/local/bin/orca"
 ORCA_MODELS = {"codex": "gpt-6-luna", "claude": "claude-sonnet-5-5"}
 ORCA_CHAT = re.compile(r"(?:orca_session_id:)?([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})")
 GIVEN = re.compile(r"\(task (" + store.TASK.pattern + r"), ")
-# The message begins with the name and is one short line: a task, or another chat's message, has more before or around it.
-CLAIM = re.compile(r"[ \t]*you are (app-cc[12])(?![\w'’-])[^\n<]{0,60}\s*", re.IGNORECASE)
 REPLY_TO = re.compile(r"^Reply to: (" + store.NAME.pattern + r")[ .]*$", re.IGNORECASE | re.MULTILINE)
 MARK = re.compile(r"\*{0,2}\[done\b ?([^\]\n]*)\]\*{0,2}")
 ROUND = 30  # looks, a second each, of a waiting chat between two rounds that expire tasks; and seconds between two looks at the delivery line, for all chats together
 TAKE_BY = 600  # seconds a chat has to take a task; later it is refused, so a chat opened again tomorrow never runs an old one
 TWICE = 3  # seconds in which a second hook for the same prompt is the same delivery
 DONE_BY = 7200  # seconds a taken task holds its chat and ticket
-IDLE = 30 * 60
+IDLE = 5 * 60
 BUILT = re.compile(r"\[built ([0-9]+) ([0-9a-f]{12})[0-9a-f]*\]")
 
 
@@ -425,17 +423,15 @@ def hook(kind, event, me):
                     if task.get("session") == session and task.get("state") == "taken":
                         store.write(path, dict(task, asked_continue=False, last_turn_at=time.time(),
                                          prompted_by_task=False))
-    said = app and what == "UserPromptSubmit" and CLAIM.fullmatch(str(event.get("prompt") or ""))
     first = app and what == "UserPromptSubmit" and not naming.named(session)
-    for _ in range(20 if said or first else 0):  # the app may still be writing who started this chat
+    for _ in range(20 if first else 0):  # the app may still be writing who started this chat
         if by is not None:
             break
         time.sleep(0.1)
         by = naming.starter(session)
-    wanted = said.group(1).lower() if said and by == "" else ""
     # An app chat is a helper, lost its name or none was free; an Orca chat was handed a task after its program ended or was started again.
     nameless = app and (by or not naming.live(naming.named(session))) or given and os.environ.get("ORCA_AGENT_SESSION_ID") and not naming.live(naming.named(session))
-    if what == "SessionStart" or what == "UserPromptSubmit" and (nameless or wanted):
+    if what == "SessionStart" or what == "UserPromptSubmit" and nameless:
         chain = store.parents(me)
         programs = [(pid, os.path.basename(store.ps("comm", pid))) for pid, _ in chain]
         host = next((pid for pid, program in programs if program == kind), None)
@@ -448,10 +444,7 @@ def hook(kind, event, me):
         if host and (place, kind) in store.STEMS:
             with store.locked():  # two chats that open at once get two names
                 # When a chat opens, the app may not have written yet who started it: then it gets no name, and its first message asks again.
-                if wanted and place == "claude-app":
-                    name = wanted
-                else:
-                    wanted, name = "", "" if by != "" else naming.pick(place, kind, session, host, Path(str(event.get("cwd") or "/")))
+                name = "" if by != "" else naming.pick(place, kind, session, host, Path(str(event.get("cwd") or "/")))
                 if app:
                     told = naming.no_name(session, by, "" if name or by is None else what)  # unknown: told when the app has it
                 if not name:
@@ -459,12 +452,12 @@ def hook(kind, event, me):
                         store.write(naming.former(session), dict(was, pid=host, began=store.ps("lstart", host), program=store.ps("comm", host)))
                     return told
                 if app:
-                    naming.claim(name, session, wanted)
+                    naming.claim(name, session, "")
                 previous, held = naming.named(session), naming.window(name)
                 if app and held and held["session"] != session and naming.starter(held["session"]) == "":
                     store.write(store.STATE / "before" / f"{name}.json", held)  # it gets the name back if a helper turns out to hold it
                 naming.unname(session, keep=name)  # Orca and VS Code can open the same Codex thread: it has only its newest name
-                store.write(naming.window_path(name), {**({"manual_name": True} if wanted or previous.get("manual_name") else {}),
+                store.write(naming.window_path(name), {**({"manual_name": True} if previous.get("manual_name") else {}),
                                                            "name": name, "kind": kind, "session": session, "pid": host,
                                                            "began": store.ps("lstart", host), "program": store.ps("comm", host),
                                                            "orca": orca.group(1) if place == "orca" else "",

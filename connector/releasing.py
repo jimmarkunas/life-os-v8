@@ -22,6 +22,7 @@ RUNS = (  # a file -> every place that runs it, with its path there; "" when it 
     (r"gateway/(?:__init__\.py|release\.py|base\.txt|packages\.txt|\w+\.grants\.json)", {LIVE_GATEWAY: ""}),
     (r"notion/(fixer\.py)|deploy/(notion-fixer\.conf|lifeos-notion-fixer\.service)", {CLEANUP: r"\1\2"}),
     (r"deploy/v8-fixer-install\.sh", {CLEANUP: ""}),
+    (r"deploy/(?:lifeos-agent-advance\.(?:service|timer)|LOS8-50-agent-advance\.md)", {SMOKE: ""}),  # source-only until the later Oracle install
     (r"smoke/.+|deploy/(?:lifeos-v8-test\.service|v8-(?:ship|test-deploy|test-rollback)\.sh)", {SMOKE: r"\g<0>"}))
 RELEASER = "app-cc2"  # its fixed job in AGENTS.md; only when its chat is closed, the builder releases
 PROVEN_FIRST = ("brain/", "gateway/files/")  # V8's own code there is released only after a passed run on real data (LOS8-44); no such record exists yet

@@ -926,7 +926,7 @@ class Connector(unittest.TestCase):
         agents.gateway("v1 reply vsc-cx1 task-1", "")
         self.assertEqual(agents.read(agents.task_path("task-1"))["state"], "stopped")
 
-    HEAD, MERGE = "a" * 40, "b" * 40
+    HEAD, MERGE, gap = "a" * 40, "b" * 40, None
     listed = {"code": "ticket_one_owner", "provenance": {"source": "jira", "query": "ticket_check"}}, ""
 
     def built(self, said=f"[built 7 {'a' * 12}]", **pr):
@@ -940,7 +940,8 @@ class Connector(unittest.TestCase):
                    "statusCheckRollup": [{"conclusion": "SUCCESS"}], **pr}
         github = mock.patch.object(agents, "github", lambda verb, *_: [self.pr] if verb == "list" else self.pr)
         self.jira, self.passes, self.runs = {f"LOS8-{n}": {"status": "In Progress"} for n in (1, 2, 9, 30)}, {"LOS8-1", "LOS8-2", "LOS8-9"}, (True, "it runs")
-        for patch in (github, mock.patch.object(agents, "edge", self.edge), mock.patch.object(agents, "running", lambda *_: self.runs)):
+        for patch in (github, mock.patch.object(agents, "edge", self.edge), mock.patch.object(agents, "running", lambda *_: self.runs),
+                      mock.patch.object(agents, "unreleased", self.gap or (lambda *_: ([], "")))):
             patch.start()
             self.addCleanup(patch.stop)
         self.send("build-1")
@@ -1156,7 +1157,7 @@ class Connector(unittest.TestCase):
         for lines, now, word in (
                 ("[line 1 PASS] saw one\n[line 2 PASS] saw two", listed, ""), ("[line 1 PASS] saw one", listed, "line 2"), ("[line 1 FAIL] saw one\n[line 2 NOT RUN] saw two", listed, "line 1, 2"),
                 ("[line 1 PASS] saw one\n[line 2 PASS]", listed, "line 2"), ("[line 1 PASS] saw one\n[line 1 FAIL] saw two\n[line 2 PASS] saw two", listed, "line 1"),
-                ("[line 1 PASS] what you  saw and where. Evidence on the ticket counts\n[line 2 PASS] saw two", listed, "line 1"),
+                ("[line 1 PASS] what you  saw and where. PASS needs what you saw\n[line 2 PASS] saw two", listed, "line 1"),
                 ("[line 1 PASS] saw one\n[line 2 PASS] saw two", {"count": 2, "sha256": "e" * 64}, "not about the Done when list of LOS8-1 as it is now"),
                 ("[line 1 PASS] saw one\n[line 2 PASS] saw two", {"count": 0, "sha256": None, "why": "two_headings"}, "cannot close by itself: it has more than one heading")):
             for status in ("Done", "In Progress"):
@@ -1413,6 +1414,109 @@ class Connector(unittest.TestCase):
                 self.runs = new
                 agents.advance()
                 self.assertEqual((started in self.tasks(), len(self.tasks()), len(agents.due())), (True, 4, 1))
+
+    RELEASE, whole = "release-7-bbbbbbbbbbbb-1", staticmethod(agents.unreleased)
+
+    def unreleased(self, changed="brain/text.py", status="behind", runs=(False, "the live Edge Gateway runs an older one")):
+        """Merged, and the gateway and the refresh run a commit of before; `changed`: what main changed since. APP-CC2 is open too."""
+        agents.write(agents.STATE / "windows" / "app-cc2.json", {"name": "app-cc2", "kind": "claude", "session": "P", "pid": 5, "began": "then"})
+        self.status, self.main, self.gap = status, "SUCCESS", self.whole
+        def github(path, field):
+            if field == "check_runs":
+                return [{"conclusion": self.main}]
+            return {"status": self.status, "sha": "c" * 40}.get(field) or [{"path": name, "sha": path[10:12] if name == changed else "1"} for name in ("brain/text.py", changed)]
+        for patch in (mock.patch.object(agents, "github_field", github), mock.patch.object(agents, "on_server", lambda place, _: ("c" * 40, [], ""))):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.built(files=[{"path": "brain/text.py"}])
+        self.verdict("clean")
+        self.pr.update(state="MERGED", mergeCommit={"oid": self.MERGE})
+        self.runs = runs
+        self.ends("land-7-aaaaaaaaaaaa-1", "A", "Merged.")
+
+    def test_a_merge_that_needs_it_is_released_once_and_then_proven_by_another_chat(self):
+        self.unreleased()
+        agents.advance()  # a replay
+        self.assertEqual((self.tasks()[self.RELEASE], len(self.tasks())), ("app-cc2", 3))
+        self.assertIn(f"Release exactly commit {self.MERGE} (pull request 7, reviewed and merged) to the live Edge Gateway and the four-hour refresh.",
+                      agents.read(agents.task_path(self.RELEASE))["text"])
+        self.runs = (True, "the live Edge Gateway, release b")
+        self.ends(self.RELEASE, "P", "[release 7 bbbbbbbbbbbb live]")
+        self.assertEqual(self.tasks()["proof-7-bbbbbbbbbbbb-1"], "orca-cc1")
+        self.setUp()
+        with mock.patch.object(agents, "turning", lambda chat: chat.get("name") == "app-cc2"):
+            self.unreleased()
+        self.assertEqual(self.tasks()[self.RELEASE], "vsc-cx1")  # APP-CC2 works: the builder, never the reviewer
+
+    def test_what_is_live_already_or_not_covered_or_not_green_starts_no_release(self):
+        older = (False, "the live Edge Gateway runs an older one")
+        for given, main, why in (({"runs": (True, "it runs")}, "", "proof-7-bbbbbbbbbbbb-1 with"), ({"status": "ahead"}, "", "held: the live Edge Gateway runs an older one"),
+                                 ({"status": "diverged"}, "", "does not hold"), ({"changed": "gateway/x.grants.json"}, "", "needs Jim's yes, because it also changes gateway/x.grants.json"),
+                                 ({"changed": "gateway/base.txt"}, "", "needs Jim's yes"), ({"runs": (None, "could not be read")}, "", "held: could not be read")):
+            with self.subTest(given=given):
+                self.setUp()
+                self.unreleased(**{"runs": older, **given})
+                self.assertNotIn(self.RELEASE, self.tasks())
+                self.says_why(why)
+        for path in ("connector/agents.py", "smoke/app.py", "notion/fixer.py"):
+            self.assertIn("releases only", agents.unreleased({"files": [{"path": "brain/text.py"}, {"path": path}]}, self.MERGE)[1])
+        self.setUp()
+        with mock.patch.object(agents, "checks", side_effect=["green", "pending", "failed", "green"]):  # the pull request's, then main's
+            self.unreleased()
+            self.says_why("waiting: the checks of main")
+            agents.advance()
+            self.says_why("held: the checks of main")
+            agents.advance()
+        self.assertIn(self.RELEASE, self.tasks())
+
+    def test_a_release_that_did_not_go_through_stops_the_line_until_it_is_live(self):
+        older = (False, "the live Edge Gateway runs the old one again")
+        for said, runs in (("[release 7 bbbbbbbbbbbb failed]", older), ("[release 7 bbbbbbbbbbbb live]", older), ("It is live.", (True, "it runs"))):
+            with self.subTest(said=said):
+                self.setUp()
+                self.unreleased()
+                self.runs = runs
+                self.ends(self.RELEASE, "P", said)
+                self.says_why("stopped: the release of bbbbbbbbbbbb did not go through", runs[1])
+                self.assertEqual((len(self.tasks()), agents.due()), (3, []))
+                self.assertIn("held: " + self.RELEASE, agents.release_first({"pr": 8}))  # nothing newer follows by itself
+                self.status = "ahead"
+                self.assertEqual(agents.release_first({"pr": 8}), "")
+                self.runs = (True, "it runs")  # repaired by hand
+                agents.again(self.RELEASE)
+                agents.advance()
+                self.assertIn("proof-7-bbbbbbbbbbbb-1", self.tasks())
+
+    def test_two_merges_at_once_are_released_one_after_the_other(self):
+        self.unreleased()
+        land = agents.read(agents.task_path("land-7-aaaaaaaaaaaa-1"))
+        other = dict(self.pr, number=8, title="LOS8-2 y", headRefOid="d" * 40, mergeCommit={"oid": "e" * 40})
+        agents.write(agents.task_path("land-8-dddddddddddd-1"), dict(land, task="land-8-dddddddddddd-1", ticket="LOS8-2", flow_due=True, flow_note="", flow_next="",
+                                                                    flow=dict(land["flow"], pr=8, head="d" * 40)))
+        second, note = "release-8-eeeeeeeeeeee-1", lambda: agents.read(agents.task_path("land-8-dddddddddddd-1"))["flow_note"]
+        runs = {7: self.runs, 8: self.runs}
+        with mock.patch.object(agents, "github", lambda _, number: other if number == "8" else self.pr), mock.patch.object(agents, "running", lambda pr, _: runs[pr["number"]]):
+            agents.advance()
+            self.assertEqual(note(), f"waiting: {self.RELEASE} with APP-CC2 comes first")
+            runs[7] = None, "the refresh has not run since"
+            self.ends(self.RELEASE, "P", "[release 7 bbbbbbbbbbbb live]")
+            agents.advance()
+            self.assertEqual(note(), f"waiting: what {self.RELEASE} did is not read yet")
+            runs[7] = True, "it runs"
+            agents.advance()
+            agents.advance()
+            self.assertEqual(note(), "waiting: proof-7-bbbbbbbbbbbb-1 with ORCA-CC1 comes first")
+            self.assertNotIn(second, self.tasks())
+            self.verdict("clean", "proof-7-bbbbbbbbbbbb-1", revision="b" * 12)
+            self.assertEqual(self.tasks()[second], "app-cc2")
+
+    def test_a_line_that_cannot_be_seen_on_the_running_system_stops_for_a_decision(self):
+        self.merged()
+        self.verdict("clean", "proof-7-bbbbbbbbbbbb-1", revision="b" * 12, lines="[line 1 PASS] saw one\n[line 2 HELD] no log of it")
+        self.says_why("stopped: it needs a decision of Jim's")
+        agents.again("proof-7-bbbbbbbbbbbb-1")
+        agents.advance()
+        self.assertIn("Line 2: no log of it", agents.read(agents.task_path("proof-7-bbbbbbbbbbbb-decided-1"))["text"])
 
     def test_a_held_verdict_is_asked_once_more_after_again_and_a_second_one_stops(self):
         for stage, revision in (("review", "a" * 12), ("proof", "b" * 12)):

@@ -2246,7 +2246,9 @@ def _recent(host, allowed):
             began, (edited, given, was) = time.time(), judged.get(ref, ("", "", ""))
             got = _original(timed, None, kind, ident, allowed, kind == "notion" and _where(host, ref, held)[1], edited if given == ws else "")
             now = sources.workspace(None, got["title"], got["text"], default=was if got.get("same") else ws)
-            if got.get("whole") and got["edited"] and began - datetime.datetime.fromisoformat(got["edited"]).timestamp() > SETTLED:
+            if got.get("whole") and got["edited"] and began - datetime.datetime.fromisoformat(
+                got["edited"].replace("Z", "+00:00")
+            ).timestamp() > SETTLED:
                 new.append((ref, got["edited"], ws, now))
             result = (got["title"], now) if {now} | got.get("spaces", set()) <= allowed else None
         except Exception:  # noqa: BLE001

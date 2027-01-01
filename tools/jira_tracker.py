@@ -15,7 +15,8 @@ HEADERS = ("Ticket", "Status", "Owner", "Dependency", "Proof")
 # The tracker's only status words (LOS8-57), and the Jira states that mean one of them under another name.
 STATUSES = ("PLANNED", "READY", "IN PROGRESS", "IN REVIEW", "FIXING", "VERIFYING", "PARTIAL", "WAITING", "BLOCKED",
             "YOUR STEP", "DONE")
-_ALSO = {"BACKLOG": "PLANNED", "TO DO": "PLANNED", "SELECTED FOR DEVELOPMENT": "READY"}
+_ALSO = {"BACKLOG": "PLANNED", "TO DO": "PLANNED", "SELECTED FOR DEVELOPMENT": "READY",
+         "AGENT GO": "READY", "VERIFICATION": "VERIFYING"}  # Agent Go: released to be built
 _KEY = re.compile(r"^LOS8-([0-9]{1,6})$")
 _LINK = re.compile(r"^([A-Z][A-Z0-9]{1,9})-([0-9]{1,7})$")
 

@@ -341,13 +341,6 @@ def _window_ok(window):
     return window is None or (isinstance(window, str) and window.isdigit() and len(window) <= 8)
 
 
-def _bind_watch(args, ticket):
-    """Bind this chat's open watch panel, if it has one, to the ticket, so the answer reaches it. Never refuses a dispatch (Jim, Jan 1 2027)."""
-    from lifeos.platform.buzz import buzz_watch  # lazy: the watch is optional and pulls in the Buzz relay modules
-
-    buzz_watch.dispatch_gate(str(args.get("_client") or ""), ticket, args.get("_session"))
-
-
 def _check_dispatch(args, state):
     agent, ticket, text, key = (args.get(k) for k in ("agent", "ticket", "text", "idempotency_key"))
     mode = args.get("mode", "normal")
@@ -1041,8 +1034,6 @@ def run(op, args, state):
     seen = state.setdefault("seen", {})
     if key in seen:
         return {**seen[key], "repeat": True}
-    if mode != "dry_run":
-        _bind_watch(args, ticket)
     # A program starts a window nobody has a record for. The native-tool order preface goes before the task.
     rows = [] if agent in PROGRAMS else native_first.window_rows(state)
     if not V8_TICKET.match(

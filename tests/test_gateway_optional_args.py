@@ -52,17 +52,5 @@ class OptionalArguments(unittest.TestCase):
             with self.assertRaises(orch.OrchestratorError):
                 orch.run("agent_status", {"ticket": "JFM-1"}, {"gateway": wire})
 
-    def test_a_dispatch_binds_an_open_watch_and_is_never_refused_for_one(self):
-        orch = load(Path("platform/orchestrator.py"), lifeos__platform__agent_start={}, lifeos__platform__ct_stamp={},
-                    lifeos__platform__native_first={}, lifeos__platform__inbox__inbox_send={}, lifeos__platform__jira__ticket_check={})
-        asked = []
-        watch = types.SimpleNamespace(dispatch_gate=lambda *a: asked.append(a) or ("LOS8-1", "no_panel"))
-        buzz = types.ModuleType("lifeos.platform.buzz")
-        buzz.buzz_watch = watch
-        with mock.patch.dict(sys.modules, {"lifeos.platform.buzz": buzz}):
-            self.assertIsNone(orch._bind_watch({"_client": "chatgpt-chat"}, "LOS8-1"))
-        self.assertEqual(asked, [("chatgpt-chat", "LOS8-1", None)])
-
-
 if __name__ == "__main__":
     unittest.main()

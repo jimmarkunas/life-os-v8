@@ -941,7 +941,7 @@ class Connector(unittest.TestCase):
         github = mock.patch.object(agents, "github", lambda verb, *_: [self.pr] if verb == "list" else self.pr)
         self.jira, self.passes, self.runs = {f"LOS8-{n}": {"status": "In Progress"} for n in (1, 2, 9, 30)}, {"LOS8-1", "LOS8-2", "LOS8-9"}, (True, "it runs")
         for patch in (github, mock.patch.object(agents, "edge", self.edge), mock.patch.object(agents, "running", lambda *_: self.runs),
-                      mock.patch.object(agents, "unreleased", self.gap or (lambda *_: ([], "")))):
+                      mock.patch.object(agents, "unreleased", self.gap or (lambda *_: ({}, "")))):
             patch.start()
             self.addCleanup(patch.stop)
         self.send("build-1")
@@ -1417,18 +1417,19 @@ class Connector(unittest.TestCase):
 
     RELEASE, whole = "release-7-bbbbbbbbbbbb-1", staticmethod(agents.unreleased)
 
-    def unreleased(self, changed="brain/text.py", status="behind", runs=(False, "the live Edge Gateway runs an older one")):
-        """Merged, and the gateway and the refresh run a commit of before; `changed`: what main changed since. APP-CC2 is open too."""
+    def unreleased(self, changed="gateway/files/x.py", status="behind", runs=(False, "the live Edge Gateway runs an older one"), new=()):
+        """Merged, and the gateway runs a commit of before; `changed`: what main changed since, `new`: what that allows. APP-CC2 is open too."""
         agents.write(agents.STATE / "windows" / "app-cc2.json", {"name": "app-cc2", "kind": "claude", "session": "P", "pid": 5, "began": "then"})
         self.status, self.main, self.gap = status, "SUCCESS", self.whole
         def github(path, field):
             if field == "check_runs":
                 return [{"conclusion": self.main}]
-            return {"status": self.status, "sha": "c" * 40}.get(field) or [{"path": name, "sha": path[10:12] if name == changed else "1"} for name in ("brain/text.py", changed)]
-        for patch in (mock.patch.object(agents, "github_field", github), mock.patch.object(agents, "on_server", lambda place, _: ("c" * 40, [], ""))):
+            return {"status": self.status, "sha": "c" * 40}.get(field) or [{"path": name, "sha": path[10:12] if name == changed else "1"} for name in ("gateway/files/x.py", changed)]
+        for patch in (mock.patch.object(agents, "github_field", github), mock.patch.object(agents, "on_server", lambda place, _: ("c" * 40, [], "")),
+                      mock.patch.object(agents, "widened", lambda *_: new if new is None else list(new))):
             patch.start()
             self.addCleanup(patch.stop)
-        self.built(files=[{"path": "brain/text.py"}])
+        self.built(files=[{"path": "gateway/files/x.py"}])
         self.verdict("clean")
         self.pr.update(state="MERGED", mergeCommit={"oid": self.MERGE})
         self.runs = runs
@@ -1438,21 +1439,51 @@ class Connector(unittest.TestCase):
         self.unreleased()
         agents.advance()  # a replay
         self.assertEqual((self.tasks()[self.RELEASE], len(self.tasks())), ("app-cc2", 3))
-        self.assertIn(f"Release exactly commit {self.MERGE} (pull request 7, reviewed and merged) to the live Edge Gateway and the four-hour refresh.",
+        self.assertIn(f"Release exactly commit {self.MERGE} (pull request 7, reviewed and merged) to the live Edge Gateway (it runs {'c' * 40}).",
                       agents.read(agents.task_path(self.RELEASE))["text"])
         self.runs = (True, "the live Edge Gateway, release b")
         self.ends(self.RELEASE, "P", "[release 7 bbbbbbbbbbbb live]")
         self.assertEqual(self.tasks()["proof-7-bbbbbbbbbbbb-1"], "orca-cc1")
         self.setUp()
-        with mock.patch.object(agents, "turning", lambda chat: chat.get("name") == "app-cc2"):
+        with mock.patch.object(agents, "live", lambda chat: bool(chat) and chat.get("name") != "app-cc2"), mock.patch.object(agents, "startable", lambda _: False):
             self.unreleased()
-        self.assertEqual(self.tasks()[self.RELEASE], "vsc-cx1")  # APP-CC2 works: the builder, never the reviewer
+        self.assertEqual(self.tasks()[self.RELEASE], "vsc-cx1")  # APP-CC2's chat is closed: the builder, never the reviewer
+
+    def test_no_release_starts_while_the_releaser_works_or_any_open_task_speaks_of_one(self):
+        for name, text, turns in (("app-cc2", "Read the log.", False), ("orca-cx4", "Roll back the gateway.", False), ("orca-cx4", "Switch the refresh to main.", False), ("", "", True)):
+            with self.subTest(name=name, text=text):
+                self.setUp()
+                with mock.patch.object(agents, "turning", lambda chat: turns and chat.get("name") == "app-cc2"):
+                    if name:
+                        agents.write(agents.task_path("other-1"), {"task": "other-1", "name": name, "ticket": "LOS8-30", "session": "Z", "text": text,
+                                                                   "state": "sent", "sent": agents.time.time()})
+                    self.unreleased()
+                    self.assertNotIn(self.RELEASE, self.tasks())
+                    self.says_why("waiting: other-1 with" if name else "waiting: APP-CC2 is in a turn")
+                agents.task_path("other-1").unlink(missing_ok=True)
+                agents.advance()
+                self.assertEqual(self.tasks()[self.RELEASE], "app-cc2")
+
+    def test_more_access_is_named_and_less_is_not(self):
+        row = {"id": "g-1", "actions": ["read"], "expires": "2027-03-31", "revoked": False}
+        def more(**change):
+            return agents.more({"grants": [row]}, {"grants": [{**row, **change}]})
+        for change in ({}, {"revoked": True}, {"expires": "2027-01-31"}, {"actions": []}):
+            self.assertEqual(more(**change), [])
+        for change, name in (({"id": "g-2"}, "g-2"), ({"actions": ["read", "write"]}, "g-1 actions write"), ({"expires": "2027-04-01"}, "g-1 expires"),
+                             ({"expires": None}, "g-1 expires"), ({"credential_ref": "x"}, "g-1 credential_ref")):
+            self.assertEqual(more(**change), [f"grants {name}"])
+        self.assertEqual(agents.more({"grants": [{**row, "revoked": True}]}, {"grants": [row]}), ["grants g-1 revoked"])
+        self.assertEqual(agents.more({"grants": [row]}, {"grants": []}), [])
+        self.assertEqual(agents.more({}, {"grants": []}), ["grants"])
+        with mock.patch.object(agents, "ORCA_REPO", agents.STATE):  # no repository
+            self.assertIsNone(agents.widened("c" * 40, self.MERGE))
 
     def test_what_is_live_already_or_not_covered_or_not_green_starts_no_release(self):
         older = (False, "the live Edge Gateway runs an older one")
         for given, main, why in (({"runs": (True, "it runs")}, "", "proof-7-bbbbbbbbbbbb-1 with"), ({"status": "ahead"}, "", "held: the live Edge Gateway runs an older one"),
-                                 ({"status": "diverged"}, "", "does not hold"), ({"changed": "gateway/x.grants.json"}, "", "needs Jim's yes, because it also changes gateway/x.grants.json"),
-                                 ({"changed": "gateway/base.txt"}, "", "needs Jim's yes"), ({"runs": (None, "could not be read")}, "", "held: could not be read")):
+                                 ({"status": "diverged"}, "", "does not hold"), ({"new": ["grants g-1"]}, "", "needs Jim's yes, because it also brings grants g-1"),
+                                 ({"new": None}, "", "could not be compared"), ({"changed": "brain/text.py"}, "", "no real-data record"), ({"runs": (None, "could not be read")}, "", "held: could not be read")):
             with self.subTest(given=given):
                 self.setUp()
                 self.unreleased(**{"runs": older, **given})

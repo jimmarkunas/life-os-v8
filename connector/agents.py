@@ -107,8 +107,8 @@ RUNS = (  # a file -> every place that runs it, with its path there; "" when it 
     (r"notion/(fixer\.py)|deploy/(notion-fixer\.conf|lifeos-notion-fixer\.service)", {CLEANUP: r"\1\2"}),
     (r"deploy/v8-fixer-install\.sh", {CLEANUP: ""}),
     (r"smoke/.+|deploy/(?:lifeos-v8-test\.service|v8-(?:ship|test-deploy|test-rollback)\.sh)", {SMOKE: r"\g<0>"}))
-RELEASER = "app-cc2"  # its fixed job in AGENTS.md; when it is busy, the builder releases
-NEEDS_JIM = re.compile(r"gateway/(?:\w+\.grants\.json|base\.txt|files/bin/store-credential)")  # permissions, the V7 base, credentials: no routine release
+RELEASER = "app-cc2"  # its fixed job in AGENTS.md; only when its chat is closed, the builder releases
+ABOUT_RELEASE = re.compile(r"(?is)(?=.*(?:gateway|refresh))(?=.*(?:releas|deploy|switch|roll(?:ed|ing)? ?back))")
 REFRESH_RAN = "/var/lib/lifeos-graph-refresh/brain-sources.json"  # written when the brain's load is done, and only then
 REFRESH_MAX = 540  # seconds the refresh's unit gives that load: one that ended later than this after the switch began after it
 RELEASE_BY = 6 * 86400  # seconds a merged change may wait for its release: less than KEEP
@@ -1466,50 +1466,103 @@ def standing(place, revision):
 
 
 def unreleased(pr, revision):
-    """Where a routine release must still put this merge. -> those places and "", or [] and why the connector starts none. A release brings all that
-    was merged since the last one, so all of it is looked at: what Jim's standing approval leaves out waits for him, whoever merged it."""
+    """Where a routine release must still put this merge. -> {place: the commit that runs there now} and "", or {} and why the connector starts none.
+    A release brings all that was merged since the last one, so all of it is looked at: what Jim's standing approval leaves out waits for him."""
     targets = {one["path"]: places(one["path"]) for one in pr["files"] if not NOT_RUN.fullmatch(one["path"])}
     if not all(where and set(where) <= {LIVE_GATEWAY, REFRESH} for where in targets.values()):  # a Mac file has no place here
-        return [], "the connector releases only the Edge Gateway and the refresh"
-    missing, after = [], tree(revision)
+        return {}, "the connector releases only the Edge Gateway and the refresh"
+    missing, after, barred = {}, tree(revision), []
     for place in (place for place in (LIVE_GATEWAY, REFRESH) if any(place in where for where in targets.values())):
         live, status, why = standing(place, revision)
         if why:
-            return [], why
+            return {}, why
         if status in ("ahead", "identical"):
             continue
         if status != "behind":
-            return [], f"{place} runs {live}, which {revision[:12]} does not hold"
+            return {}, f"{place} runs {live}, which {revision[:12]} does not hold"
         before = tree(github_field(f"commits/{live}", "sha"))  # the refresh names a short one
         if after is None or before is None:
-            return [], "GitHub could not be read for what the release would change"
-        if barred := sorted(name for name in {*before, *after} if before.get(name) != after.get(name) and place in places(name) and NEEDS_JIM.fullmatch(name)):
-            return [], f"its release needs Jim's yes, because it also changes {', '.join(barred)}"
-        missing.append(place)
-    return missing, ""
+            return {}, "GitHub could not be read for what the release would change"
+        new = widened(live, revision) if place == LIVE_GATEWAY else []
+        if new is None:
+            barred.append("its release needs Jim's yes, because what it would allow could not be compared with what runs")
+        elif new:
+            barred.append(f"its release needs Jim's yes, because it also brings {', '.join(new[:8])}" + (f" and {len(new) - 8} more" if new[8:] else ""))
+        if any(name.startswith("brain/") and before.get(name) != after.get(name) for name in {*before, *after}):
+            barred.append("its release changes brain/, and there is no real-data record of that which the connector can read")  # LOS8-44 builds it
+        missing[place] = live
+    return ({}, "; ".join(dict.fromkeys(barred))) if barred else (missing, "")
+
+
+def widened(live, revision):
+    """What a gateway release of `revision` allows that the one of `live` does not, or changes where that cannot be told, by name; None when the two
+    cannot be compared. Both are made by their own gateway/release.py, without V7's other files: those are compared by their sha256. What V8's own
+    code does with a login's rows is not seen here: that is for the review."""
+    def git(*words):
+        return subprocess.run(["git", "-C", str(ORCA_REPO), *words], check=True, capture_output=True, timeout=60).stdout
+    def made(commit):
+        maker = {"__name__": "release", "__file__": str(ORCA_REPO / "gateway" / "release.py")}
+        exec(git("show", f"{commit}:gateway/release.py"), maker)
+        mine, (old, v7) = maker["own"](commit), maker["base"](git("show", f"{commit}:gateway/base.txt").decode())
+        whole = maker["granted"](commit, {**{path: maker["frozen"](old, path, v7[path]) for path in maker["ACCESS"] if path not in mine}, **mine})
+        sums = {**v7, **{path: hashlib.sha256(body).hexdigest() for path, body in mine.items()}}
+        how = {name: git("ls-tree", commit, name) for name in ("gateway/release.py", "gateway/packages.txt")}
+        return whole, sums, v7.keys() - mine.keys(), how
+    try:
+        git("fetch", "-q", "origin")
+        (was, old, v7, how), (now, new, newer, hows) = made(live), made(revision)
+        rows = more(*({path: json.loads(body) for path, body in whole.items() if path.endswith(".json")} for whole in (was, now)))
+    except (Exception, SystemExit):  # whatever stops a release stops this too
+        return None
+    fixed = v7 | newer | {path for path in {*old, *new} if "credential" in path.lower()}
+    return [name for name in how if how[name] != hows[name]] + sorted(path for path in fixed if old.get(path) != new.get(path)) + rows
+
+
+def more(before, after, at=""):
+    """Where `after` adds to `before` or changes it, by name. Less is no more: a row taken out, one that is revoked now or ends earlier. Nor is a summary."""
+    def named(row):
+        return str(row.get("id") or row.get("name") or [row.get(key) for key in ("principal", "tool", "action", "alias")]) if isinstance(row, dict) else str(row)
+    key = at.rpartition(" ")[2]
+    if before == after or key == "summary" or key == "revoked" and after is True:
+        return []
+    if key == "expires" and isinstance(before, str) and isinstance(after, str) and len(before) == len(after) and after < before:
+        return []
+    if isinstance(before, dict) and isinstance(after, dict):
+        return [one for name in sorted({*before, *after}) for one in (
+            more(before[name], after[name], f"{at} {name}".strip()) if name in before and name in after else [f"{at} {name}".strip()])]
+    if not (isinstance(before, list) and isinstance(after, list)):
+        return [at]
+    found = []
+    for row in (row for row in after if row not in before):
+        same = [one for one in before if named(one) == named(row)]
+        found += more(same[0], row, f"{at} {named(row)}") if len(same) == 1 and isinstance(row, dict) else [f"{at} {named(row)}"]
+    return found
 
 
 def release_first(flow):
-    """Why no release may start now, or "". One at a time, also when a chat was asked for it by hand (its task's name says release), and its proof
-    comes before the next one. After one that did not go through, nothing is released by itself until what it should have brought is live."""
+    """Why no release may start now, or "". One at a time, also when somebody asked for one by hand: nothing starts while the releaser has any task or
+    is in a turn, or while any open task speaks of a release. A release's proof comes before the next one. After one that did not go through, nothing
+    is released by itself until what it should have brought is live."""
     for one in all_tasks():
         its = one.get("flow") or {}
         if one.get("answer_to") or its.get("stage") == "release" and its["pr"] == flow["pr"]:  # its own: `hand` finds it
             continue
-        if is_open(one) and (its.get("stage") in ("release", "proof") or "release" in one["task"]):
+        if is_open(one) and (one["name"] == RELEASER or its.get("stage") in ("release", "proof") or ABOUT_RELEASE.match(f"{one['task']} {one.get('text', '')}")):
             return f"waiting: {one['task']} with {one['name'].upper()} comes first"
         if its.get("stage") == "release" and one["state"] != "sent" and not one.get("flow_next"):
             if one.get("flow_due"):
                 return f"waiting: what {one['task']} did is not read yet"
             if any(standing(place, its["merge"])[1] not in ("ahead", "identical") for place in its["where"]):
                 return f"held: {one['task']} did not go through; find the cause first"
-    return ""
+    return f"waiting: {RELEASER.upper()} is in a turn" if turning(window(RELEASER)) else ""
 
 
 def releasers(flow):
-    """Who may release this: never a chat that judged it, and none that is in a turn."""
+    """Who may release this, one chat and no second choice while that one can be asked. Never a chat that judged it."""
     judged = {one["name"] for one in all_tasks() if one["task"].startswith((f"review-{flow['pr']}-", f"proof-{flow['pr']}-"))}
-    return [name for name in dict.fromkeys([RELEASER, *writer(flow)]) if name not in judged and not turning(window(name))]
+    if RELEASER not in judged and (live(window(RELEASER)) or startable(RELEASER)):
+        return [RELEASER]
+    return [name for name in writer(flow) if name not in judged]
 
 
 def places(name):
@@ -1654,7 +1707,7 @@ def step(task):
         flow = dict(flow, merge=pr["mergeCommit"]["oid"], live=live, decided=False)
         if there:
             return hand(task, flow, "proof", pr)
-        where, why = ([], "") if there is None else unreleased(pr, flow["merge"])
+        where, why = ({}, "") if there is None else unreleased(pr, flow["merge"])
         if not where:
             return hold(task, "; ".join(filter(None, (live, why))))
         state = checks({"statusCheckRollup": github_field(f"commits/{flow['merge']}/check-runs", "check_runs")})
@@ -1834,7 +1887,7 @@ def hand(task, flow, stage, pr, findings=""):
             lines = f" Leave the ticket open and say why on it: {why}."
     name, why = f"{stem}-{len(before) + 1}", "no idle independent chat" if judge else "no idle chat that may release" if stage == "release" else f"{flow['builder'].upper()}'s chat is closed"
     text = STAGES[stage].format(pr=flow["pr"], revision=revision, short=revision[:12], builder=flow["builder"].upper(), by=task["name"].upper(),
-                                live=flow.get("live", ""), places=" and ".join(flow.get("where", [])), findings=findings[:6000]) + lines + (JUDGE.format(pr=flow["pr"], short=revision[:12]) if judge else "")
+                                live=flow.get("live", ""), places=" and ".join(f"{place} (it runs {now})" for place, now in (flow.get("where") or {}).items()), findings=findings[:6000]) + lines + (JUDGE.format(pr=flow["pr"], short=revision[:12]) if judge else "")
     for who in reviewers(task["ticket"], flow, pr, [one["name"] for one in before]) if judge else releasers(flow) if stage == "release" else writer(flow):
         said, code = send(who, name, task["ticket"], PREFACE + text, flow)
         if not code:
@@ -1859,7 +1912,8 @@ STAGES = {
     "release": "Release exactly commit {revision} (pull request {pr}, reviewed and merged) to {places}. Now: {live}. This is a routine release under "
                "Jim's standing approval in AGENTS.md; use skills/buzz-release. Check its conditions yourself first. It covers no change of permissions, "
                "credentials, the Mac connector or V7, and no data load by hand. If a condition fails, another release is under way, or this commit is "
-               "already live there, switch nothing. Put the way back on the ticket before you switch. Read the health back after it; if that is not good, "
+               "already live there, switch nothing. Put the way back on the ticket before you switch. This was planned from the revision named here in "
+               "brackets: in the same command as each switch, and just before it, read again what runs there, and switch nothing if it is another one. Read the health back after it; if that is not good, "
                "put the old version back at once and say so on the ticket. Prove nothing else: another chat does. Just before the closing mark put one line "
                "of its own: [release {pr} {short} live], [release {pr} {short} failed] when you put the old version back or cannot tell what runs, or "
                "[release {pr} {short} not started] when you switched nothing, and say why.",

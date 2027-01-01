@@ -878,11 +878,20 @@ class Text(unittest.TestCase):
         self.assertIn("zinc marmot lantern", [p["text"] for p in got["passages"]])
 
     def test_time_words_are_dated_by_the_gateway_before_the_search(self):
-        for asked, means in (("plan for this quarter", "Q1 2027"), ("what is due Today", "2027-03-10"),
-                             ("this week and this month", "2027-W10, from 2027-03-08; March 2027, 2027-03"),
-                             ("current year goals", "2027")):  # fmt: skip
-            self.assertEqual(text._dated(self.host, asked), f"{asked} ({means})")
-        self.assertEqual(text._dated(self.host, "plan for the kite"), "plan for the kite")
+        table = (
+            ("plan for this quarter", "Q1 2027"), ("what is due today?", "2027-03-10"), ("Today's list", "2027-03-10"),
+            ("This week and this month", "2027-W10, from 2027-03-08; March 2027, 2027-03"), ("current year goals", "2027"),
+            ("we may march on today.", "2027-03-10"),
+            # a name, a compound or a file name
+            ("notes from Today Labs meeting", ""), ("Today Labs notes", ""), ("the Today show schedule", ""),
+            ("Project Today-Tomorrow status", ""), ("read today.md", ""), ("open notes/today", ""), ("ask This week", ""),
+            ("the today Show schedule", ""), ("plan for this weekend", ""), ("plan for the kite", ""),
+            # the question names its own date, month or year
+            ("what did I plan this week on 2027-02-01", ""), ("this week of March 2 2027", ""), ("the current year review 2025", ""),
+            ("today versus 3/2", ""), ("this month against April", ""), ("this week, not 2 march", ""), ("this year like May", ""),
+        )  # fmt: skip
+        for asked, means in table:
+            self.assertEqual(text._dated(self.host, asked), f"{asked} ({means})" if means else asked, asked)
         seen, embed = [], self.host.embed
         self.host.embed = lambda value, query: seen.append((value, query)) or embed(value, query)
         text.brain_search(self.host, "pat", "kite plan this quarter")

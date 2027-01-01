@@ -989,12 +989,25 @@ def warm(host):
                 _VECTORS.pop(key, None)
 
 
-_WHEN = re.compile(r"\b(today|(?:this|current) (?:week|month|quarter|year))\b", re.IGNORECASE)
+# a word of its own: not part of a compound, a path or a file name
+_WHEN = re.compile(r"(?<![\w./\\-])([Tt]oday|(?:[Tt]his|[Cc]urrent) (?:week|month|quarter|year))(?![\w-]|[./\\]\w)")
+_SHORT = r"(?:jan|feb|mar|march|apr|may|jun|jul|aug|sept?|oct|nov|dec)"
+# a date, month or year the question names itself; "may" and "march" are also plain words, so they need a capital or a day
+_NAMED = re.compile(
+    r"(?<!\d)(?:19|20)\d\d(?!\d)|\b\d{1,2}/\d{1,2}\b|(?<=.)\b(?:May|March)\b"
+    r"|(?i:\b(?:january|february|april|june|july|august|september|october|november|december)\b"
+    rf"|\b{_SHORT}\.? \d{{1,2}}\b|\b\d{{1,2}}(?:st|nd|rd|th)? {_SHORT}\b)")
 
 
 def _dated(host, question):
-    """The question with the dates its time words mean today, by the gateway's own date; without such words, as asked."""
-    said = dict.fromkeys(w.casefold().split()[-1] for w in _WHEN.findall(question))
+    """The line for the search: the question, and the dates its time words mean today by the gateway's own date. A time word
+    counts in lower case or at the start, not before a capitalised word (a name), and not when the question names a date."""
+    said = {}
+    for found in () if _NAMED.search(question) else _WHEN.finditer(question):
+        words = found[1]
+        if words[0].isupper() and question[: found.start()].strip() or re.match(r"\s+[A-Z]", question[found.end() :]):
+            continue
+        said[words.casefold().split()[-1]] = None
     if not said:
         return question
     day = datetime.date.fromisoformat(host.today())

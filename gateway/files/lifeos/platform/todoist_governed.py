@@ -187,6 +187,12 @@ def _projects(state):
     return allowed
 
 
+def _write_and_readback(token, path, body, opener, readback, verified):
+    _http(token, "POST", path, body, opener=opener)
+    if not verified(readback()):
+        raise GovernedError("readback_failed")
+
+
 def run(op, args, state):
     """-> the result dict. With `state["guard"]` (off unless TODOIST_GUARD=on) a write first passes the guard:
     a client allow-list, an approval for a move or outside-driven content, a ledger and alert-only monitoring."""
@@ -261,18 +267,27 @@ def _run(op, args, state):
         }
         if not changes or set(given) - {"task_id", *UPDATE_FIELDS}:
             raise GovernedError("bad_fields")
-        _http(token, "POST", f"/tasks/{task_id}", changes, opener=opener)
-        back = _task(token, task_id, opener)
-        if any(f != "due_string" and str(back.get(f) or "").strip() != v for f, v in changes.items()):
-            raise GovernedError("readback_failed")
+        _write_and_readback(
+            token,
+            f"/tasks/{task_id}",
+            changes,
+            opener,
+            lambda: _task(token, task_id, opener),
+            lambda back: not any(f != "due_string" and str(back.get(f) or "").strip() != v for f, v in changes.items()),
+        )
         return {"task_id": task_id, "verified": True}
     if op == "todoist_task_move":
         project = _id(given.get("project_id"))
         if project not in _projects(state):
             raise GovernedError("project_not_allowed")
-        _http(token, "POST", f"/tasks/{task_id}/move", {"project_id": project}, opener=opener)
-        if str(_task(token, task_id, opener).get("project_id")) != project:
-            raise GovernedError("readback_failed")
+        _write_and_readback(
+            token,
+            f"/tasks/{task_id}/move",
+            {"project_id": project},
+            opener,
+            lambda: _task(token, task_id, opener),
+            lambda back: str(back.get("project_id")) == project,
+        )
         return {"task_id": task_id, "verified": True}
     if op == "todoist_task_complete":
         _http(token, "POST", f"/tasks/{task_id}/close", opener=opener)
@@ -289,10 +304,14 @@ def _run(op, args, state):
             raise GovernedError("readback_failed")
         return {"task_id": task_id, "verified": True}
     if op == "todoist_task_reopen":
-        _http(token, "POST", f"/tasks/{task_id}/reopen", opener=opener)
-        back = _task(token, task_id, opener)
-        if back.get("checked") or back.get("completed_at") or back.get("is_completed"):
-            raise GovernedError("readback_failed")
+        _write_and_readback(
+            token,
+            f"/tasks/{task_id}/reopen",
+            None,
+            opener,
+            lambda: _task(token, task_id, opener),
+            lambda back: not any(back.get(field) for field in ("checked", "completed_at", "is_completed")),
+        )
         return {"task_id": task_id, "verified": True}
     text = _text(given.get("content"), COMMENT_MAX)  # todoist_comment_add
     made = _http(token, "POST", "/comments", {"task_id": task_id, "content": text}, opener=opener)

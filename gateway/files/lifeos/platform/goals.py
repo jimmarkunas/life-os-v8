@@ -102,7 +102,7 @@ def project_epics(jira, project):
         labels = e["fields"].get("labels") or []
         if not any(name.startswith("goals-") for name in labels):
             lanes = [name[5:].lower() for name in labels if name.startswith("lane-")]
-            done = ((e["fields"].get("status") or {}).get("statusCategory") or {}).get("key") == "done"
+            done = is_done(e["fields"].get("status"))
             out.append({"key": e["key"], "lane": lanes[0] if len(lanes) == 1 else None, "done": done})
     return out
 
@@ -127,7 +127,7 @@ def state(issue):
     kind = f.get("issuetype") or {}
     return {
         "parent": (f.get("parent") or {}).get("key"),
-        "done": ((f.get("status") or {}).get("statusCategory") or {}).get("key") == "done",
+        "done": is_done(f.get("status")),
         "resolution": (f.get("resolution") or {}).get("name"),
         "resolved": (f.get("resolutiondate") or "")[:10],
         "labels": f.get("labels") or [],
@@ -135,6 +135,10 @@ def state(issue):
         "task": not kind.get("subtask") and kind.get("name") != "Epic",
         "title": f.get("summary") or "",
     }
+
+
+def is_done(status):
+    return ((status or {}).get("statusCategory") or {}).get("key") == "done"
 
 
 def cancelled(s):

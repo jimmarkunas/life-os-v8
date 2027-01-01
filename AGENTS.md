@@ -24,6 +24,9 @@ Scope: LIFE OS is one system across all of Jim's GitHub repositories. Work in th
 - One agent owns a task, splits it and does the final merge. Each helper gets a sub-task, its own branch, its own folder (git worktree) and a named list of files. No two agents edit the same file at once.
 
 ## Merges and test deploys
+- Made-up data, fixtures and unit tests are not real-data proof.
+- No gateway or brain refresh goes live until that exact commit passes on real data.
+- Before release, the coordinator states what was not tested.
 - Every PR is reviewed by one agent that did not write it. The task's owner merges only when checks are green and the independent review has no open problems; Jim does not need to be asked.
 - Deploy to the test target, and roll back, with `deploy/v8-ship.sh` only. Its host goes in your folder's untracked `.v8/ship.env`, so the command starts with the script's name. It refuses a commit that is not on main or whose main checks are not green.
 - Install the Mac connector, after Jim's yes, with `~/.lifeos/bin/install-connector` only. An agent with full access copies the merged `connector/install-connector` from main to `~/.lifeos/bin/install-connector` after Jim's yes and allows exactly that path in Claude sandbox settings. If the connector is broken, `~/.lifeos/bin/install-connector --rollback` may be run at once without a new yes. It takes the newest main with green checks from GitHub. Never point a permission at the copy in this repository: every agent can change that one.

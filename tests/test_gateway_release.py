@@ -24,6 +24,9 @@ class Release(unittest.TestCase):
         self.tree = {"brain/server.py": b"brain", "gateway/files/lifeos/two.py": b"new two", "gateway/base.txt": self.text.encode()}
         self.web = {"lifeos/one.py": b"one", "deploy/buzz-mcp/run": b"run"}
         self.enterContext(mock.patch.object(r, "git", self.git))
+        self.guard_patch = mock.patch.object(r, "guard_commit")
+        self.guard_patch.start()
+        self.addCleanup(self.guard_patch.stop)
 
     def git(self, verb, *args):
         return "\n".join(n for n in self.tree if n != "gateway/base.txt").encode() if verb == "ls-tree" else self.tree[args[0].split(":")[1]]
@@ -118,3 +121,59 @@ class Release(unittest.TestCase):
         _, files = r.base((r.ROOT / "gateway/base.txt").read_text())
         self.assertIn("lifeos/buzz/mcp.py", files)
         self.assertFalse([p for p in files if p.startswith("vendor/brain/")])
+
+    def test_real_data_record_is_exact_commit_all_pass_and_has_all_real_reads(self):
+        runner = hashlib.sha256(b"runner-account").hexdigest()
+        author = "synthetic-author-id"
+        record = {"schema": 1, "commit": OLD, "runner_sha256": runner, "source_reads": {"index": "READ", "graph": "READ", "memories": "READ"},
+                  "questions": [{"number": 1, "result": "PASS"}, {"number": 2, "result": "PASS"}], "finished_at": "2026-12-31T23:59:59Z"}
+        self.assertTrue(r.valid_real_data_record(OLD, author, record))
+        variants = []
+        variants.append({**record, "commit": "b" * 40})
+        variants.append({**record, "runner_sha256": hashlib.sha256(author.encode()).hexdigest()})
+        variants.append({**record, "source_reads": {**record["source_reads"], "graph": "NOT_READ"}})
+        variants.append({**record, "questions": [{"number": 1, "result": "PASS"}, {"number": 2, "result": "FAIL"}]})
+        variants.append({**record, "questions": [{"number": 1, "result": "PASS"}, {"number": 3, "result": "PASS"}]})
+        variants.append({**record, "question_text": "must not be recorded"})
+        variants.append({**record, "schema": True})
+        variants.append({**record, "finished_at": "2026-13-31T23:59:59Z"})
+        self.assertTrue(all(not r.valid_real_data_record(OLD, author, bad) for bad in variants))
+
+    def test_guard_requires_record_for_brain_and_gateway_changes_but_not_grants_only(self):
+        self.guard_patch.stop()
+        with mock.patch.object(r, "protected_paths", return_value=["brain/server.py"]), mock.patch.object(r, "require_real_data", side_effect=SystemExit("real_data_record_missing")) as need:
+            with self.assertRaisesRegex(SystemExit, "real_data_record_missing"):
+                r.guard_commit(OLD)
+            need.assert_called_once_with(OLD)
+        with mock.patch.object(r, "protected_paths", return_value=[]), mock.patch.object(r, "require_real_data") as need:
+            r.guard_commit(OLD)
+            need.assert_not_called()
+
+    def test_rollback_is_only_the_ancestor_direction(self):
+        with mock.patch.object(r.subprocess, "run", return_value=None) as run:
+            self.assertTrue(r.rollback_from("new", "old"))
+            args = run.call_args.args[0]
+            self.assertEqual(args[-4:], ["merge-base", "--is-ancestor", "old", "new"])
+
+    def test_release_entrypoints_call_the_gate(self):
+        import ast
+        source = (r.ROOT / "gateway/release.py").read_text()
+        tree = ast.parse(source)
+        calls = {}
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name in {"release", "build", "brain", "activate"}:
+                calls[node.name] = any(isinstance(item, ast.Call) and isinstance(item.func, ast.Name) and item.func.id == "guard_commit" for item in ast.walk(node))
+        self.assertEqual(calls, {"release": True, "build": True, "brain": True, "activate": True})
+
+    def test_activation_refuses_before_switch_when_the_gate_fails(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        old, target = folder / OLD, folder / ("b" * 40)
+        old.mkdir()
+        target.mkdir()
+        link = folder / "current"
+        link.symlink_to(old)
+        with mock.patch.object(r, "guard_commit", side_effect=SystemExit("real_data_record_missing")), mock.patch.object(r.subprocess, "run") as run:
+            with self.assertRaisesRegex(SystemExit, "real_data_record_missing"):
+                r.activate("b" * 40, target, link)
+        self.assertEqual(link.resolve(), old.resolve())
+        run.assert_not_called()

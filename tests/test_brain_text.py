@@ -921,6 +921,11 @@ class Text(unittest.TestCase):
         got = text._turns(own, rest, 3)
         self.assertEqual([(p["ref"], p.get("owner_current", False)) for p in got[:3]], [("a", True), ("a", False), ("memory:q", False)])
         self.assertEqual(got[-1]["basis"], "superseded")
+        # the record moves before what is older first; the near memory then still takes its place among the first three
+        old = {"older_than": {"ref": "r", "date": "2027-01-01"}}
+        own = [row("d1", 0.9, **old), row("x", 0.6), row("y", 0.55)]
+        rest = [row("r", 0.5, owner_current=True), row("memory:q", 0.52, "memory")]
+        self.assertEqual([p["ref"] for p in text._turns(own, rest, 3)][:3], ["r", "d1", "memory:q"])
 
     def test_the_nearest_memory_is_found_wherever_the_store_put_it(self):
         texts = [f"Plain filler {n}" for n in range(7)] + ["zinc marmot lantern"]
@@ -1031,10 +1036,10 @@ class Text(unittest.TestCase):
     def test_ot03_indexed_replacement_text_keeps_old_value_as_superseded(self):
         from types import SimpleNamespace
 
-        record = {"id": "Personal/Goal:SYN-135", "ws": "Personal", "kind": "Goal", "key": "SYN-135", "name": "Launch plan",
-                  "source": "jira:jfm", "source_version": "2026-12-30", "status": "Active"}
+        record = {"id": "Personal/Goal:SYN-135", "ws": "Personal", "kind": "Task", "key": "SYN-135", "name": "Launch plan",
+                  "source": "jira:jfm", "source_version": "2026-12-30", "status": "To Do"}
         old = text._passage(f"notion:{GUIDE}", "notion", "Personal", "Decision", "History",
-                            ("SYN-135 Launch plan used 2026-10-10", False), "2026-12-21", 0.7)
+                            ("SYN-135 Launch plan due: 2026-10-10", False), "2026-12-21", 0.7)
         with text._own(self.host) as db:
             text._put(self.host, db, "jira:jfm", "Personal", "jira:SYN-135", "Launch plan", "2026-12-30",
                       [("", "SYN-135 Replaces: 2026-10-10 with the current plan")])
@@ -1084,12 +1089,14 @@ class Text(unittest.TestCase):
                                               **({"due": due} if due else {})} for kind, key, name, status, due in rows}
         table = {
             # "B": superseded. "A": only older than the record. "": no record is tied to it.
-            "B": ["SYN-7 | due: 2027-05-25", "Kite trip (move Tuesday May 25 2027: SYN-7)", "SYN-7 is due May 25, 2027",
-                  "SYN-7 deadline 5/25/2027", "SYN-7 is To Do", "SYN-7: Done.", "Status of SYN-7: To Do",
+            "B": ["SYN-7 | due: 2027-05-25", "SYN-7 is due May 25, 2027", "SYN-7 deadline is 5/25/2027",
+                  "SYN-7 due date: Tuesday May 25 2027", "SYN-7 is To Do", "SYN-7: Done.", "Status of SYN-7: To Do",
                   "SYN-7 due Nov 1-7 2027"],
             "A": ["SYN-7 done", "SYN-7 was finished on June 3, 2027", "When SYN-7 is done we celebrate", "SYN-7 is not Done",
                   "SYN-7 is possibly Done", "SYN-7: status Done?", "SYN-7 starts May 25, 2027", "SYN-7 moved May 25, 2027",
                   "SYN-7 meeting on May 25, 2027", "SYN-7 due May 25", "SYN-7 due May 25 (2027)", "SYN-7 due Nov 1-9 2027",
+                  "SYN-7 on 2027-05-25", "SYN-7 has 2027-05-25", "SYN-7 kickoff 2027-05-25", "SYN-7 deadline 5/25/2027",
+                  "Kite trip (move Tuesday May 25 2027: SYN-7)",
                   "SYN-7 created 2027-12-01, due Jan 7", "SYN-7 | Due: Jan 7 (planning 2027)", "G-1 Done right is the motto",
                   "SYN-7 kite plan\nVenue booking\nStatus: Done", "SYN-7 due May 25, 2027; SYN-8 due Oct 1, 2027",
                   "Kite trip and Kite repair SYN-7 due May 25, 2027", "SYN-7 and SYN-70 due May 25, 2027"],
@@ -1116,6 +1123,20 @@ class Text(unittest.TestCase):
         self.assertEqual(mixed["older_than"], {"ref": "jira:SYN-7", "date": "2027-12-30"})
         self.assertIn("status: In Progress", current[0]["text"])
         self.assertEqual([p["ref"] for p in text._turns([mixed], current, 2)], ["jira:SYN-7", f"notion:{MAP}"])
+
+    def test_the_owners_saying_it_replaces_a_date_marks_no_line_that_only_holds_that_date(self):
+        from types import SimpleNamespace
+
+        record = {"id": "Personal/Task:SYN-7", "ws": "Personal", "kind": "Task", "key": "SYN-7", "name": "Kite trip",
+                  "source": "jira:synthetic", "source_version": "2027-12-30", "due": "2027-11-08", "status": "In Progress"}
+        with text._own(self.host) as db:
+            text._put(self.host, db, "jira:synthetic", "Personal", "jira:SYN-7", "Kite trip", "2027-12-30",
+                      [("", "SYN-7 Replaces: 2027-05-25 with the current plan")])
+        passage = text._passage(f"notion:{GUIDE}", "notion", "Personal", "Note", "", ("SYN-7 kickoff 2027-05-25", False),
+                                "2027-12-21", 0.8)
+        with mock.patch.object(text.graph, "_graph", return_value=SimpleNamespace(records={record["id"]: record})):
+            text._truth(self.host, "pat", [passage], {"Personal"}, time.monotonic() + 1)
+        self.assertEqual((passage["basis"], passage["record_claims"], "older_than" in passage), ("unverified", [], True))
 
     def test_one_long_passage_keeps_each_records_history_separate(self):
         from types import SimpleNamespace

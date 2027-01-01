@@ -1057,16 +1057,18 @@ def _turns(own, rest, n):
         (further if document in seen else first).append(p)
         seen.add(document)
     every = first + further
-    shown = every[:n]
-    best = max((p for p in every if p["source"] == "memory"), key=lambda p: p["score"], default=None)
-    if best and len(shown) > 1 and best not in shown and best["score"] >= min(p["score"] for p in shown):
-        every.remove(best)
-        every.insert(n - 1, best)
     for record in [p for p in every if p.get("owner_current")]:  # the record stands before what is older than it
         older = next((i for i, p in enumerate(every) if p.get("older_than", {}).get("ref") == record["ref"]), len(every))
         if older < every.index(record):
             every.remove(record)
             every.insert(older, record)
+    shown = every[:n]
+    best = max((p for p in every if p["source"] == "memory"), key=lambda p: p["score"], default=None)
+    if best and len(shown) > 1 and best not in shown and best["score"] >= min(p["score"] for p in shown):
+        every.remove(best)
+        if every[n - 1].get("owner_current") and best.get("older_than", {}).get("ref") == every[n - 1]["ref"]:
+            every.insert(n - 2, every.pop(n - 1))
+        every.insert(n - 1, best)
     return every + history
 
 
@@ -1306,8 +1308,9 @@ def _matches_record(passage, record):
 
 def _line_values(line, record, others=()):
     """-> {field: value} that one line states of this record and of no other, when it says nothing else: beside the record's
-    key and name, one date and one status, only the words listed here may stand. Any other word may change the meaning,
-    and the line is then not read."""
+    key and name, one date and one status, only the words listed here may stand. A date is a field's only when the line
+    names it: "due:", "deadline is", or "due" right before it. Any other word may change the meaning, and the line is then
+    not read."""
     if "?" in line or not _on(record, line):
         return {}
     tokens, ref = _tokens(record), _record_ref(record)
@@ -1316,19 +1319,23 @@ def _line_values(line, record, others=()):
     rest = re.sub(_name_pattern(record), " ", line) if _name_pattern(record) else line
     for token in sorted(tokens, key=len, reverse=True):
         rest = re.sub(_word(token), " ", rest)
+    rest = _WEEKDAY.sub(" ", rest)
     kind, fields, values = record.get("kind"), [f.removesuffix("[]") for f in FIELDS.get(record.get("kind"), ())], {}
     date_field, dates = next((f for f in fields if f in _DATE_FIELDS), None), list(_dates(rest))
     if date_field and len(dates) == 1:
         start, end, first, last = dates[0]
-        values[date_field], rest = _span(first, last), f"{rest[:start]} {rest[end:]}"
+        label = r"due(?:\s+date)?|deadline" if date_field == "due" else date_field.replace("_", r"\s+")
+        bare = "due" if date_field == "due" else label
+        if named := re.search(rf"(?i)(?<![\w-])(?:(?:{label})\s*(?::|\bis\b)|{bare})\s*$", rest[:start]):
+            values[date_field], rest = _span(first, last), f"{rest[:named.start()]} {rest[end:]}"
     vocabulary = sorted({*_STATUS_VALUES.get(kind, ()), str(record.get("status") or "")} - {""}, key=len, reverse=True)
     if "status" in fields and vocabulary:
         found = list(re.finditer(rf"(?i)(?<![\w-])(?:{'|'.join(map(re.escape, vocabulary))})(?![\w-])", rest))
         if len(found) == 1 and (re.search(r"(?i)\bstatus\b", rest) or any(  # or: key, "is" or a colon, value, end of clause
                 re.search(rf"{_word(token)}\s*(?::|\bis\b)\s*(?i:{re.escape(found[0][0])})\s*(?=$|[.;,|)!])", line) for token in tokens)):
             values["status"], rest = found[0][0], f"{rest[:found[0].start()]} {rest[found[0].end():]}"
-    allowed = {"is", "has", "on", "status", "of", str(kind).casefold(), str(date_field), *(("deadline", "move") if date_field == "due" else ())}
-    if any(word.casefold() not in allowed for word in re.findall(r"\w+", _WEEKDAY.sub(" ", rest))):
+    allowed = {"is", "has", "status", "of", str(kind).casefold()}
+    if any(word.casefold() not in allowed for word in re.findall(r"\w+", rest)):
         return {}
     return values
 
@@ -1447,9 +1454,9 @@ def _truth(host, caller, passages, allowed, until, records=None):
                          if passage_day < owner_day and record.get(field) not in (None, "") and not _same_value(field, value, record[field])}
                 alone = not any(_record_ref(o) != owner_ref and _on(o, line) for o in matched[id(p)])
                 dates = [_span(a, b) for _, _, a, b in _dates(line)]
-                for field, value in [*vals.items(), *([("text", dates[0])] if len(dates) == 1 and alone else ())]:
+                for field, value in vals.items():
                     when = next((day for old, day in stated if old == value.casefold() and day > passage_day), None)
-                    if when and (field != "text" or value not in (v for v, _ in marks.values())):
+                    if when:
                         marks.setdefault(field, (value, {"ref": owner_ref, "date": when}))
                 for field, (value, replacement) in marks.items():
                     resolved[id(p)].append({"record": title, "record_ref": owner_ref, "kind": record.get("kind"), "field": field,

@@ -22,8 +22,8 @@ import subprocess
 import sys
 import time
 
-GRANS = "/home/grans/bin/grans"
-DB = "/home/grans/.local/share/grans/grans.db"
+GRANS = os.environ.get("GRANS_BIN", os.path.expanduser("~/bin/grans"))
+DB = os.environ.get("GRANS_DB", os.path.expanduser("~/.local/share/grans/grans.db"))
 CONTRACT_DIR = "/opt/lifeos-gran"
 MAX_FRAME = 4096
 MAX_SHOW = 25_000_000

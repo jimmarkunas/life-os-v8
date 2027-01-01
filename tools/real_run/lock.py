@@ -1,7 +1,7 @@
 """The real-data lock: the one step on Oracle that switches the gateway or the refresh to another release folder. Run as root.
 
   lock.py check <folder that runs> <new folder> [gateway|refresh]   # only says what `switch` would decide
-  lock.py staged   # the release folder that waits for its run, or nothing; run.sh asks it inside UNIT
+  lock.py staged   # the oldest release folder that waits for a run, or nothing; run.sh asks it inside UNIT until none is left
   lock.py verdict <folder>   # PASS, FAIL or NONE: what VERDICTS says of exactly this folder; anyone may ask, it changes nothing
   lock.py switch gateway|refresh <new folder>   # the whole step: decide, arm the way back, switch, restart, look at the health, undo when it is bad
   lock.py confirm <new folder>                  # the last step of a gateway release: still healthy, Hermes too, so the armed way back is called off
@@ -46,6 +46,7 @@ LEAST, FRESH = 8, timedelta(hours=24)  # questions; the age of a run that still 
 TURN = Path("/run/lock/lifeos-buzz-release.lock")  # the one that V7's release steps take too
 GATEWAY, HERMES = "lifeos-buzz-mcp", ("hermes-eval-backend", "hermes-eval-buzz")
 UNIT = "lifeos-real-run.service"  # deploy/ of life-os-v8
+TRIES = 2  # runs on one folder within FRESH: a FAIL is tried once more, not forever
 UNTIL = date(2027, 3, 31)  # Jim: "Yes real-data runs", Jan 1 2027 (LOS8-59); after this day the server starts none
 
 
@@ -369,18 +370,24 @@ def in_unit():
 
 
 def staged():
-    """Print the newest release folder when it waits for its run: not the live one, and the server has begun none on exactly it. Nothing else is
-    printed, so nothing starts."""
-    releases = LINKS["gateway"].parent / "releases"
-    found = [path for path in releases.iterdir() if re.fullmatch(r"[0-9a-f]{40}", path.name) and path.is_dir() and not path.is_symlink()]
-    if not found or now_utc().date() > UNTIL:
+    """Print the oldest release folder that waits for a run: staged since the live one was, without a PASS that still counts, and with fewer than TRIES
+    runs begun on it within FRESH. Nothing else is printed, so nothing starts."""
+    live = LINKS["gateway"].resolve()
+    found = [path for path in live.parent.iterdir() if re.fullmatch(r"[0-9a-f]{40}", path.name) and path.is_dir() and not path.is_symlink()]
+    waiting = sorted((path for path in found if path != live and path.stat().st_ctime_ns >= live.stat().st_ctime_ns), key=lambda path: path.stat().st_ctime_ns)
+    if not waiting or now_utc().date() > UNTIL:  # the move into releases/ sets that time, so the releases before the live one are left alone
         return
-    newest = max(found, key=lambda path: path.stat().st_ctime_ns)  # the move into releases/ sets it
-    if newest.resolve() == LINKS["gateway"].resolve():
-        return
-    want = whole(files(newest))
-    if not any(one.get("by") == UNIT and one["folder"] == want and one["lock"] == own() for one in history()):
-        print(newest)
+    past, agreed = history(), hashlib.sha256(roots(HOME / "questions.json").read_bytes()).hexdigest()
+    for path in waiting:
+        try:
+            want = whole(files(path))
+        except SystemExit:  # a folder that is no release holds up no other one
+            continue
+        runs = [one for one in past if one.get("by") == UNIT and one["folder"] == want and one["lock"] == own()]
+        recent = sum(now_utc() - datetime.fromisoformat(one["began"]) <= FRESH for one in runs)
+        if recent < TRIES and (not runs or unproven(runs[-1], agreed)):
+            print(path)
+            return
 
 
 def prepare(run, code):

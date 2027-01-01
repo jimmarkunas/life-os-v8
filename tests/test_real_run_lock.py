@@ -167,23 +167,33 @@ class Lock(unittest.TestCase):
         (self.home / "runs.jsonl").write_text((self.home / "runs.jsonl").read_text().replace('"by": "lifeos-real-run.service"', '"by": "a chat"'))
         self.refused("the server itself did not start", self.switch, new)
 
-    def test_the_server_runs_only_the_folder_that_was_just_staged_and_only_once(self):
+    def test_the_server_runs_every_staged_folder_oldest_first_and_again_after_a_fail_or_an_old_pass(self):
         def waits():
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 lock.staged()
-            return Path(out.getvalue().strip()).name
+            return Path(out.getvalue().strip()).name[:1]
+
+        def staged(letter):
+            threading.Event().wait(0.05)  # the file system's clock is coarse, and the order of the moves counts
+            return self.release("gateway", letter * 40, **{"vendor/brain/text.py": f"A = '{letter}'"})
         self.assertEqual(waits(), "")  # no release of a commit is there
-        new = self.release("gateway", "a" * 40, **{"vendor/brain/text.py": "A = 2"})
-        self.assertEqual(waits(), "a" * 40)
+        first, second = staged("a"), staged("b")
+        self.assertEqual(waits(), "a")
         with mock.patch.object(lock, "UNTIL", lock.date(2000, 1, 1)):  # Jim's yes has an end
             self.assertEqual(waits(), "")
-        self.real_run(new, text="grey")
-        self.assertEqual(waits(), "")  # a failed run is not repeated by itself
-        (new / "lifeos/buzz/mail.py").write_text("C = 9")
-        self.assertEqual(waits(), "a" * 40)
-        self.links["gateway"].unlink()
-        self.links["gateway"].symlink_to(Path("releases") / ("a" * 40))
+        self.real_run(first, text="grey")
+        self.assertEqual(waits(), "a")  # a FAIL is tried once more
+        self.real_run(first, text="grey")
+        self.assertEqual(waits(), "b")  # and not forever; the other folder is not forgotten
+        self.real_run(second)
         self.assertEqual(waits(), "")
+        with mock.patch.object(lock, "now_utc", lambda later=lock.now_utc() + timedelta(hours=25): later):
+            self.assertEqual(waits(), "a")  # a day later the FAIL and the PASS count no more
+            self.real_run(first)
+            self.assertEqual(waits(), "b")
+        self.links["gateway"].unlink()
+        self.links["gateway"].symlink_to(Path("releases") / second.name)
+        self.assertEqual(waits(), "")  # what was staged before the live one is left alone
 
     def test_a_run_refuses_a_bad_set(self):
         for wrong, why in (({"page": "notion:b"}, "TGP"), ({"page": "notion:v7tgp"}, "TGP"), ({"page": "notion:c"}, "not in the index"), ({"expect": []}, "expected word"),

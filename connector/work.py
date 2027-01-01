@@ -5,6 +5,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import time
 from contextlib import nullcontext
 from pathlib import Path
@@ -19,7 +20,7 @@ GIVEN = re.compile(r"\(task (" + store.TASK.pattern + r"), ")
 CLAIM = re.compile(r"\s*you are (app-cc[12])\.?\s*", re.IGNORECASE)  # the whole message: a task, or another chat's message, has more around it
 REPLY_TO = re.compile(r"^Reply to: (" + store.NAME.pattern + r")[ .]*$", re.IGNORECASE | re.MULTILINE)
 MARK = re.compile(r"\*{0,2}\[done\b ?([^\]\n]*)\]\*{0,2}")
-ROUND = 30  # looks of a waiting chat between two rounds that expire tasks
+ROUND = 30  # looks, a second each, of a waiting chat between two rounds that expire tasks; and seconds between two looks at the delivery line, for all chats together
 TAKE_BY = 600  # seconds a chat has to take a task; later it is refused, so a chat opened again tomorrow never runs an old one
 TWICE = 3  # seconds in which a second hook for the same prompt is the same delivery
 DONE_BY = 7200  # seconds a taken task holds its chat and ticket
@@ -143,7 +144,9 @@ def wording(task):
                 "If nothing is left to do, say so and stop.")
     built = ("If you built a pull request for this ticket in this task and it is ready for review, put on a line of its own, before the closing mark: "
              "[built NUMBER REVISION], with the first 12 characters of its newest commit. Its review then starts by itself. Never for another agent's work.\n"
-             if task["ticket"].startswith(store.DELIVERED) and (task.get("flow") or {}).get("stage", "fix") == "fix" else "")
+             if task["ticket"].startswith(store.DELIVERED) and (task.get("flow") or {}).get("stage", "fix") in ("build", "fix") else "")
+    if built and task.get("flow"):
+        built += "If you cannot build it, put instead on a line of its own [blocked REASON]: what is missing, in one line without private data; it goes to Buzz.\n"
     return (f"(task {task['task']}, {task['ticket']}) {task['text']}\n\n{built}"
             f"When you finish, or stop for any reason, end your last message with [done {task['task']}].")
 
@@ -258,7 +261,7 @@ def send_back(task, said):
     chat = naming.chat_of(task.get("reply_session", ""))  # that very chat, whatever its name is now: a name can pass to another chat
     if not naming.live(chat):
         return  # the answer stays readable with `reply`
-    suffix = f"{task['state']}-{task.get('turns', 0)}" if task["state"] == "taken" else task["state"]
+    suffix = f"{task['state']}-{task.get('turns', 0)}" if task["state"] == "taken" or task.get("corrected") else task["state"]
     record = {"task": f"{task['task'][:80]}-{suffix}", "ticket": task["ticket"], "name": chat["name"], "session": chat["session"],
               "text": said[:store.TEXT_MAX], "sent": time.time(), "state": "sent", "take_by": DONE_BY, "answer_to": task["task"]}
     with store.locked():  # the same event may run two hooks at once
@@ -291,7 +294,7 @@ def send(name, task, ticket, text, flow=None):
                 return f"refused ticket_owned {other['name']} {other['task']}", 5
         record = {"task": task, "ticket": ticket, "name": name, "session": chat["session"] if opened else "", "text": text,
                   "sent": time.time(), "state": "sent", "reply_to": asked_by, "reply_session": naming.window(asked_by).get("session", "") if asked_by else "",
-                  **({"flow": flow} if flow else {})}
+                  **({"flow": flow, "flow_due": flow["stage"] == "build"} if flow else {})}  # no earlier task waits for a build, so the line watches it itself
         store.write(task_path(task), record)
         for old in store.task_files():
             if time.time() - old.stat().st_mtime > store.KEEP:
@@ -302,6 +305,30 @@ def send(name, task, ticket, text, flow=None):
                 task_path(task).unlink()  # nothing arrived: the same id may be sent again
         return f"refused not_delivered {name}", 7
     return f"sent {name} {task}", 0
+
+
+def ask_again(task, text, flow):
+    """Give an ended task back to the very chat that had it, under its own id, so what waits for it goes on waiting. -> as `send`."""
+    path = task_path(task["task"])
+    with store.locked():
+        now = store.read(path)
+        chat = naming.chat_of(now.get("session", ""))
+        opened = naming.live(chat)
+        if not opened and not startable(now["name"]):
+            return f"refused not_open {now['name']}", 3
+        for other in open_tasks(lock=False):
+            if other["name"] == now["name"] or other["ticket"] == now["ticket"]:
+                return f"refused busy {other['name']} {other['task']}", 4
+        ended = ("answer", "taken", "stopped_at", "asked_continue", "again", "stuck", "posted", "flow_note", "flow_next")
+        record = {**{key: kept for key, kept in now.items() if key not in ended}, "state": "sent", "sent": time.time(), "text": text[:store.TEXT_MAX], "flow": flow,
+                  "flow_due": True, "corrected": now.get("corrected", 0) + 1, "first_taken": now.get("first_taken", now.get("taken", now["sent"]))}
+        store.write(path, record)
+    if not (deliver(chat, record) if opened else start(record)):
+        with store.locked():
+            if store.read(path).get("state") == "sent":
+                store.write(path, now)
+        return f"refused not_delivered {now['name']}", 7
+    return f"sent {now['name']} {now['task']}", 0
 
 
 def take(task, session):
@@ -527,6 +554,22 @@ def trail(task):
     return "\n" + said if said else ""
 
 
+def recheck():
+    """Look at the delivery line again when no chat did in the last ROUND seconds, in a program of its own that ends by itself."""
+    held = store.locked(wait=False)
+    if not held:
+        return  # somebody works right now: never hold up a waiting chat for this
+    with held:
+        if time.time() - store.read(store.STATE / "rechecked.json").get("at", 0) < ROUND:
+            return
+        store.write(store.STATE / "rechecked.json", {"at": time.time()})
+    try:
+        subprocess.Popen([sys.executable, "-I", os.path.abspath(sys.argv[0]), "advance"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass  # the next round tries again
+
+
 def wait(event, pause=1):
     """A Claude chat's background hook: one per chat. -> the task to wake it with, or None once the chat closed or lost its name (not when Jim gave the name away)."""
     if os.environ.get("ORCA_AGENT_SESSION_ID"):  # Orca hands its chats their tasks, and there this hook would hold up the first turn
@@ -545,6 +588,8 @@ def wait(event, pause=1):
             if task.get("session") == session and task.get("state") == "sent" and is_open(task) and take(task["task"], session):
                 return wording(task)
         looks += 1
+        if looks % ROUND == 1:  # the first look too: a chat that opens after a restart picks up what waits
+            recheck()
         if looks % ROUND == 0:
             all_tasks()
         time.sleep(pause)

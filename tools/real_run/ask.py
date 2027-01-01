@@ -4,8 +4,10 @@ stdout gets only ids, times, statuses, counts and pass/fail, never text from an 
 import json
 import os
 import re
+import sqlite3
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 
 CALLER = "claude"
@@ -44,12 +46,61 @@ def one(call, q):
         if q.get(key):
             held = sum((word.casefold() in text.casefold()) for word in q[key])
             line[key] = f"{held}/{len(q[key])} " + ("PASS" if held == (len(q[key]) if want else 0) else "FAIL")
+    if q.get("find") and isinstance(rows, list):  # the place of one named ref among the results; 0 when it is not there
+        line["at"] = next((n for n, r in enumerate(rows, 1) if (r.get("ref") or r.get("id")) == q["find"]), 0)
     if any(str(line.get(key, "")).endswith("FAIL") for key in ("expect", "forbid")) and isinstance(rows, list):
         line["order"] = [[plain(r.get("ref") or r.get("id")), plain(r.get("basis")), plain((r.get("older_than") or {}).get("ref"))] for r in rows[:10]]
     return line, answer
 
 
-def ask(call, questions):
+def noted(result, note):
+    line, answer = result
+    return {**line, **note()}, answer
+
+
+def warm(server, seconds=240):
+    """Waits until the graph and the memory vectors are held, as the release itself marks it; else nothing is asked."""
+    started = time.monotonic()
+    if not server.STATE["warm"].wait(seconds):
+        raise SystemExit("not_warm")
+    return {"warm_s": round(time.monotonic() - started, 1), "index_pass_done": server.STATE.get("index") is not None}
+
+
+def stages(server, host):
+    """The stage times in ms of the last call, from the lookup log of this run's private folder."""
+    server._WAITING.join()
+    try:
+        last = json.loads((Path(host.state_dir()) / server.LOG).read_text().splitlines()[-1])
+    except (OSError, ValueError, IndexError):
+        return {}
+    return {"stages_ms": {re.sub(r"[^A-Za-z0-9 _-]", "_", k)[:40]: int(v) for k, v in last.get("stages", {}).items()}}
+
+
+def page(server, host, ref):
+    """Where the copy files one ref: its workspace, whether this run hides it, and how much of it is held. Counts only."""
+    text, ident = server.text, ref.partition(":")[2]
+    try:
+        space = text._where(host, ref)[0]
+    except Exception:  # noqa: BLE001  unknown to the index, or shut
+        space = "unknown"
+    held = {}
+    for key, path, query, value in (
+        ("sections", host.sections(), "SELECT count(*), count(vector) FROM passage WHERE page = ?", ident),
+        ("sections_naming_tgp", host.sections(), "SELECT count(*) FROM words w JOIN passage p ON p.id = w.rowid WHERE words MATCH 'tgp' AND p.page = ?", ident),
+        ("own_passages", os.path.join(host.state_dir(), "text.sqlite"), "SELECT count(*) FROM passage WHERE ref = ?", ref),
+    ):
+        try:
+            with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
+                found = db.execute(query, (value,)).fetchone()
+            held[key] = list(found) if key == "sections" else found[0]
+        except sqlite3.Error:
+            held[key] = "unread"
+    if held["sections_naming_tgp"] not in (0, "unread"):
+        space = "TGP"
+    return {"workspace": plain(space), "hidden": space in WITHHELD, **held}
+
+
+def ask(call, questions, note=lambda: {}):
     """-> (summary lines, full answers)."""
     for q in questions:
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,12}", str(q.get("id", ""))) or q.get("tool") not in TOOLS:
@@ -65,7 +116,7 @@ def ask(call, questions):
         t.start()
     for t in threads:
         t.join()
-    got = [("at_once", results[n]) for n in range(len(questions))] + [("alone", one(call, q)) for q in questions]
+    got = [("at_once", results[n]) for n in range(len(questions))] + [("alone", noted(one(call, q), note)) for q in questions]
     return [{"run": run, **line} for run, (line, _) in got], [{"run": run, "id": line["id"], "answer": a} for run, (line, a) in got]
 
 
@@ -87,7 +138,13 @@ def main(out):
     if not scope or WITHHELD & set(scope):
         raise SystemExit("scope_wrong")
     print(json.dumps({"caller": CALLER, "workspaces": scope}))
-    lines, answers = ask(lambda op, args: brain_host.run(op, args, state), json.loads((held / "questions").read_text()))
+    server, host = state["server"], state["host"]
+    print(json.dumps(warm(server)))
+    questions = json.loads((held / "questions").read_text())
+    lines, answers = ask(lambda op, args: brain_host.run(op, args, state), questions, lambda: stages(server, host))
+    for q in questions:
+        if q.get("find"):
+            print(json.dumps({"id": q["id"], "page": page(server, host, q["find"])}))
     with open(os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
         json.dump(answers, f, ensure_ascii=False)
     for line in lines:

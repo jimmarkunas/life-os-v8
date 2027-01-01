@@ -121,7 +121,10 @@ def feature_proven(key):
 
 def _listed(key, fields):
     """The Done when list of a ticket; for one with the label `feature`, none before its feature check has passed on the live release."""
-    if "feature" in [str(label).casefold() for label in fields.get("labels") or []] and not feature_proven(key):
+    labels = [str(label).casefold() for label in fields.get("labels") or []]
+    if "feature" not in labels and "no-feature" not in labels:  # code cannot tell a feature from the rest, so the ticket must say which it is
+        return {"count": 0, "sha256": None, "why": "no_feature_label"}
+    if "feature" in labels and not feature_proven(key):
         return {"count": 0, "sha256": None, "why": "no_feature_result"}
     return done_when(fields.get("description"))
 

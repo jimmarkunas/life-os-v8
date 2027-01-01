@@ -178,15 +178,17 @@ class Lock(unittest.TestCase):
         for name in ("HOME", "LINKS", "roots"):
             self.enterContext(mock.patch.object(feature.lock, name, getattr(lock, name)))
         self.enterContext(mock.patch.object(feature, "RESULTS", results))
-        asked = [{**SET[0], "id": str(n)} for n in range(39)] + [{**SET[0], "id": "39", "page": "memory"}]
-        (self.home / "features").mkdir()
+        asked = [{**SET[0], "id": str(n), "args": {"text": f"fact {n}"}, "expect": [f"blue{n}"]} for n in range(39)]
+        asked += [{**SET[0], "id": "39", "args": {"text": "fact 39"}, "expect": ["blue39"], "page": "memory"}]
+        (self.home / "features").mkdir(mode=0o700)
         (self.home / "features" / "LOS8-5.json").write_text(json.dumps(asked))
+        (self.home / "features" / "LOS8-5.json").chmod(0o600)
 
         def check(*wrong, writer="ORCA-CX4"):
-            good = {"status": "ok", "passages": [{"ref": "notion:a", "source": "memory", "basis": "confirmed", "text": "blue"}]}
+            good = lambda n: {"status": "ok", "passages": [{"ref": "notion:a", "source": "memory", "basis": "confirmed", "text": f"blue{n}"}]}
             feature.prepare(self.run, self.old, "LOS8-5", writer, "VSC-CX2")
             self.assertNotIn("blue", (self.run / "asked.json").read_text())
-            given = {str(n): good for n in range(40)} | {str(n): {"status": "ok", "passages": [{"ref": "notion:a", **one}]} for n, one in enumerate(wrong)}
+            given = {str(n): good(n) for n in range(40)} | {str(n): {"status": "ok", "passages": [{"ref": "notion:a", **one}]} for n, one in enumerate(wrong)}
             (self.run / "out" / "answers.json").write_text(json.dumps([{"id": n, "answer": one} for n, one in given.items()]))
             with contextlib.redirect_stdout(io.StringIO()):
                 feature.record(self.run, self.old)
@@ -195,18 +197,29 @@ class Lock(unittest.TestCase):
             return last["right"], last["wrongly_confirmed"]
         self.assertEqual(check(), (40, 0))
         memory = {"ref": "memory:q", "source": "memory", "text": "grey"}
-        for text, right in (("grey", False), ("blue", True)):  # blue stands on a page too, but the answer belongs to the memories
-            self.assertEqual(feature.right(asked[-1], {"status": "ok", "passages": [{"ref": "notion:a", "text": "blue"}, {**memory, "text": text}]}), right)
+        for text, right in (("grey", False), ("blue39", True)):  # blue39 stands on a page too, but the answer belongs to the memories
+            self.assertEqual(feature.right(asked[-1], {"status": "ok", "passages": [{"ref": "notion:a", "text": "blue39"}, {**memory, "text": text}]}), right)
         self.assertEqual(check({"text": "grey"}, {"text": "red", "basis": "confirmed"}, {"text": "red", "basis": "superseded"},
                                {"text": "red", "basis": "confirmed", "superseded_by": {"ref": "notion:b"}},
                                {"text": "grey", "basis": "confirmed", "conflicts": [{"value": "red"}]}), (35, 1))
         self.assertEqual(len(results.read_text().splitlines()), 2)  # the older record stays
-        self.assertFalse({"blue", "red", "question"} & set(results.read_text().replace('"', " ").split()))
+        self.assertFalse({"blue0", "red", "question"} & set(results.read_text().replace('"', " ").split()))
         self.assertEqual([oct(path.stat().st_mode & 0o777) for path in (results.parent, results)], ["0o755", "0o644"])
         (self.home / "features" / "LOS8-5.json").write_text(json.dumps([{key: q[key] for key in q if key != "forbid"} for q in asked]))
         self.assertEqual(check({"text": "grey", "basis": "confirmed"}, {"text": "grey"}), (38, 1))  # no forbidden word can tell: it counts
         self.assertEqual(len({json.loads(line)["set"] for line in results.read_text().splitlines()}), 2)
         self.refused("writer is no builder", check, writer="vsc cx2")
+        path = self.home / "features" / "LOS8-5.json"
+        kept = path.read_text()
+        for change, why in ((lambda: path.chmod(0o640), "may have seen"), (lambda: path.chmod(0o600), None)):
+            change()
+            if why:
+                self.refused(why, check)
+        path.write_text(json.dumps([*asked[:39], {**asked[0], "id": "39"}]))  # the same question twice
+        self.refused("not distinct facts", check)
+        path.write_text(json.dumps([*asked[:39], {**asked[1], "id": "39", "args": {"text": "other"}}]))  # the same words twice
+        self.refused("not distinct facts", check)
+        path.write_text(kept)
         self.refused("another release", feature.prepare, self.run, self.release("gateway", "new"), "LOS8-5", "ORCA-CX4", "VSC-CX2")
         self.links["gateway"].unlink()
         self.links["gateway"].symlink_to("releases/new")

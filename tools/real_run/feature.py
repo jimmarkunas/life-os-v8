@@ -32,15 +32,32 @@ def frozen(feature):
     return lock.roots(lock.HOME / "features" / f"{feature}.json").read_bytes()
 
 
+def hidden(feature):
+    """The set's file and its folder, when no one but root can read them: the builder must not have seen the questions."""
+    for path in (lock.HOME / "features", lock.HOME / "features" / f"{feature}.json"):
+        if os.lstat(lock.roots(path)).st_mode & 0o077:
+            lock.refuse(f"{path.name} can be read or entered by others than root, so the builder may have seen the questions")
+
+
+def distinct(asked):
+    """Forty different facts: no two questions ask the same thing, and no two look for the same expected words."""
+    said = [json.dumps([q["tool"], q["args"]], sort_keys=True, ensure_ascii=False).casefold() for q in asked]
+    found = [tuple(sorted({word.casefold().strip() for word in q["expect"]})) for q in asked]
+    if len(set(said)) != len(asked) or len(set(found)) != len(asked):
+        lock.refuse("two questions of the set ask the same thing or look for the same words, so they are not distinct facts")
+
+
 def prepare(run, code, feature, writer, *builders):
     """Before the run: look at the set, and give the run its questions without the answers."""
     if not re.fullmatch(r"LOS8-[0-9]{1,6}", feature):
         lock.refuse("name the feature by its LOS8 ticket")
     if lock.same(writer, builders):
         lock.refuse("name who wrote the set and who built the feature; the writer is no builder")
+    hidden(feature)
     text, code = frozen(feature), live(code)
     with lock.copies(run) as (index, sections):
         asked = lock.questions(text, index, sections, free=("memory",))
+    distinct(asked)
     lock.keep(f"{run}/record.json", {"feature": feature, "release": code.name, "folder": lock.whole(lock.files(code)), "set": lock.hashlib.sha256(text).hexdigest(),
                                      "writer": writer, "builders": builders})
     lock.keep(f"{run}/asked.json", [{**{key: q[key] for key in ("id", "tool", "args")}, "once": True} for q in asked])

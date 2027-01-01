@@ -274,7 +274,7 @@ class TicketRecord(unittest.TestCase):
         ticket, sent = load(), []
 
         def ask(*content, **more):
-            fields = {"status": {"name": "Agent Go"}, "description": {"type": "doc", "content": list(content)}}
+            fields = {"status": {"name": "Agent Go"}, "labels": ["no-feature"], "description": {"type": "doc", "content": list(content)}}
 
             def opener(request, timeout):
                 sent.append(request.full_url.partition("?fields=")[2])
@@ -302,11 +302,14 @@ class TicketRecord(unittest.TestCase):
             read = ticket.reader("https://jira.invalid", "a", "b", lambda *_, **__: io.BytesIO(json.dumps({"key": "LOS8-50", "fields": fields}).encode()))
             return ticket.run("jira_ticket", {"ticket": "LOS8-50", "done_when": "yes"}, {"read": read})["done_when"]
 
-        listed, none = ask(["other"]), {"count": 0, "sha256": None, "why": "no_feature_result"}
+        listed, none = ask(["no-feature"]), {"count": 0, "sha256": None, "why": "no_feature_result"}
         self.assertEqual(listed["count"], 2)
         self.assertEqual(ask(["feature"], good), listed)
         self.assertEqual(ask(["feature"], {**good, "right": 2}, good, {**good, "feature": "LOS8-51", "right": 2}), listed)  # the newest of this ticket
         self.assertEqual(ask(["Feature"]), none)
+        self.assertEqual(ask(["no-feature"]), listed)
+        for labels in ([], ["other"]):  # a ticket that says nothing about being a feature cannot slip the check
+            self.assertEqual(ask(labels, good), {"count": 0, "sha256": None, "why": "no_feature_label"})
         self.assertEqual(ask(["feature"], good, {**good, "right": 38}), none)
         for bad in ({"right": 38}, {"wrongly_confirmed": 1}, {"asked": 39}, {"asked": 80, "right": 77}, {"release": "another"}, {"builders": ["ORCA-CC1", "orca cx4"]},
                     {"builders": []}, {"writer": ""}, {"right": "39"}, {"right": 41}, {"wrongly_confirmed": None}, {"feature": "LOS8-5"}):

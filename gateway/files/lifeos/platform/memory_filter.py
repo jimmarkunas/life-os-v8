@@ -15,7 +15,7 @@ from lifeos.platform.gate import authorization_gate
 
 CATEGORIES = ("health", "finances", "identity", "credentials", "others")
 MODEL = "claude-haiku-5-5"
-METER = "http://172.28.0.1:8081"
+METER_UNIT = "/etc/systemd/system/lifeos-honcho-meter.service"  # the server file that says where its meter listens
 MAX_TOKENS = 64
 TEXT_CAP = 2000
 SYSTEM = (
@@ -126,8 +126,25 @@ def patterns(text):
     return None
 
 
-def second_look(text, opener=urllib.request.urlopen, base=METER):
+def meter_base(unit=METER_UNIT):
+    """-> the meter's address from METER_BIND and METER_PORT: of the environment, else of the meter's own unit file.
+    FilterUnavailable when neither names both; no address is written here."""
+    names = ("METER_BIND", "METER_PORT")
+    try:
+        with open(unit) as file:
+            lines = "".join(line for line in file if line.startswith("Environment="))
+    except OSError:
+        lines = ""
+    said = dict(re.findall(r'\b(METER_BIND|METER_PORT)=([^\s"\']+)', lines))
+    said.update({name: os.environ[name] for name in names if os.environ.get(name)})
+    if not all(said.get(name) for name in names):
+        raise FilterUnavailable()
+    return f"http://{said['METER_BIND']}:{said['METER_PORT']}"
+
+
+def second_look(text, opener=urllib.request.urlopen, base=None):
     """-> None when the model says ok, else a category word."""
+    base = base or meter_base()
     body = {
         "model": MODEL,
         "max_tokens": MAX_TOKENS,

@@ -1780,7 +1780,8 @@ def _truth(host, caller, passages, allowed, until, records=None, question=""):
         records = list(records)
     sought, matched, keyed = {}, {}, set()  # sought: by workspace; keyed: (passage, record) tied by more than a title
     for record in records:
-        sought.setdefault(record.get("ws"), []).append((record, _sought(record)))
+        if record.get("kind") in OWNERS:  # a Page, Company, Evidence or other kind that no source owns has no owner that could be unread
+            sought.setdefault(record.get("ws"), []).append((record, _sought(record)))
     for p in candidates:
         seen, matched[id(p)] = _face(p), []
         for record, what in sought.get(p.get("ws"), ()):

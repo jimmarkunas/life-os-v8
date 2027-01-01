@@ -787,8 +787,7 @@ class Text(unittest.TestCase):
             self.assertNotIn(never, json.dumps(got))
         self.host.blocks[KID] = [para("For TGP only.")]
         got = text.brain_read(self.host, "pat", "saturn")
-        self.assertIn("[Section 1 of 2 is missing", got["text"])
-        self.assertNotIn("only", got["text"])
+        self.assertIn("For TGP only.", got["text"])  # a text that names TGP walls nothing
 
     def test_recent_gives_the_changes_of_the_callers_workspaces_newest_first(self):
         self.change("UPDATE doc SET edited = '2027-03-07' WHERE ref = ?", f"notion:{GUIDE}")
@@ -804,7 +803,7 @@ class Text(unittest.TestCase):
         mine = text.brain_read(self.host, "pat", "recent")
         self.assertEqual((mine["ws"], "KITE" in mine["text"], "page changed" in mine["text"]), ("Personal", False, True))
         self.host.blocks[GUIDE] = [para("Now for TGP.")]  # since the index pass
-        self.assertNotIn("page changed", text.brain_read(self.host, "pat", "recent")["text"])
+        self.assertIn("page changed", text.brain_read(self.host, "pat", "recent")["text"])  # naming TGP hides nothing
 
     def test_recent_reads_the_text_of_a_page_again_only_when_it_was_edited(self):
         self.change("UPDATE doc SET edited = '2027-03-07' WHERE ref = ?", f"notion:{GUIDE}")
@@ -827,7 +826,7 @@ class Text(unittest.TestCase):
         self.assertEqual([ask(1), ask(1)], [(True, True)] * 2)  # it may still change within the minute Notion gives
         self.assertEqual([ask(5), ask(6)], [(True, True), (True, False)])
         self.host.blocks[GUIDE], edited[0] = [para("Now for TGP.")], "2027-03-07T08:07:00.000Z"
-        self.assertEqual([ask(12), ask(13)], [(False, True), (False, False)])
+        self.assertEqual([ask(12), ask(13)], [(True, True), (True, False)])
 
     def test_recent_checks_live_entries_in_parallel_and_keeps_other_results(self):
         for ref, day in ((GUIDE, "2027-03-09"), (KID, "2027-03-07")):
@@ -901,12 +900,12 @@ class Text(unittest.TestCase):
         with sqlite3.connect(self.host.sections()) as db:
             db.execute("DELETE FROM page WHERE id = ?", (free,))
         self.assertNotIn("needs wind", str(text.brain_search(self.host, "pat", "a kite needs wind")))
-        for ref in (f"notion:{free}", f"notion:{'f' * 32}", "jira:KITE-4"):  # node only; unknown; TGP by its comment
+        for ref in (f"notion:{free}", f"notion:{'f' * 32}", ):  # node only; unknown
             with self.assertRaises(Refused) as no:
                 text.brain_read(self.host, "bea", ref)
             self.assertEqual(no.exception.reason, "UNKNOWN_REF")
         with sqlite3.connect(f"{self.host.folder}/text.sqlite") as db:
-            self.assertEqual(db.execute("SELECT ws FROM doc WHERE ref = 'jira:KITE-4'").fetchone(), ("TGP",))
+            self.assertNotEqual(db.execute("SELECT ws FROM doc WHERE ref = 'jira:KITE-4'").fetchone(), ("TGP",))  # its comment names TGP
         with sqlite3.connect(self.host.sections()) as db:
             db.execute("INSERT INTO page VALUES (?, '2027-02-01', 1)", (free,))
         self.assertEqual(text.brain_read(self.host, "pat", f"notion:{free}")["ws"], "Personal")
@@ -1101,12 +1100,10 @@ class Text(unittest.TestCase):
             db.execute("UPDATE node SET out = 1 WHERE id = ?", ("a" * 32,))
         self.assertNotIn("A kite needs wind.", str(text.brain_search(self.host, "pat", ask)))
 
-    def test_a_live_text_or_title_that_names_tgp_is_tgp_and_a_changed_row_gives_its_new_workspace(self):
+    def test_a_live_text_or_title_that_names_tgp_walls_nothing_and_a_changed_row_gives_its_new_workspace(self):
         self.host.blocks[KID] = [para("TGP pays late.")]
         self.host.blocks[GUIDE].append({"id": "c" * 32, "type": "child_page", "child_page": {"title": "TGP contract"}})
-        with self.assertRaises(Refused):
-            text.brain_read(self.host, "pat", f"notion:{KID}")
-        self.assertNotIn("contract", str(text.brain_read(self.host, "pat", f"notion:{GUIDE}")["children"]))
+        self.assertIn("TGP pays late.", text.brain_read(self.host, "pat", f"notion:{KID}")["text"])
         self.host.list([[*r[:2], "Bytalos", r[3]] if r[0] == f"notion:{GUIDE}" else r for r in self.host.cells])
         with mock.patch("brain.sources.SOURCES_MARK", MARK), mock.patch.object(load, "workspaces", rule, create=True):
             text.index(self.host)

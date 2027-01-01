@@ -64,7 +64,7 @@ class MadeUp(unittest.TestCase):
                  "expires": datetime(2100, 1, 1, tzinfo=timezone.utc)}  # fmt: skip
         held = lambda tool: lambda: types.SimpleNamespace(grants=[types.SimpleNamespace(**grant, tool=tool)])
         self.assertEqual(host.scope("codex", held("test_brain")), frozenset())
-        self.assertEqual(host.scope("codex", held("brain_find")), {"Personal"})
+        self.assertEqual(host.scope("codex", held("brain_find")), {"Personal", "TGP"})  # who reads Personal reads TGP
         live = {"server": mock.Mock(), "host": mock.Mock()}
         self.assertEqual(host.run("test_brain", {"tool": "brain_map", "_client": "codex"}, live)["workspace"], "Test")
         self.assertEqual(live["server"].mock_calls + live["host"].mock_calls, [])

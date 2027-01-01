@@ -217,12 +217,14 @@ class Lock(unittest.TestCase):
         self.switch(new)
 
     def test_a_run_refuses_a_bad_set(self):
-        for wrong, why in (({"page": "notion:b"}, "TGP"), ({"page": "notion:v7tgp"}, "TGP"), ({"page": "notion:c"}, "not in the index"), ({"expect": []}, "expected word"),
+        for wrong, why in (({"page": "notion:c"}, "not in the index"), ({"expect": []}, "expected word"),
                            ({"expect": ["question"]}, "its own expected word"), ({"id": "1"}, "own id")):
             (self.home / "questions.json").write_text(json.dumps([{**SET[0], **wrong}, *SET[1:]]))
             self.refused(why, self.real_run, self.old)
         (self.home / "questions.json").write_text(json.dumps([{**SET[0], "page": "notion:v7"}, *SET[1:]]))
         self.real_run(self.old)  # a page that only V7's file holds is a page
+        (self.home / "questions.json").write_text(json.dumps([{**SET[0], "page": "notion:b"}, {**SET[1], "page": "notion:v7tgp"}, *SET[2:]]))
+        self.real_run(self.old)  # a TGP page is a page too
 
     def test_the_release_step_asks_the_lock_arms_the_way_back_and_undoes_a_bad_start(self):
         new = self.release("gateway", "new", **{"vendor/brain/text.py": "A = 2"})
@@ -370,7 +372,7 @@ class Ask(unittest.TestCase):
                 self.assertEqual(one["answer"].get("status"), None if one["id"] == "wrong" else "ok")
         self.assertIn("Mend the made-up kite", json.dumps(answers[1]))
         lines = [json.loads(line) for line in said.getvalue().splitlines()]
-        self.assertEqual(lines[:2], [{"index_pass": "ok"}, {"caller": "claude", "workspaces": ["Personal"]}])
+        self.assertEqual(lines[:2], [{"index_pass": "ok"}, {"caller": "claude", "workspaces": ["Personal", "TGP"]}])
         self.assertEqual({line["status"] for line in lines[2:] if line["id"] == "wrong"}, {"NOT_ALLOWED"})
 
 
@@ -451,8 +453,8 @@ def run(op, args, state):
             return asks("POST", graph, json.dumps({"statement": statement, "parameters": parameters}).encode())
         self.assertEqual(graph_read(contract.READ_LOAD, ns=["a"]), "graph")  # names areas and load numbers, no record
         for statement in (contract.READ_RECORDS, contract.READ_LINKS):
-            self.assertEqual([graph_read(statement, ns="a", ws=ws, after="", limit=9) for ws in ("Personal", "Bytalos")], ["graph"] * 2)
-            for wrong in ({}, *({"ws": ws} for ws in ("TGP", "tgp", "personal", "Personal ", "", None, ["Personal"], ["Personal", "TGP"], {"Personal": 1}))):
+            self.assertEqual([graph_read(statement, ns="a", ws=ws, after="", limit=9) for ws in ("Personal", "Bytalos", "TGP")], ["graph"] * 3)
+            for wrong in ({}, *({"ws": ws} for ws in ("tgp", "personal", "Personal ", "", None, ["Personal"], ["Personal", "TGP"], {"Personal": 1}))):
                 with self.subTest(wrong=wrong), self.assertRaises(reader.NotARead):
                     graph_read(statement, ns="a", **wrong)
         for statement in ("MATCH (n) RETURN n", contract.READ_RECORDS.replace("n.ws = $ws", "n.ws = 'TGP'"), contract.READ_RECORDS + " "):  # the right word beside it

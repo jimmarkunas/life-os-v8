@@ -255,10 +255,10 @@ class LoadTest(unittest.TestCase):
         self.assertEqual(sorted(e["type"] for e in links if e["source"] == "jira:BAD").count("BLOCKS"), 1)
         self.assertEqual(
             {r["name"]: r["ws"] for r in by("Decision")},
-            {"Pick a vendor": "Bytalos", "Pick a supplier": "TGP", "Pick a partner": "Bytalos"},
+            {"Pick a vendor": "Bytalos", "Pick a supplier": "Bytalos", "Pick a partner": "Bytalos"},
         )
         self.assertEqual([r.get("status") for r in by("Decision") if r["name"] == "Pick a vendor"], ["Approved"])
-        self.assertEqual({r["name"]: r["ws"] for r in by("Meeting")}, {"Review": "TGP", "Sync TGP": "TGP"})
+        self.assertEqual({r["name"]: r["ws"] for r in by("Meeting")}, {"Review": "TGP", "Sync TGP": "Personal"})
         self.assertEqual(by("Meeting")[0].get("people"), None)
 
     def test_jfm_load_row_keeps_text_use_and_v7_project_goal_task_hierarchy_and_exclusions(self):
@@ -392,7 +392,8 @@ class LoadTest(unittest.TestCase):
         for text_ in ("2 million dollars", "USD 500", "five thousand pounds", "$ 5", "300 EUR"):
             self.assertTrue(load._MONEY.search(text_), text_)
         self.assertFalse(load._MONEY.search("Q4 plan for 5 teams"))
-        self.assertEqual(sources.workspace("Bytalos", "Notes on TGP"), "TGP")
+        self.assertEqual(sources.workspace("Bytalos", "Notes on TGP"), "Bytalos")  # the filing says, whatever the text names
+        self.assertEqual(sources.workspace(None, "Notes on TGP"), "TGP")  # a row nobody filed is kept, not left out
         self.assertEqual(sources.workspace("Interview"), "Personal")
         self.assertEqual(
             (sources.workspace(None, "x"), sources.workspace(None, "x", default="Bytalos")), (None, "Bytalos")

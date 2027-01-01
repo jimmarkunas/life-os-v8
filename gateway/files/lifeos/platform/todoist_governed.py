@@ -261,6 +261,7 @@ def _run(op, args, state):
             raise GovernedError("readback_failed")
         return {"task_id": task_id, "verified": True}
     task_id = _id(given.get("task_id"))
+    readback = lambda: _task(token, task_id, opener)
     if op == "todoist_task_update":
         changes = {
             f: _text(given[f], CONTENT_MAX if f == "content" else COMMENT_MAX) for f in UPDATE_FIELDS if given.get(f)
@@ -268,11 +269,7 @@ def _run(op, args, state):
         if not changes or set(given) - {"task_id", *UPDATE_FIELDS}:
             raise GovernedError("bad_fields")
         _write_and_readback(
-            token,
-            f"/tasks/{task_id}",
-            changes,
-            opener,
-            lambda: _task(token, task_id, opener),
+            token, f"/tasks/{task_id}", changes, opener, readback,
             lambda back: not any(f != "due_string" and str(back.get(f) or "").strip() != v for f, v in changes.items()),
         )
         return {"task_id": task_id, "verified": True}
@@ -281,11 +278,7 @@ def _run(op, args, state):
         if project not in _projects(state):
             raise GovernedError("project_not_allowed")
         _write_and_readback(
-            token,
-            f"/tasks/{task_id}/move",
-            {"project_id": project},
-            opener,
-            lambda: _task(token, task_id, opener),
+            token, f"/tasks/{task_id}/move", {"project_id": project}, opener, readback,
             lambda back: str(back.get("project_id")) == project,
         )
         return {"task_id": task_id, "verified": True}
@@ -305,11 +298,7 @@ def _run(op, args, state):
         return {"task_id": task_id, "verified": True}
     if op == "todoist_task_reopen":
         _write_and_readback(
-            token,
-            f"/tasks/{task_id}/reopen",
-            None,
-            opener,
-            lambda: _task(token, task_id, opener),
+            token, f"/tasks/{task_id}/reopen", None, opener, readback,
             lambda back: not any(back.get(field) for field in ("checked", "completed_at", "is_completed")),
         )
         return {"task_id": task_id, "verified": True}

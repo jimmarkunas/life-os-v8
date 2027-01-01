@@ -22,9 +22,14 @@ RUNS = (  # a file -> every place that runs it, with its path there; "" when it 
     (r"gateway/(?:__init__\.py|release\.py|base\.txt|packages\.txt|\w+\.grants\.json)", {LIVE_GATEWAY: ""}),
     (r"notion/(fixer\.py)|deploy/(notion-fixer\.conf|lifeos-notion-fixer\.service)", {CLEANUP: r"\1\2"}),
     (r"deploy/v8-fixer-install\.sh", {CLEANUP: ""}),
+    (r"deploy/(?:lifeos-agent-advance\.(?:service|timer)|LOS8-50-agent-advance\.md)", {SMOKE: ""}),  # source-only until the later Oracle install
+    (r"deploy/(?:lifeos-real-run\.(?:path|service)|v8-real-run-install\.sh)", {SMOKE: ""}),  # installed by hand, after Jim's yes
     (r"smoke/.+|deploy/(?:lifeos-v8-test\.service|v8-(?:ship|test-deploy|test-rollback)\.sh)", {SMOKE: r"\g<0>"}))
 RELEASER = "app-cc2"  # its fixed job in AGENTS.md; only when its chat is closed, the builder releases
-PROVEN_FIRST = ("brain/", "gateway/files/")  # V8's own code there is released only after a passed run on real data (LOS8-44); no such record exists yet
+PROVEN_FIRST = ("brain/", "gateway/files/")  # V8's own code there is released only after a passed run on real data (LOS8-44), as the lock itself says
+LOCK = "/opt/lifeos-release-lock/lock.py"  # on the server, root's own copy
+NO_RECORD = ("its release changes code of V8 (brain/ or gateway/files/), and there is no real-data record: the lock has no PASS of the last 24 hours "
+             "for the gateway folder of this commit")
 ABOUT_RELEASE = re.compile(r"(?is)(?=.*(?:gateway|refresh))(?=.*(?:releas|deploy|switch|roll(?:ed|ing)? ?back))")
 REFRESH_RAN = "/var/lib/lifeos-graph-refresh/brain-sources.json"  # written when the brain's load is done, and only then
 REFRESH_MAX = 540  # seconds the refresh's unit gives that load: one that ended later than this after the switch began after it
@@ -100,7 +105,7 @@ def unreleased(pr, revision):
     targets = {one["path"]: places(one["path"]) for one in pr["files"] if not NOT_RUN.fullmatch(one["path"])}
     if not all(where and set(where) <= {LIVE_GATEWAY, REFRESH} for where in targets.values()):  # a Mac file has no place here
         return {}, "the connector releases only the Edge Gateway and the refresh"
-    missing, after, barred = {}, tree(revision), []
+    missing, after, barred, changes_code = {}, tree(revision), [], False
     for place in (place for place in (LIVE_GATEWAY, REFRESH) if any(place in where for where in targets.values())):
         live, status, why = standing(place, revision)
         if why:
@@ -117,10 +122,18 @@ def unreleased(pr, revision):
             barred.append("its release needs Jim's yes, because what it would allow could not be compared with what runs")
         elif new:
             barred.append(f"its release needs Jim's yes, because it also brings {', '.join(new[:8])}" + (f" and {len(new) - 8} more" if new[8:] else ""))
-        if any(name.startswith(PROVEN_FIRST) and place in places(name) and before.get(name) != after.get(name) for name in {*before, *after}):
-            barred.append("its release changes code of V8 (brain/ or gateway/files/), and there is no real-data record of that which the connector can read")
+        changes_code |= any(name.startswith(PROVEN_FIRST) and place in places(name) and before.get(name) != after.get(name) for name in {*before, *after})
         missing[place] = live
+    if changes_code and not proven(revision):
+        barred.append(NO_RECORD)
     return ({}, "; ".join(dict.fromkeys(barred))) if barred else (missing, "")
+
+
+def proven(revision):
+    """Whether the lock's own verdict of the gateway folder of this commit is PASS; anything else, also no answer, is not. That folder's run covers the
+    refresh too: it holds the same brain. The lock asks again when it switches."""
+    folder = FOLDERS[LIVE_GATEWAY].format(revision)
+    return (server(shlex.join(["python3", "-I", "-B", LOCK, "verdict", folder])) or "").strip() == "PASS"
 
 
 def widened(live, revision):

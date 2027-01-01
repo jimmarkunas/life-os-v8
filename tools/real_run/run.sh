@@ -1,11 +1,22 @@
 #!/bin/bash
 # Ask an unswitched gateway folder the agreed private questions, against a copy of the live index, AuraDB and Honcho. Run as root:
-#   run.sh <release folder> <who starts it> <author> [<author> ...]
+#   run.sh staged   # what lifeos-real-run.service does: the folder that was just put into releases/; no caller names anyone
+#   run.sh <release folder>   # one folder, as `staged` calls it; lock.py refuses it outside that unit
+#   run.sh feature <ticket> <who wrote the set> <builder> [<builder> ...]   # the folder that is live now, by feature.py
 # reader.py alone holds the logins, lets only reads through and counts them; the release has no network. lock.py judges and keeps PASS or FAIL and counts.
 # The answers and the index copy are deleted on exit.
 set -euo pipefail
 umask 077
-code=$(realpath "$1"); shift; here=$(dirname "$(realpath "$0")")
+judge=lock.py; code=$1; shift; here=$(dirname "$(realpath "$0")")
+if [ "$code" = staged ]; then
+  while true; do  # again after each run: a folder may have come meanwhile
+    code=$(python3 -I "$here/lock.py" staged)
+    [ -n "$code" ] || exit 0
+    /bin/bash "$here/run.sh" "$code"
+  done
+fi
+if [ "$code" = feature ]; then judge=feature.py; code=/opt/lifeos-buzz-mcp/current; fi
+code=$(realpath "$code")
 run=/run/d01-run
 live=/var/lib/lifeos-buzz-mcp
 allow='NEO4J_AURA_FREE_URI|NEO4J_AURA_FREE_USERNAME|NEO4J_AURA_FREE_PASSWORD|NOTION_READONLY_TOKEN|JIRA_BASE_URL|JIRA_EMAIL|JIRA_API_TOKEN|GOOGLE_READ_CLIENT_ID|GOOGLE_READ_CLIENT_SECRET|GOOGLE_READ_PERSONAL_DRIVE_REFRESH|GOOGLE_READ_BYTALOS_DRIVE_REFRESH|HONCHO_URL|HONCHO_MEMORY_TOKEN'
@@ -41,7 +52,7 @@ PY
   chown buzz-mcp:buzz-mcp "$run/state/$file"
 done
 
-python3 -I "$here/lock.py" prepare "$run" "$code" "$@"
+python3 -I "$here/$judge" prepare "$run" "$code" "$@"
 
 credentials=()
 while IFS= read -r line; do
@@ -69,4 +80,4 @@ systemd-run --unit=d01-run --pipe --wait --collect --quiet \
   -p PrivateNetwork=yes -p RestrictAddressFamilies=AF_UNIX -p UMask=0077 \
   -p MemoryMax=800M -p CPUQuota=100% -p RuntimeMaxSec=600 \
   /bin/sh -c 'exec /usr/bin/python3 -s -B "$0" "$1" "$CREDENTIALS_DIRECTORY/questions" "$2"' "$run/ask.py" "$run/line/read" "$run/out/answers.json"
-python3 -I "$here/lock.py" record "$run" "$code"
+python3 -I "$here/$judge" record "$run" "$code"

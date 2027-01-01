@@ -56,8 +56,8 @@ class Lock(unittest.TestCase):
         def systemd(words, **_):
             self.asked.append(" ".join(map(str, words)))
             return mock.Mock(returncode=int("is-active" in words and any(name in words[-1] for name in self.dead)))
-        for name, value in (("HOME", self.home), ("LINKS", self.links), ("roots", lambda path: path), ("TURN", self.top / "turn"),  # no root here
-                            ("healthy", lambda: self.links["gateway"].resolve().name not in self.sick)):
+        for name, value in (("HOME", self.home), ("VERDICTS", self.top / "verdicts.json"), ("LINKS", self.links), ("roots", lambda path: path), ("TURN", self.top / "turn"),  # no root here
+                            ("healthy", lambda: self.links["gateway"].resolve().name not in self.sick), ("in_unit", lambda: True), ("UNTIL", lock.date.max)):
             self.enterContext(mock.patch.object(lock, name, value))
         self.enterContext(mock.patch.object(lock.subprocess, "run", systemd))
         self.enterContext(mock.patch.object(lock.time, "sleep"))
@@ -72,9 +72,9 @@ class Lock(unittest.TestCase):
             (folder / path).write_text(text)
         return folder
 
-    def real_run(self, folder, text="blue", graph=5, starter="VSC-CC1", ids=range(8), ends=True, **answer):
+    def real_run(self, folder, text="blue", graph=5, ids=range(8), ends=True, **answer):
         with contextlib.redirect_stdout(io.StringIO()):
-            lock.prepare(self.run, folder, starter, "VSC-CX2")
+            lock.prepare(self.run, folder)
             self.assertNotIn("blue", (self.run / "asked.json").read_text())
             (self.run / "seen" / "rows.json").write_text(json.dumps({"graph": graph, "memories": 2, "not_a_read": 0}))
             (self.run / "out" / "answers.json").write_text(json.dumps([
@@ -122,6 +122,22 @@ class Lock(unittest.TestCase):
         (self.home / "questions.json").write_text(json.dumps(SET[::-1]))
         self.refused("no run|agreed questions", self.switch, self.release("gateway", "other", **{"vendor/brain/text.py": "A = 3"}))
 
+    def test_others_read_only_the_verdict_of_exactly_this_folder(self):
+        def said():
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                lock.verdict(new)
+            return out.getvalue().strip()
+        new = self.release("gateway", "new", **{"vendor/brain/text.py": "A = 2"})
+        self.assertEqual(said(), "NONE")
+        for given, want in (({}, "PASS"), ({"text": "grey"}, "FAIL"), ({}, "PASS"), ({"ends": False}, "NONE")):
+            self.real_run(new, **given)
+            self.assertEqual(said(), want)
+        self.real_run(new)
+        self.assertEqual([sorted(one) for one in json.loads(lock.VERDICTS.read_text()).values()], [["ended", "result"]])
+        self.assertEqual(lock.VERDICTS.stat().st_mode & 0o777, 0o644)
+        with mock.patch.object(lock, "now_utc", lambda later=lock.now_utc() + timedelta(hours=25): later):
+            self.assertEqual(said(), "NONE")
+
     def test_the_refresh_needs_the_run_of_the_same_brain(self):
         self.release("refresh", "old")
         self.links["refresh"].symlink_to("releases/old")
@@ -131,8 +147,55 @@ class Lock(unittest.TestCase):
         self.switch(new, "refresh")
         self.refused("covers this file", self.switch, self.release("refresh", "host", **{"lifeos/platform/reader.py": "B = 2"}), "refresh")
 
-    def test_a_run_refuses_its_author_and_a_bad_set(self):
-        self.refused("no author", self.real_run, self.old, starter="vsc cx2")
+    def test_the_unit_that_the_lock_looks_for_starts_on_a_staged_folder_and_takes_nothing_from_a_caller(self):
+        deploy = HERE.parents[1] / "deploy"
+        watch, unit = (deploy / "lifeos-real-run.path").read_text(), (deploy / lock.UNIT).read_text()
+        self.assertIn("PathChanged=/opt/lifeos-buzz-mcp/releases\n", watch)
+        self.assertIn("ExecStart=/bin/bash /opt/lifeos-release-lock/run.sh staged\n", unit)
+        self.assertNotRegex(watch + unit, r"(?m)^On(Calendar|BootSec|UnitActiveSec)=|^Environment")
+
+    def test_only_a_run_that_the_server_started_itself_is_recorded_or_counts(self):
+        new = self.release("gateway", "new", **{"vendor/brain/text.py": "A = 2"})
+        with mock.patch.object(lock, "in_unit", lambda: False):  # a chat that runs it by hand, whoever it says it is
+            self.refused("only lifeos-real-run.service", self.real_run, new)
+        self.assertEqual((lock.history(), lock.VERDICTS.exists()), ([], False))
+        with mock.patch.object(lock, "in_unit", lambda: True):
+            self.real_run(new, ends=False)
+        with mock.patch.object(lock, "in_unit", lambda: False):
+            self.refused("only lifeos-real-run.service judges", lock.record, self.run, new)
+        self.real_run(new)
+        (self.home / "runs.jsonl").write_text((self.home / "runs.jsonl").read_text().replace('"by": "lifeos-real-run.service"', '"by": "a chat"'))
+        self.refused("the server itself did not start", self.switch, new)
+
+    def test_the_server_runs_every_staged_folder_oldest_first_and_again_after_a_fail_or_an_old_pass(self):
+        def waits():
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                lock.staged()
+            return Path(out.getvalue().strip()).name[:1]
+
+        def staged(letter):
+            threading.Event().wait(0.05)  # the file system's clock is coarse, and the order of the moves counts
+            return self.release("gateway", letter * 40, **{"vendor/brain/text.py": f"A = '{letter}'"})
+        self.assertEqual(waits(), "")  # no release of a commit is there
+        first, second = staged("a"), staged("b")
+        self.assertEqual(waits(), "a")
+        with mock.patch.object(lock, "UNTIL", lock.date(2000, 1, 1)):  # Jim's yes has an end
+            self.assertEqual(waits(), "")
+        self.real_run(first, text="grey")
+        self.assertEqual(waits(), "a")  # a FAIL is tried once more
+        self.real_run(first, text="grey")
+        self.assertEqual(waits(), "b")  # and not forever; the other folder is not forgotten
+        self.real_run(second)
+        self.assertEqual(waits(), "")
+        with mock.patch.object(lock, "now_utc", lambda later=lock.now_utc() + timedelta(hours=25): later):
+            self.assertEqual(waits(), "a")  # a day later the FAIL and the PASS count no more
+            self.real_run(first)
+            self.assertEqual(waits(), "b")
+        self.links["gateway"].unlink()
+        self.links["gateway"].symlink_to(Path("releases") / second.name)
+        self.assertEqual(waits(), "")  # what was staged before the live one is left alone
+
+    def test_a_run_refuses_a_bad_set(self):
         for wrong, why in (({"page": "notion:b"}, "TGP"), ({"page": "notion:v7tgp"}, "TGP"), ({"page": "notion:c"}, "not in the index"), ({"expect": []}, "expected word"),
                            ({"expect": ["question"]}, "its own expected word"), ({"id": "1"}, "own id")):
             (self.home / "questions.json").write_text(json.dumps([{**SET[0], **wrong}, *SET[1:]]))
@@ -173,9 +236,64 @@ class Lock(unittest.TestCase):
         self.assertEqual(self.asked[-1], stop)
 
 
+    def test_a_feature_check_counts_what_the_live_release_gets_right_and_keeps_numbers_only(self):
+        feature, results = load("feature"), self.top / "results" / "results.jsonl"
+        for name in ("HOME", "LINKS", "roots"):
+            self.enterContext(mock.patch.object(feature.lock, name, getattr(lock, name)))
+        self.enterContext(mock.patch.object(feature, "RESULTS", results))
+        asked = [{**SET[0], "id": str(n), "args": {"text": f"fact {n}"}, "expect": [f"blue{n}"]} for n in range(39)]
+        asked += [{**SET[0], "id": "39", "args": {"text": "fact 39"}, "expect": ["blue39"], "page": "memory"}]
+        (self.home / "features").mkdir(mode=0o700)
+        (self.home / "features" / "LOS8-5.json").write_text(json.dumps(asked))
+        (self.home / "features" / "LOS8-5.json").chmod(0o600)
+
+        def check(*wrong, writer="ORCA-CX4"):
+            good = lambda n: {"status": "ok", "passages": [{"ref": "notion:a", "source": "memory", "basis": "confirmed", "text": f"blue{n}"}]}
+            feature.prepare(self.run, self.old, "LOS8-5", writer, "VSC-CX2")
+            self.assertNotIn("blue", (self.run / "asked.json").read_text())
+            given = {str(n): good(n) for n in range(40)} | {str(n): {"status": "ok", "passages": [{"ref": "notion:a", **one}]} for n, one in enumerate(wrong)}
+            (self.run / "out" / "answers.json").write_text(json.dumps([{"id": n, "answer": one} for n, one in given.items()]))
+            with contextlib.redirect_stdout(io.StringIO()):
+                feature.record(self.run, self.old)
+            last = json.loads(results.read_text().splitlines()[-1])
+            self.assertEqual((last["feature"], last["release"], last["asked"], last["writer"], last["builders"]), ("LOS8-5", "old", 40, "ORCA-CX4", ["VSC-CX2"]))
+            return last["right"], last["wrongly_confirmed"]
+        self.assertEqual(check(), (40, 0))
+        memory = {"ref": "memory:q", "source": "memory", "text": "grey"}
+        for text, right in (("grey", False), ("blue39", True)):  # blue39 stands on a page too, but the answer belongs to the memories
+            self.assertEqual(feature.right(asked[-1], {"status": "ok", "passages": [{"ref": "notion:a", "text": "blue39"}, {**memory, "text": text}]}), right)
+        self.assertEqual(check({"text": "grey"}, {"text": "red", "basis": "confirmed"}, {"text": "red", "basis": "superseded"},
+                               {"text": "red", "basis": "confirmed", "superseded_by": {"ref": "notion:b"}},
+                               {"text": "grey", "basis": "confirmed", "conflicts": [{"value": "red"}]}), (35, 1))
+        self.assertEqual(len(results.read_text().splitlines()), 2)  # the older record stays
+        self.assertFalse({"blue0", "red", "question"} & set(results.read_text().replace('"', " ").split()))
+        self.assertEqual([oct(path.stat().st_mode & 0o777) for path in (results.parent, results)], ["0o755", "0o644"])
+        (self.home / "features" / "LOS8-5.json").write_text(json.dumps([{key: q[key] for key in q if key != "forbid"} for q in asked]))
+        self.assertEqual(check({"text": "grey", "basis": "confirmed"}, {"text": "grey"}), (38, 1))  # no forbidden word can tell: it counts
+        self.assertEqual(len({json.loads(line)["set"] for line in results.read_text().splitlines()}), 2)
+        self.refused("writer is no builder", check, writer="vsc cx2")
+        path = self.home / "features" / "LOS8-5.json"
+        kept = path.read_text()
+        for change, why in ((lambda: path.chmod(0o640), "may have seen"), (lambda: path.chmod(0o600), None)):
+            change()
+            if why:
+                self.refused(why, check)
+        path.write_text(json.dumps([*asked[:39], {**asked[0], "id": "39"}]))  # the same question twice
+        self.refused("not distinct facts", check)
+        path.write_text(json.dumps([*asked[:39], {**asked[1], "id": "39", "args": {"text": "other"}}]))  # the same words twice
+        self.refused("not distinct facts", check)
+        path.write_text(kept)
+        self.refused("another release", feature.prepare, self.run, self.release("gateway", "new"), "LOS8-5", "ORCA-CX4", "VSC-CX2")
+        self.links["gateway"].unlink()
+        self.links["gateway"].symlink_to("releases/new")
+        self.refused("another release", feature.record, self.run, self.old)  # switched during the run
+
+
 class Place(unittest.TestCase):
     def test_a_copy_that_others_than_root_can_change_is_no_lock(self):
-        for job, rest in (("switch", 2), ("back", 2), ("confirm", 1), ("record", 2), ("prepare", 4)):
+        done = subprocess.run([sys.executable, "-I", "-B", HERE / "feature.py", "record", "x", "x"], capture_output=True, text=True, timeout=20)
+        self.assertRegex(done.stderr, r"^refused: \S*/tools/real_run can be changed by others than root")
+        for job, rest in (("switch", 2), ("back", 2), ("confirm", 1), ("record", 2), ("prepare", 2)):
             done = subprocess.run([sys.executable, "-I", "-B", HERE / "lock.py", job, *["x"] * rest], capture_output=True, text=True, timeout=20)
             self.assertRegex(done.stderr, r"^refused: \S*/tools/real_run can be changed by others than root")
 

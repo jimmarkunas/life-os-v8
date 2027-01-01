@@ -8,29 +8,27 @@ open task moving it; a person met before who works at a target company with noth
 meeting is not among them: no link joins a commitment to a meeting, so no record can state it.) A link or a match that is
 only inferred is named as inferred, and the signal is marked so.
 
-Off by default behind one switch (GRAPH_PROACTIVE). `detect` and `brief` work only on the records and links they are given;
+Off by default behind one switch (GRAPH_PROACTIVE). `detect` works only on the records and links it is given.
 `for_caller` gets those through `graph_workspace_read.Reader`, under the caller's own live grants, and is the `signals` part
 of `jim_context`: the daily briefing on demand, with the overdue items of `jim_context` (`late_signals`) in the same three
 places. Nothing is stored or sent here. An answer of Jim's is one ordinary memory line that holds a code and no content; the
 code changes with the evidence, so a signal whose facts changed comes back.
 
-A signal needs a source on its records and links, or it is dropped. A signal Jim dismissed, marked known or incorrect, or
-that was shown with the same evidence, is not shown again until the evidence changes. A snoozed one waits for its date.
-Analytics (step 57) may add candidates through `hints`; if it gives nothing, or fails, the rest is unchanged."""
+A signal needs a source on its records and links, or it is dropped. A signal Jim dismissed, marked known or incorrect, is not
+shown again until the evidence changes. A snoozed one waits for its date."""
 
 import calendar
 import functools
 import hashlib
 import re
 import time
-from datetime import date, timedelta
+from datetime import date
 
 from lifeos.platform.gate import mcp_access
 from lifeos.platform.graph import graph_index as gi, graph_life_key, graph_workspace as gw, graph_workspace_read as gwr
 
 LIFE, BUILD = ("Personal", "Bytalos", "TGP"), "Build"
 MAX_SHOWN, SOON, GOAL_WINDOW, MET = 3, 7, 60, 90
-DISPOSITIONS = ("pursue", "dismiss", "snooze", "known", "incorrect")
 WEIGHT = {"promise": 5, "risk": 5, "prerequisite": 4, "opportunity": 4, "decision": 3, "connection": 3, "neglected": 2}
 EFFORT = {"low": 0, "medium": 1, "high": 2, "unknown": 1}
 ESTIMATE = {
@@ -161,6 +159,14 @@ def _evidence(*items):
     return [{"source": i["source"], "seen": _seen(i).isoformat(), "ref": _ref(i)} for i in items]
 
 
+def _soon_bonus(due, today):
+    """3 when due within a week, 1 when due within 30 days or overdue by at most a week, else 0."""
+    if not due:
+        return 0
+    delta = (due - today).days
+    return 3 if 0 <= delta <= 7 else 1 if -7 <= delta <= 30 else 0
+
+
 def _signal(
     kind, ids, title, why, items, guess, ws, today, due=None, confirmed=True, next_step="", facts=(), timing=""
 ):
@@ -182,18 +188,7 @@ def _signal(
         "workspaces": sorted(ws),
         "confirmed": confirmed,
         "next": next_step,
-        "score": WEIGHT[kind]
-        + (
-            3
-            if due and 0 <= (due - today).days <= 7
-            else 1
-            if due and 0 <= (due - today).days <= 30
-            else 1
-            if due and -7 <= (due - today).days < 0
-            else 0
-        )
-        + (1 if confirmed else 0)
-        - EFFORT[guess],
+        "score": WEIGHT[kind] + _soon_bonus(due, today) + (1 if confirmed else 0) - EFFORT[guess],
     }
 
 
@@ -419,73 +414,15 @@ def detect(nodes, links, allowed, today):
     return [s for s in out if s["evidence"]]  # nothing without a source
 
 
-def hints(fn, nodes, links, allowed, today):
-    """Candidates from analytics (step 57). One call, `fn(nodes, links, allowed, today)`, and one result: a list of signals in
-    the shape `_fit` checks, the shape of what `detect` gives. A signal that does not fit is dropped; None, nothing or a failure
-    gives nothing."""
-    try:
-        found = fn(nodes, links, allowed, today) if fn else None
-    except Exception:  # analytics must never stop the briefing
-        return []
-    scope = _scope(allowed)
-    return [_filled(s) for s in (found if isinstance(found, list) else []) if _fit(s, scope)]
-
-
-def _filled(s):
-    """A kept hint with what every signal says: its timing, and its effort marked as the estimate it is."""
-    effort = s["effort"] if s["effort"] == "unknown" else f"{s['effort']} (estimate)"
-    return {**s, "timing": s.get("timing") or (f"by {s['due']}" if s.get("due") else "no deadline"), "effort": effort}
-
-
-def _fit(s, scope):
-    """A hint is kept only if every field is there with its type, a source stands on every evidence item, and only allowed
-    workspaces are named."""
-    if not isinstance(s, dict):
-        return False
-    words = ("key", "title", "why_now", "next")
-    if not all(isinstance(s.get(w), str) and s[w].strip() for w in words):
-        return False
-    if s.get("kind") not in WEIGHT or type(s.get("score")) not in (int, float) or s.get("effort") not in EFFORT:
-        return False
-    if not isinstance(s.get("confirmed"), bool) or not (s.get("due") is None or _day(s["due"])):
-        return False
-    facts, proof, spaces = s.get("facts"), s.get("evidence"), s.get("workspaces")
-    return (
-        isinstance(facts, list)
-        and all(isinstance(f, str) for f in facts)
-        and isinstance(proof, list)
-        and bool(proof)
-        and all(
-            isinstance(e, dict) and isinstance(e.get("source"), str) and e["source"] and _day(e.get("seen"))
-            for e in proof
-        )
-        and isinstance(spaces, list)
-        and bool(spaces)
-        and set(spaces) <= scope
-    )
-
-
 def _print(signal):
     """What a dismissal is tied to: the facts the signal rests on (dates that do not move with a reload), else its evidence."""
     return hashlib.sha256(repr(signal.get("facts") or signal["evidence"]).encode()).hexdigest()[:12]
 
 
-def brief(candidates, memory, today, degraded=()):
-    """-> (the signals to show, at most three; the new `memory`; the text). `memory` maps key to what Jim answered, or to
-    what was shown: {"disp", "print", "until"}. Nothing is shown without a source or twice with the same evidence."""
-    memory, shown = dict(memory or {}), []
-    for s in sorted(candidates, key=lambda s: (-s["score"], _due_rank(s, today), s["key"])):
-        if not s["evidence"] or s["score"] < 3:
-            continue
-        old = memory.get(s["key"])
-        if old and old.get("print") == _print(s):
-            until = _day(old.get("until"))
-            if old.get("disp") != "snooze" or (until and until > today):
-                continue  # dismissed, known, incorrect, pursued or already shown: quiet until the evidence changes
-        if len(shown) < MAX_SHOWN:
-            shown.append(s)
-            memory[s["key"]] = {"disp": "shown", "print": _print(s), "until": None}
-    return shown, memory, text(shown, degraded)
+def _top(candidates, today):
+    """At most three of `candidates` that have a source and a score of 3 or more, best first."""
+    shown = [s for s in candidates if s["evidence"] and s["score"] >= 3]
+    return sorted(shown, key=lambda s: (-s["score"], _due_rank(s, today), s["key"]))[:MAX_SHOWN]
 
 
 def _listed_ticket_keys(projects):
@@ -602,8 +539,8 @@ def pick(candidates, today, projects=(), late=(), gone=()):
     record_ids = _ticket_record_ids(projects).union(*(s["records"] for s in late))
     candidates = [s for s in candidates if not _listed(s, listed, record_ids)]
     candidates = [s for s in [*candidates, *(s for s in late if not s["waits"])] if code(s) not in gone]
-    new, _, _ = brief([s for s in candidates if not s.get("repeats")], {}, today)
-    again, _, _ = brief([s for s in candidates if s.get("repeats")], {}, today)
+    new = _top([s for s in candidates if not s.get("repeats")], today)
+    again = _top([s for s in candidates if s.get("repeats")], today)
     return sorted(new, key=lambda s: _due_rank(s, today)) + again[: min(1, MAX_SHOWN - len(new))]
 
 
@@ -622,14 +559,6 @@ def _due_rank(signal, today):
     if delta < -SOON:
         return (3, abs(delta))
     return (4, delta)
-
-
-def answer(memory, key, disp, today, days=14):
-    """Jim's reply to one signal. Returns the new `memory`; `snooze` holds it back `days` days."""
-    if disp not in DISPOSITIONS or key not in memory:
-        return dict(memory)
-    until = (today + timedelta(days=days)).isoformat() if disp == "snooze" else None
-    return {**memory, key: {**memory[key], "disp": disp, "until": until}}
 
 
 def text(shown, degraded=()):

@@ -1,0 +1,10 @@
+# A release folder that was moved into releases/ gets its real-data run (LOS8-59). No timer. Installed by v8-real-run-install.sh.
+[Unit]
+Description=A staged LIFE OS gateway release starts its real-data run
+
+[Path]
+PathChanged=/opt/lifeos-buzz-mcp/releases
+Unit=lifeos-real-run.service
+
+[Install]
+WantedBy=multi-user.target

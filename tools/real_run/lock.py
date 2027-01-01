@@ -1,6 +1,7 @@
 """The real-data lock: the one step on Oracle that switches the gateway or the refresh to another release folder. Run as root.
 
   lock.py check <folder that runs> <new folder> [gateway|refresh]   # only says what `switch` would decide
+  lock.py staged   # the release folder that waits for its run, or nothing; run.sh asks it inside UNIT
   lock.py verdict <folder>   # PASS, FAIL or NONE: what VERDICTS says of exactly this folder; anyone may ask, it changes nothing
   lock.py switch gateway|refresh <new folder>   # the whole step: decide, arm the way back, switch, restart, look at the health, undo when it is bad
   lock.py confirm <new folder>                  # the last step of a gateway release: still healthy, Hermes too, so the armed way back is called off
@@ -14,7 +15,9 @@ HOME belongs to root alone: questions.json is the agreed private set, runs.jsonl
 the way back. A question is {"id", "tool", "args", "expect": [words], "forbid": [words], "page": ref}; the page is where its answer stands, the answer
 must name it, and a TGP page is refused.
 VERDICTS is all of that which others may read: folder fingerprint, PASS or FAIL, and when the run ended. Only the lock writes it.
-Limits: whoever is root can move the link by hand or write the history, and the names of starter and authors are what the starter says they are.
+A run is started by the server alone: UNIT, which a folder put into releases/ starts. It takes no name from anyone, and only a run inside it is
+recorded or counts, so no chat's word says who ran it.
+Limits: whoever is root can move the link by hand, write the history or fake that unit.
 Every job but `check` and `verdict` works only from a folder that root alone can change, as /opt/lifeos-release-lock."""
 
 import ast
@@ -31,7 +34,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 HERE, HOME = Path(__file__).resolve().parent, Path("/var/lib/lifeos-release-lock")
@@ -42,6 +45,8 @@ SOURCES = ("index", "graph", "memories")
 LEAST, FRESH = 8, timedelta(hours=24)  # questions; the age of a run that still counts
 TURN = Path("/run/lock/lifeos-buzz-release.lock")  # the one that V7's release steps take too
 GATEWAY, HERMES = "lifeos-buzz-mcp", ("hermes-eval-backend", "hermes-eval-buzz")
+UNIT = "lifeos-real-run.service"  # deploy/ of life-os-v8
+UNTIL = date(2027, 3, 31)  # Jim: "Yes real-data runs", Jan 1 2027 (LOS8-59); after this day the server starts none
 
 
 def refuse(why):
@@ -121,6 +126,8 @@ def now_utc():
 
 def unproven(record, agreed):
     """Why this run does not prove its folder, or ""."""
+    if record.get("by") != UNIT:
+        return "the server itself did not start that run"
     if "ended" not in record:
         return "the last run on it did not end"
     results, began, ended = record["results"], *(datetime.fromisoformat(record[at]) for at in ("began", "ended"))
@@ -136,7 +143,7 @@ def unproven(record, agreed):
         return f"question {', '.join(bad)} did not pass in the last run"
     if empty := [name for name in SOURCES if not record["rows"].get(name, 0) > 0]:
         return f"that run read nothing from: {', '.join(empty)}"
-    return "the starter of that run is an author" if same(record["starter"], record["authors"]) else ""
+    return ""
 
 
 def same(starter, authors):
@@ -180,9 +187,9 @@ def history():
     return list(runs.values())
 
 
-def add(line):
-    """One more line of the history; what stands there is never touched."""
-    with open(roots(HOME / "runs.jsonl"), "a") as file:
+def add(line, path=None):
+    """One more line of the history, or of another such file; what stands there is never touched."""
+    with open(path or roots(HOME / "runs.jsonl"), "a") as file:
         file.write(json.dumps(line, sort_keys=True) + "\n")
         file.flush()
         os.fsync(file.fileno())
@@ -320,8 +327,9 @@ def filed(page, index, sections):
     return found
 
 
-def questions(text, index, sections=None):
-    """The agreed set, or a refusal: enough questions, each with a word that only an answer can hold, and none about a page that is out of bounds."""
+def questions(text, index, sections=None, free=()):
+    """The agreed set, or a refusal: enough questions, each with a word that only an answer can hold, and none about a page that is out of bounds.
+    `free`: sources that are no page and that no index holds."""
     asked = json.loads(text)
     if len(asked) < LEAST or len({q["id"] for q in asked}) != len(asked):
         refuse(f"the set needs at least {LEAST} questions, each with its own id")
@@ -331,7 +339,7 @@ def questions(text, index, sections=None):
             refuse(f"question {n} needs one of the four tools and at least one expected word")
         if any(word.casefold() in said for word in words):
             refuse(f"question {n} says its own expected word")
-        where = filed(q.get("page"), index, sections)
+        where = {"Personal"} if q.get("page") in free else filed(q.get("page"), index, sections)
         if not where or "TGP" in where:
             refuse(f"the page of question {n} is {'filed as TGP' if where else 'not in the index'}, so the question does not belong in the set")
     return asked
@@ -344,37 +352,71 @@ def names(answer, page):
     return answer == page
 
 
-def prepare(run, code, starter, *authors):
-    """Before a run: look at the set and the index copy, give the run its questions without the answers, and write down that it began."""
-    if same(starter, authors):
-        refuse("name who starts this run and who wrote the change; the starter is no author")
-    text, sums = roots(HOME / "questions.json").read_bytes(), files(code)
+@contextlib.contextmanager
+def copies(run):
+    """The run's own copies of the brain's index and of V7's file of Notion sections, each None when it is not there."""
     held = [Path(run, "state", name) for name in ("brain/text.sqlite", "notion-search.db")]
     with contextlib.ExitStack() as stack:
-        index, sections = (stack.enter_context(contextlib.closing(sqlite3.connect(f"file:{file}?mode=ro", uri=True))) if file.exists() else None for file in held)
+        yield [stack.enter_context(contextlib.closing(sqlite3.connect(f"file:{file}?mode=ro", uri=True))) if file.exists() else None for file in held]
+
+
+def in_unit():
+    """Whether this process runs inside UNIT, by the kernel's own word; systemd refuses a second unit of an installed one's name."""
+    try:
+        return any(line.rpartition("/")[2] == UNIT for line in Path("/proc/self/cgroup").read_text().splitlines())
+    except OSError:
+        return False
+
+
+def staged():
+    """Print the newest release folder when it waits for its run: not the live one, and the server has begun none on exactly it. Nothing else is
+    printed, so nothing starts."""
+    releases = LINKS["gateway"].parent / "releases"
+    found = [path for path in releases.iterdir() if re.fullmatch(r"[0-9a-f]{40}", path.name) and path.is_dir() and not path.is_symlink()]
+    if not found or now_utc().date() > UNTIL:
+        return
+    newest = max(found, key=lambda path: path.stat().st_ctime_ns)  # the move into releases/ sets it
+    if newest.resolve() == LINKS["gateway"].resolve():
+        return
+    want = whole(files(newest))
+    if not any(one.get("by") == UNIT and one["folder"] == want and one["lock"] == own() for one in history()):
+        print(newest)
+
+
+def prepare(run, code):
+    """Before a run: look at the set and the index copy, give the run its questions without the answers, and write down that it began."""
+    if not in_unit():
+        refuse(f"only {UNIT} starts a run; put the release folder into releases/")
+    text, sums = roots(HOME / "questions.json").read_bytes(), files(code)
+    with copies(run) as (index, sections):
         asked = questions(text, index, sections)
         rows = index.execute("SELECT count(*) FROM passage WHERE ws <> 'TGP'").fetchone()[0]  # before the release can touch the copy
     began = now_utc().isoformat()
     record = {"run": f"{began} {os.getpid()}", "began": began, "folder": whole(sums), "brain": whole(brain(sums)), "lock": own(), "index": rows,
-              "set": hashlib.sha256(text).hexdigest(), "count": len(asked), "starter": starter, "authors": authors}
+              "set": hashlib.sha256(text).hexdigest(), "count": len(asked), "by": UNIT}
     tell(record["folder"], None)  # a run that began takes the place of the one before it
     add(record)
     keep(f"{run}/record.json", record)
     keep(f"{run}/asked.json", [{key: q[key] for key in ("id", "tool", "args")} for q in asked])
 
 
+def right(question, one):
+    """A real answer, `ok` or `partial`, that names its source, holds every expected word and no forbidden one."""
+    text = json.dumps(one, ensure_ascii=False).casefold()
+    return (isinstance(one, dict) and one.get("status") in ("ok", "partial") and "error" not in one and names(one, question["page"])
+            and all(w.casefold() in text for w in question["expect"]) and not any(w.casefold() in text for w in question.get("forbid", [])))
+
+
 def passed(question, answers):
-    """Asked at once with the others and alone: each time a real answer, `ok` or `partial`, that names its source, holds every expected word and no
-    forbidden one."""
+    """Asked at once with the others and alone: right each time."""
     given = [one["answer"] for one in answers if one["id"] == question["id"]]
-    return len(given) == 2 and all(
-        isinstance(one, dict) and one.get("status") in ("ok", "partial") and "error" not in one and names(one, question["page"])
-        and all(w.casefold() in text for w in question["expect"]) and not any(w.casefold() in text for w in question.get("forbid", []))
-        for one in given for text in [json.dumps(one, ensure_ascii=False).casefold()])
+    return len(given) == 2 and all(right(question, one) for one in given)
 
 
 def record(run, code):
     """After a run: judge its answers here, outside the code that gave them, with the counts of reader.py, and keep numbers only."""
+    if not in_unit():
+        refuse(f"only {UNIT} judges a run")
     kept, seen = json.loads(Path(run, "record.json").read_text()), json.loads(roots(Path(run, "seen", "rows.json")).read_text())
     with open(os.open(Path(run, "out", "answers.json"), os.O_RDONLY | os.O_NOFOLLOW)) as file:
         answers = json.load(file)
@@ -390,14 +432,16 @@ def record(run, code):
     print(json.dumps({key: end[key] for key in ("results", "rows", "not_a_read")} | {"proves": why or "yes"}))
 
 
-JOBS = {"switch": (switch, 2), "back": (back, 2), "confirm": (confirm, 1), "record": (record, 2), "prepare": (prepare, 4)}
+JOBS = {"switch": (switch, 2), "back": (back, 2), "confirm": (confirm, 1), "record": (record, 2), "prepare": (prepare, 2)}
 if __name__ == "__main__":
     job, rest = (sys.argv[1:2] or [""])[0], sys.argv[2:]
     if job == "check" and len(rest) in (2, 3):
         print("allowed:", decide(rest[2] if rest[2:] else "gateway", *rest[:2]))
+    elif job == "staged" and not rest:
+        staged()
     elif job == "verdict" and len(rest) == 1:
         verdict(*rest)
-    elif job in JOBS and (len(rest) == JOBS[job][1] or job == "prepare" and len(rest) > 4):
+    elif job in JOBS and len(rest) == JOBS[job][1]:
         for path in [HERE, *(HERE / name for name in PARTS), *HERE.parents]:
             roots(path)  # a lock that an agent can edit is none
         JOBS[job][0](*rest)

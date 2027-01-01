@@ -1,0 +1,8 @@
+# The only place where a real-data run counts: lock.py looks for this unit's name. It takes nothing from a caller. Installed by v8-real-run-install.sh.
+[Unit]
+Description=Real-data run of the staged LIFE OS gateway release
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /opt/lifeos-release-lock/run.sh staged
+TimeoutStartSec=1h

@@ -1,0 +1,827 @@
+{
+ "codes": [
+  "sig-hjknglapel",
+  "sig-bfpdfnhkga",
+  "sig-idjofpbdon",
+  "sig-fdnbpcbhho",
+  "sig-iondlhland",
+  "sig-dnkgefehon",
+  "sig-mfgjjbchig",
+  "sig-lmneamphdo",
+  "sig-pimnaalned",
+  "sig-bbicfbfkge",
+  "sig-ldgmahemge",
+  "sig-finkejoeng"
+ ],
+ "detect": [
+  {
+   "confirmed": false,
+   "due": "2026-12-26",
+   "effort": "unknown",
+   "evidence": [
+    {
+     "ref": "commitment",
+     "seen": "2026-12-20",
+     "source": "fixture:made-up"
+    },
+    {
+     "ref": "owes link",
+     "seen": "2026-12-20",
+     "source": "fixture:made-up"
+    }
+   ],
+   "facts": [
+    "due 2026-12-26",
+    "fixture:made-up",
+    "by_jim",
+    "Personal/Person:p2"
+   ],
+   "key": "promise:Personal/Commitment:c0",
+   "kind": "promise",
+   "next": "Do it, move its date or close it",
+   "repeats": true,
+   "score": 5,
+   "timing": "by 2026-12-26",
+   "title": "A commitment by you is overdue since 2026-12-26 (the person is inferred from its words: Sam Other)",
+   "why_now": "its date is written in the source",
+   "workspaces": [
+    "Personal"
+   ]
+  },
+  {
+   "confirmed": false,
+   "due": "2026-12-31",
+   "effort": "unknown",
+   "evidence": [
+    {
+     "ref": "commitment",
+     "seen": "2026-12-20",
+     "source": "fixture:made-up"
+    }
+   ],
+   "facts": [
+    "due 2026-12-31",
+    "fixture:made-up",
+    "to_jim"
+   ],
+   "key": "promise:Personal/Commitment:c1",
+   "kind": "promise",
+   "next": "Do it, move its date or close it",
+   "repeats": true,
+   "score": 7,
+   "timing": "by 2026-12-31",
+   "title": "A commitment to you is due 2026-12-31",
+   "why_now": "the date is a guess, not written in the source",
+   "workspaces": [
+    "Personal"
+   ]
+  },
+  {
+   "confirmed": true,
+   "due": "2026-11-19",
+   "effort": "unknown",
+   "evidence": [
+    {
+     "ref": "commitment",
+     "seen": "2026-12-20",
+     "source": "fixture:made-up"
+    }
+   ],
+   "facts": [
+    "due 2026-11-19",
+    "fixture:made-up",
+    "by_jim"
+   ],
+   "key": "promise:Personal/Commitment:c3",
+   "kind": "promise",
+   "next": "Do it, move its date or close it",
+   "repeats": true,
+   "score": 5,
+   "timing": "by 2026-11-19",
+   "title": "A commitment by you is overdue since 2026-11-19",
+   "why_now": "its date is written in the source",
+   "workspaces": [
+    "Personal"
+   ]
+  },
+  {
+   "confirmed": true,
+   "due": "2026-12-27",
+   "effort": "unknown",
+   "evidence": [
+    {
+     "ref": "task",
+     "seen": "2026-12-20",
+     "source": "fixture:made-up"
+    },
+    {
+     "ref": "part of link",
+     "seen": "2026-12-20",
+     "source": "fixture:made-up"
+    }
+   ],
+   "facts": [
+    "due 2026-12-27",
+    "fixture:made-up",
+    "open"
+   ],
+   "key": "risk:Personal/Project:pr2,Personal/Task:t1",
+   "kind": "risk",
+   "next": "Do or move Write it",
+   "repeats": true,
+   "score": 6,
+   "timing": "by 2026-12-27",
+   "title": "Write it is overdue since 2026-12-27 and is part of Real project",
+   "why_now": "an open task of it is late",
+   "workspaces": [
+    "Personal"
+   ]
+  },
+  {
+   "confirmed": true,
+   "due": "2027-01-03",
+   "effort": "unknown",
+   "evidence": [
+    {
+     "ref": "task",
+     "seen": "2026-12-20",
+     "source": "fixture:made-up"
+    },
+    {
+     "ref": "part of link",
+     "seen": "2026-12-20",
+     "source": "fixture:made-up"
+    }
+   ],
+   "facts": [
+    "due 2027-01-03",
+    "fixture:made-up",
+    "open"
+   ],
+   "key": "risk:Personal/Project:pr2,Personal/Task:t2",
+   "kind": "risk",
+   "next": "Do or move Send it",
+   "repeats": true,
+   "score": 8,
+   "timing": "by 2027-01-03",
+   "title": "Send it is due 2027-01-03 and is part of Real project",
+   "why_now": "an open task of it is due soon",
+   "workspaces": [
+    "Personal"
+   ]
+  },
+  {
+   "confirmed": false,
+   "due": "2026-12-31",
+   "effort": "low (estimate: one task to write)",
+   "evidence": [
+    {
+     "ref": "goal",
+     "seen": "2026-12-20",
+     "source": "fixture:made-up"
+    }
+   ],
+   "facts": [
+    "date 2026-12-31",
+    "fixture:made-up"
+   ],
+   "key": "neglected:Personal/Goal:g1",
+   "kind": "neglected",
+   "next": "Make a task for Ship it, move its date or drop it",
+   "repeats": false,
+   "score": 5,
+   "timing": "by 2026-12-31",
+   "title": "No open task moves Ship it",
+   "why_now": "its date is 2026-12-31, and no open task is part of it (its project is matched by the same title: inferred)",
+   "workspaces": [
+    "Personal"
+   ]
+  },
+  {
+   "confirmed": true,
+   "due": null,
+   "effort": "low (estimate: one message)",
+   "evidence": [
+    {
+     "ref": "attended link",
+     "seen": "2026-12-20",
+     "source": "granola:made-up"
+    },
+    {
+     "ref": "employer from the source of 2026-12-20",
+     "seen": "2026-12-20",
+     "source": "fixture:made-up"
+    },
+    {
+     "ref": "company",
+     "seen": "2026-12-20",
+     "source": "notion:target-companies"
+    }
+   ],
+   "facts": [
+    "met 2026-12-20",
+    "notion:target-companies",
+    "fixture:made-up",
+    "Personal/Person:p1",
+    "granola:made-up",
+    "Personal/Meeting:m1"
+   ],
+   "key": "connection:Personal/Company:c1",
+   "kind": "connection",
+   "next": "Think about writing to Pat Example",
+   "repeats": false,
+   "score": 4,
+   "timing": "no deadline; last met 2026-12-20",
+   "title": "You met Pat Example on 2026-12-20; they work at Example Company, a target company",
+   "why_now": "no open task or commitment mentions it",
+   "workspaces": [
+    "Personal"
+   ]
+  }
+ ],
+ "late": [
+  {
+   "confirmed": true,
+   "due": "2026-12-28",
+   "effort": "unknown",
+   "evidence": [
+    {
+     "ref": "task t-a",
+     "seen": "Dec 29, 2026",
+     "source": "Todoist"
+    }
+   ],
+   "facts": [
+    "due 2026-12-28",
+    "owed_by_jim",
+    "t-a",
+    "Pat"
+   ],
+   "key": "late:t-a",
+   "kind": "promise",
+   "next": "Do it, move its date or close it",
+   "records": [
+    "Task:todoist-t-a"
+   ],
+   "repeats": false,
+   "score": 6,
+   "ticket": null,
+   "timing": "by 2026-12-28",
+   "title": "t-a (Pat) is overdue since 2026-12-28",
+   "waits": false,
+   "why_now": "you owe it, and its date is written in the source"
+  },
+  {
+   "confirmed": false,
+   "due": "2026-12-09",
+   "effort": "unknown",
+   "evidence": [
+    {
+     "ref": "task t-b",
+     "seen": "Dec 29, 2026",
+     "source": "Todoist"
+    }
+   ],
+   "facts": [
+    "due 2026-12-09",
+    "owed_to_jim",
+    "t-b",
+    ""
+   ],
+   "key": "late:t-b",
+   "kind": "promise",
+   "next": "Ask for it or close it",
+   "records": [
+    "Task:todoist-t-b"
+   ],
+   "repeats": false,
+   "score": 4,
+   "ticket": null,
+   "timing": "by 2026-12-09",
+   "title": "t-b is overdue since 2026-12-09",
+   "waits": false,
+   "why_now": "it is owed to you, and its date is a guess"
+  },
+  {
+   "confirmed": true,
+   "due": "2026-12-25",
+   "effort": "unknown",
+   "evidence": [
+    {
+     "ref": "JFM-9",
+     "seen": "Dec 29, 2026",
+     "source": "Todoist"
+    }
+   ],
+   "facts": [
+    "due 2026-12-25",
+    "own_work",
+    "JFM-9",
+    ""
+   ],
+   "key": "late:JFM-9",
+   "kind": "risk",
+   "next": "Do it, move its date or close it",
+   "records": [
+    "Commitment:JFM-9",
+    "Task:JFM-9"
+   ],
+   "repeats": true,
+   "score": 6,
+   "ticket": "JFM-9",
+   "timing": "by 2026-12-25",
+   "title": "JFM-9 is overdue since 2026-12-25",
+   "waits": false,
+   "why_now": "it is your own ticket, and its date is written in the source"
+  },
+  {
+   "confirmed": true,
+   "due": "2026-12-27",
+   "effort": "unknown",
+   "evidence": [
+    {
+     "ref": "promise th-1",
+     "seen": "Dec 29, 2026",
+     "source": "Todoist"
+    }
+   ],
+   "facts": [
+    "due 2026-12-27",
+    "owed_by_jim",
+    "th-1",
+    ""
+   ],
+   "key": "late:th-1",
+   "kind": "promise",
+   "next": "Do it, move its date or close it",
+   "records": [
+    "Commitment:th-1"
+   ],
+   "repeats": false,
+   "score": 6,
+   "ticket": null,
+   "timing": "by 2026-12-27",
+   "title": "th-1 is overdue since 2026-12-27",
+   "waits": true,
+   "why_now": "you owe it, and its date is written in the source"
+  },
+  {
+   "confirmed": true,
+   "due": "2026-12-20",
+   "effort": "unknown",
+   "evidence": [
+    {
+     "ref": "task t-c",
+     "seen": "Dec 29, 2026",
+     "source": "Todoist"
+    }
+   ],
+   "facts": [
+    "due 2026-12-20",
+    "owed_by_jim",
+    "t-c",
+    ""
+   ],
+   "key": "late:t-c",
+   "kind": "promise",
+   "next": "Do it, move its date or close it",
+   "records": [
+    "Task:todoist-t-c"
+   ],
+   "repeats": false,
+   "score": 5,
+   "ticket": null,
+   "timing": "by 2026-12-20",
+   "title": "t-c is overdue since 2026-12-20",
+   "waits": false,
+   "why_now": "you owe it, and its date is written in the source"
+  }
+ ],
+ "picks": {
+  "found": [
+   {
+    "confirmed": false,
+    "due": "2026-12-31",
+    "effort": "low (estimate: one task to write)",
+    "evidence": [
+     {
+      "ref": "goal",
+      "seen": "2026-12-20",
+      "source": "fixture:made-up"
+     }
+    ],
+    "facts": [
+     "date 2026-12-31",
+     "fixture:made-up"
+    ],
+    "key": "neglected:Personal/Goal:g1",
+    "kind": "neglected",
+    "next": "Make a task for Ship it, move its date or drop it",
+    "repeats": false,
+    "score": 5,
+    "timing": "by 2026-12-31",
+    "title": "No open task moves Ship it",
+    "why_now": "its date is 2026-12-31, and no open task is part of it (its project is matched by the same title: inferred)",
+    "workspaces": [
+     "Personal"
+    ]
+   },
+   {
+    "confirmed": true,
+    "due": null,
+    "effort": "low (estimate: one message)",
+    "evidence": [
+     {
+      "ref": "attended link",
+      "seen": "2026-12-20",
+      "source": "granola:made-up"
+     },
+     {
+      "ref": "employer from the source of 2026-12-20",
+      "seen": "2026-12-20",
+      "source": "fixture:made-up"
+     },
+     {
+      "ref": "company",
+      "seen": "2026-12-20",
+      "source": "notion:target-companies"
+     }
+    ],
+    "facts": [
+     "met 2026-12-20",
+     "notion:target-companies",
+     "fixture:made-up",
+     "Personal/Person:p1",
+     "granola:made-up",
+     "Personal/Meeting:m1"
+    ],
+    "key": "connection:Personal/Company:c1",
+    "kind": "connection",
+    "next": "Think about writing to Pat Example",
+    "repeats": false,
+    "score": 4,
+    "timing": "no deadline; last met 2026-12-20",
+    "title": "You met Pat Example on 2026-12-20; they work at Example Company, a target company",
+    "why_now": "no open task or commitment mentions it",
+    "workspaces": [
+     "Personal"
+    ]
+   },
+   {
+    "confirmed": true,
+    "due": "2027-01-03",
+    "effort": "unknown",
+    "evidence": [
+     {
+      "ref": "task",
+      "seen": "2026-12-20",
+      "source": "fixture:made-up"
+     },
+     {
+      "ref": "part of link",
+      "seen": "2026-12-20",
+      "source": "fixture:made-up"
+     }
+    ],
+    "facts": [
+     "due 2027-01-03",
+     "fixture:made-up",
+     "open"
+    ],
+    "key": "risk:Personal/Project:pr2,Personal/Task:t2",
+    "kind": "risk",
+    "next": "Do or move Send it",
+    "repeats": true,
+    "score": 8,
+    "timing": "by 2027-01-03",
+    "title": "Send it is due 2027-01-03 and is part of Real project",
+    "why_now": "an open task of it is due soon",
+    "workspaces": [
+     "Personal"
+    ]
+   }
+  ],
+  "found_late": [
+   {
+    "confirmed": false,
+    "due": "2026-12-31",
+    "effort": "low (estimate: one task to write)",
+    "evidence": [
+     {
+      "ref": "goal",
+      "seen": "2026-12-20",
+      "source": "fixture:made-up"
+     }
+    ],
+    "facts": [
+     "date 2026-12-31",
+     "fixture:made-up"
+    ],
+    "key": "neglected:Personal/Goal:g1",
+    "kind": "neglected",
+    "next": "Make a task for Ship it, move its date or drop it",
+    "repeats": false,
+    "score": 5,
+    "timing": "by 2026-12-31",
+    "title": "No open task moves Ship it",
+    "why_now": "its date is 2026-12-31, and no open task is part of it (its project is matched by the same title: inferred)",
+    "workspaces": [
+     "Personal"
+    ]
+   },
+   {
+    "confirmed": true,
+    "due": "2026-12-28",
+    "effort": "unknown",
+    "evidence": [
+     {
+      "ref": "task t-a",
+      "seen": "Dec 29, 2026",
+      "source": "Todoist"
+     }
+    ],
+    "facts": [
+     "due 2026-12-28",
+     "owed_by_jim",
+     "t-a",
+     "Pat"
+    ],
+    "key": "late:t-a",
+    "kind": "promise",
+    "next": "Do it, move its date or close it",
+    "records": [
+     "Task:todoist-t-a"
+    ],
+    "repeats": false,
+    "score": 6,
+    "ticket": null,
+    "timing": "by 2026-12-28",
+    "title": "t-a (Pat) is overdue since 2026-12-28",
+    "waits": false,
+    "why_now": "you owe it, and its date is written in the source"
+   },
+   {
+    "confirmed": true,
+    "due": "2026-12-20",
+    "effort": "unknown",
+    "evidence": [
+     {
+      "ref": "task t-c",
+      "seen": "Dec 29, 2026",
+      "source": "Todoist"
+     }
+    ],
+    "facts": [
+     "due 2026-12-20",
+     "owed_by_jim",
+     "t-c",
+     ""
+    ],
+    "key": "late:t-c",
+    "kind": "promise",
+    "next": "Do it, move its date or close it",
+    "records": [
+     "Task:todoist-t-c"
+    ],
+    "repeats": false,
+    "score": 5,
+    "ticket": null,
+    "timing": "by 2026-12-20",
+    "title": "t-c is overdue since 2026-12-20",
+    "waits": false,
+    "why_now": "you owe it, and its date is written in the source"
+   }
+  ],
+  "gone": [
+   {
+    "confirmed": false,
+    "due": "2026-12-31",
+    "effort": "low (estimate: one task to write)",
+    "evidence": [
+     {
+      "ref": "goal",
+      "seen": "2026-12-20",
+      "source": "fixture:made-up"
+     }
+    ],
+    "facts": [
+     "date 2026-12-31",
+     "fixture:made-up"
+    ],
+    "key": "neglected:Personal/Goal:g1",
+    "kind": "neglected",
+    "next": "Make a task for Ship it, move its date or drop it",
+    "repeats": false,
+    "score": 5,
+    "timing": "by 2026-12-31",
+    "title": "No open task moves Ship it",
+    "why_now": "its date is 2026-12-31, and no open task is part of it (its project is matched by the same title: inferred)",
+    "workspaces": [
+     "Personal"
+    ]
+   },
+   {
+    "confirmed": true,
+    "due": "2026-12-28",
+    "effort": "unknown",
+    "evidence": [
+     {
+      "ref": "task t-a",
+      "seen": "Dec 29, 2026",
+      "source": "Todoist"
+     }
+    ],
+    "facts": [
+     "due 2026-12-28",
+     "owed_by_jim",
+     "t-a",
+     "Pat"
+    ],
+    "key": "late:t-a",
+    "kind": "promise",
+    "next": "Do it, move its date or close it",
+    "records": [
+     "Task:todoist-t-a"
+    ],
+    "repeats": false,
+    "score": 6,
+    "ticket": null,
+    "timing": "by 2026-12-28",
+    "title": "t-a (Pat) is overdue since 2026-12-28",
+    "waits": false,
+    "why_now": "you owe it, and its date is written in the source"
+   },
+   {
+    "confirmed": true,
+    "due": "2026-12-20",
+    "effort": "unknown",
+    "evidence": [
+     {
+      "ref": "task t-c",
+      "seen": "Dec 29, 2026",
+      "source": "Todoist"
+     }
+    ],
+    "facts": [
+     "due 2026-12-20",
+     "owed_by_jim",
+     "t-c",
+     ""
+    ],
+    "key": "late:t-c",
+    "kind": "promise",
+    "next": "Do it, move its date or close it",
+    "records": [
+     "Task:todoist-t-c"
+    ],
+    "repeats": false,
+    "score": 5,
+    "ticket": null,
+    "timing": "by 2026-12-20",
+    "title": "t-c is overdue since 2026-12-20",
+    "waits": false,
+    "why_now": "you owe it, and its date is written in the source"
+   }
+  ],
+  "listed": [
+   {
+    "confirmed": false,
+    "due": "2026-12-31",
+    "effort": "low (estimate: one task to write)",
+    "evidence": [
+     {
+      "ref": "goal",
+      "seen": "2026-12-20",
+      "source": "fixture:made-up"
+     }
+    ],
+    "facts": [
+     "date 2026-12-31",
+     "fixture:made-up"
+    ],
+    "key": "neglected:Personal/Goal:g1",
+    "kind": "neglected",
+    "next": "Make a task for Ship it, move its date or drop it",
+    "repeats": false,
+    "score": 5,
+    "timing": "by 2026-12-31",
+    "title": "No open task moves Ship it",
+    "why_now": "its date is 2026-12-31, and no open task is part of it (its project is matched by the same title: inferred)",
+    "workspaces": [
+     "Personal"
+    ]
+   },
+   {
+    "confirmed": true,
+    "due": "2026-12-28",
+    "effort": "unknown",
+    "evidence": [
+     {
+      "ref": "task t-a",
+      "seen": "Dec 29, 2026",
+      "source": "Todoist"
+     }
+    ],
+    "facts": [
+     "due 2026-12-28",
+     "owed_by_jim",
+     "t-a",
+     "Pat"
+    ],
+    "key": "late:t-a",
+    "kind": "promise",
+    "next": "Do it, move its date or close it",
+    "records": [
+     "Task:todoist-t-a"
+    ],
+    "repeats": false,
+    "score": 6,
+    "ticket": null,
+    "timing": "by 2026-12-28",
+    "title": "t-a (Pat) is overdue since 2026-12-28",
+    "waits": false,
+    "why_now": "you owe it, and its date is written in the source"
+   },
+   {
+    "confirmed": true,
+    "due": "2026-12-20",
+    "effort": "unknown",
+    "evidence": [
+     {
+      "ref": "task t-c",
+      "seen": "Dec 29, 2026",
+      "source": "Todoist"
+     }
+    ],
+    "facts": [
+     "due 2026-12-20",
+     "owed_by_jim",
+     "t-c",
+     ""
+    ],
+    "key": "late:t-c",
+    "kind": "promise",
+    "next": "Do it, move its date or close it",
+    "records": [
+     "Task:todoist-t-c"
+    ],
+    "repeats": false,
+    "score": 5,
+    "ticket": null,
+    "timing": "by 2026-12-20",
+    "title": "t-c is overdue since 2026-12-20",
+    "waits": false,
+    "why_now": "you owe it, and its date is written in the source"
+   }
+  ],
+  "none": []
+ },
+ "quiet": [
+  "sig-a",
+  "sig-b"
+ ],
+ "ranks": [
+  [
+   3,
+   40
+  ],
+  [
+   3,
+   8
+  ],
+  [
+   1,
+   7
+  ],
+  [
+   1,
+   1
+  ],
+  [
+   0,
+   0
+  ],
+  [
+   0,
+   7
+  ],
+  [
+   2,
+   8
+  ],
+  [
+   2,
+   30
+  ],
+  [
+   4,
+   31
+  ],
+  [
+   5,
+   0
+  ]
+ ],
+ "text": "1. No open task moves Ship it (inferred): its date is 2026-12-31, and no open task is part of it (its project is matched by the same title: inferred). By 2026-12-31. Effort low (estimate: one task to write). Next: Make a task for Ship it, move its date or drop it. Sources: fixture:made-up, goal (2026-12-20). Code sig-dnkgefehon\n2. t-a (Pat) is overdue since 2026-12-28 (confirmed): you owe it, and its date is written in the source. By 2026-12-28. Effort unknown. Next: Do it, move its date or close it. Sources: Todoist, task t-a (Dec 29, 2026). Code sig-lmneamphdo\n3. t-c is overdue since 2026-12-20 (confirmed): you owe it, and its date is written in the source. By 2026-12-20. Effort unknown. Next: Do it, move its date or close it. Sources: Todoist, task t-c (Dec 29, 2026). Code sig-finkejoeng\nNot checked, so quiet does not mean nothing: Todoist",
+ "text_quiet": ""
+}

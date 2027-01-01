@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 import hashlib
 import itertools
 import json
+import pathlib
 import re
 import time
 import urllib.error
@@ -27,7 +28,16 @@ from lifeos.platform.jira import ticket_check
 TICKET = re.compile(r"^(?:LIFE|LOS8)-[0-9]{1,6}$")
 LINKED = re.compile(r"^[A-Z][A-Z0-9]{1,9}-[0-9]{1,7}$")
 TENANT = {"Personal": "personal"}
-FIELDS = "summary,status,issuelinks,parent,issuetype,created,description,subtasks"
+FIELDS = "summary,status,issuelinks,parent,issuetype,created,description,subtasks,labels,duedate"
+
+
+def release_name(path):
+    """The release folder a file of the package `lifeos` runs from, as tools/real_run/feature.py records it: the folder that holds `lifeos`."""
+    return next(folder.parent.name for folder in pathlib.Path(path).resolve().parents if folder.name == "lifeos")
+
+
+RELEASE = release_name(__file__)
+FEATURE_RESULTS = pathlib.Path("/var/lib/lifeos-feature-results/results.jsonl")  # written by root alone: tools/real_run/feature.py in life-os-v8
 TIMEOUT = 10
 WORK_JQL = (
     "(project = JFM OR assignee = currentUser()) AND statusCategory != Done AND issuetype != Epic "
@@ -46,7 +56,7 @@ OPEN_JQL = "project = JFM AND statusCategory != Done ORDER BY updated DESC"
 WORK_DEFAULT, WORK_MAX, SUMMARY_MAX = 15, 25, 120
 OPS = {
     "jira_ticket": (
-        "The canonical Jira record of one ticket as ids only: its key, status word, the tickets it blocks, the tickets that block it, its parent key, its type, its creation date and open_steps, the number of its unticked checkboxes and unfinished sub-tasks; never any text. With done_when=yes also the number of lines in its Done when list and a hash of them, or why there is no such list. Or ask before making a LOS8 ticket: give proposed (and no ticket) as JSON text with type, summary, description, parent, components and fix_versions; the answer is allow or refuse with a code, one sentence, the ticket to reuse and similar keys. Read only, with provenance.",
+        "The canonical Jira record of one ticket as ids only: its key, status word, the tickets it blocks, the tickets that block it, its parent key, its type, its creation date and open_steps, the number of its unticked checkboxes and unfinished sub-tasks, its due date and a hash of its description; never any text. With done_when=yes also the number of lines in its Done when list and a hash of them, or why there is no such list. Or ask before making a LOS8 ticket: give proposed (and no ticket) as JSON text with type, summary, description, parent, components and fix_versions; the answer is allow or refuse with a code, one sentence, the ticket to reuse and similar keys. Read only, with provenance.",
         {"ticket": ("str", False), "proposed": ("str", False), "done_when": ("str", False), "workspace": ("str", False)},
     ),
     "jira_open_work": (
@@ -101,6 +111,31 @@ def done_when(description):
     return {"count": len(lines), "sha256": hashlib.sha256(json.dumps(lines).encode()).hexdigest()}
 
 
+def feature_proven(key):
+    """Whether the newest feature check of this ticket is about the release that runs now and good enough: at least 40 real questions, 39 of every 40
+    right, no wrong value called confirmed, and a set that no builder wrote. What cannot be read proves nothing."""
+    def plain(name):
+        return re.sub(r"[^a-z0-9]", "", name.casefold())
+    try:
+        last = [one for one in map(json.loads, FEATURE_RESULTS.read_text(encoding="utf-8").splitlines()) if one["feature"] == key][-1]
+        asked, right, wrong = numbers = [last[name] for name in ("asked", "right", "wrongly_confirmed")]
+        writer, builders = plain(last["writer"]), [plain(name) for name in last["builders"]]
+        return (last["release"] == RELEASE and all(type(n) is int for n in numbers) and asked >= 40 and asked * 39 <= right * 40 <= asked * 40 and wrong == 0
+                and bool(writer and builders) and all(builders) and writer not in builders)
+    except (OSError, ValueError, LookupError, TypeError, AttributeError):
+        return False
+
+
+def _listed(key, fields):
+    """The Done when list of a ticket; for one with the label `feature`, none before its feature check has passed on the live release."""
+    labels = [str(label).casefold() for label in fields.get("labels") or []]
+    if "feature" not in labels and "no-feature" not in labels:  # code cannot tell a feature from the rest, so the ticket must say which it is
+        return {"count": 0, "sha256": None, "why": "no_feature_label"}
+    if "feature" in labels and not feature_proven(key):
+        return {"count": 0, "sha256": None, "why": "no_feature_result"}
+    return done_when(fields.get("description"))
+
+
 def _open_steps(fields):
     """How many checkboxes of the ticket's text are not ticked and how many of its sub-tasks are not done, or None when Jira did not say."""
     if "description" not in fields or not isinstance(fields.get("subtasks"), list):
@@ -151,8 +186,11 @@ def reader(base, email, token, opener=urllib.request.urlopen):
             "type": kind if isinstance(kind, str) else None,
             "created": created if isinstance(created, str) else None,  # a ticket moved from another project keeps its first date
             "open_steps": _open_steps(fields),
+            "due": fields.get("duedate") if isinstance(fields.get("duedate"), str) else None,
+            # what the ticket asks for, as a hash: ticking a box changes neither its words nor this
+            "text_sha256": hashlib.sha256(" ".join(_words(fields.get("description")).split()).encode()).hexdigest(),
             "_approval_event_id": approval_event.event_id("".join(_plain(fields.get("description"), []))),
-            **({"done_when": done_when(fields.get("description"))} if listed else {}),
+            **({"done_when": _listed(key, fields)} if listed else {}),
         }
 
     return fetch

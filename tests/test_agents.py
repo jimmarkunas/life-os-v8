@@ -960,9 +960,9 @@ class Connector(unittest.TestCase):
         if asked and self.old_gateway:
             return {}, "invalid_argument"
         now = agents.datetime.datetime.now(agents.zoneinfo.ZoneInfo("America/Chicago")).strftime("%b %d %Y, %I:%M %p CT")
-        return {"key": ticket, "blocked_by": [], "parent": "LOS8-30", "type": "Task", "created": "2026-12-26T09:00:00.000-0600", "open_steps": 0, **({"done_when": {"count": 2, "sha256": "f" * 64}} if asked else {}), "provenance": {"source": "jira", "key": ticket, "fetched_at": now}, **self.jira[ticket]}, ""
+        return {"key": ticket, "blocked_by": [], "parent": "LOS8-30", "type": "Task", "created": "2026-12-26T09:00:00.000-0600", "open_steps": 0, "approval_verified": self.approval, **({"done_when": {"count": 2, "sha256": "f" * 64}} if asked else {}), "provenance": {"source": "jira", "key": ticket, "fetched_at": now}, **self.jira[ticket]}, ""
 
-    old_gateway = False
+    old_gateway, approval = False, {"proven": False, "reason": "no_key_set"}
 
     def older(self, name):
         """This task as a connector without the lines had left it."""
@@ -1285,6 +1285,27 @@ class Connector(unittest.TestCase):
                 self.ends("close-7-bbbbbbbbbbbb-1", "A", said)
                 self.says_why(word)
                 self.assertEqual((len(self.tasks()), len(agents.due())), (4, waits))
+
+    def test_a_new_ticket_needs_an_approval_proven_to_be_jims_once_a_key_is_set_and_a_running_one_is_not_stopped(self):
+        no = lambda reason: {"proven": False, "reason": reason}
+        for proof, word in ((no("no_event"), "names no signed approval"), (no("not_his_key"), "not signed with Jim's"), (no("not_exact"), "does not say exactly yes"),
+                            (no("other_ticket"), "about another ticket"), (no("withdrawn"), "takes it back"), (no("unreadable"), "could not check it"), (no(["x"]), "could not check it"),
+                            (None, "could not check it"), ({"proven": "yes"}, "could not check it"), (no("no_key_set"), ""), ({"proven": True, "reason": None}, "")):  # fmt: skip
+            with self.subTest(proof=proof):
+                self.setUp()
+                self.approval = proof
+                self.proved()  # LOS8-1 runs: review, merge, proof and close come all the same
+                self.jira["LOS8-1"]["status"] = "Done"
+                self.ends("close-7-bbbbbbbbbbbb-1", "A", "[ticket LOS8-1 Done]\n[next LOS8-9]")
+                started = f"next-7-{'b' * 12}"
+                self.assertEqual(started in self.tasks(), not word)
+                self.says_why(f"held: LOS8-1 is Done; the next one did not start: the approval of LOS8-9 is not proven to be Jim's: " if word else f"finished: {started} with", word)
+                said = agents.reply("build-1")[0].count("no approval key is set yet")
+                self.assertEqual(said, int(proof == no("no_key_set")))  # once, not at every stage
+                if word:  # it goes on by itself when the approval is there
+                    self.approval = {"proven": True, "reason": None}
+                    agents.advance()
+                    self.assertIn(started, self.tasks())
 
     def test_what_runs_is_read_from_the_installed_file_and_the_health_answer(self):
         home, revision, other = agents.STATE / "home", "b" * 40, "c" * 40

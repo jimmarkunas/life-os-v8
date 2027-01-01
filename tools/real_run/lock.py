@@ -118,8 +118,11 @@ def same(starter, authors):
 
 def decide(place, now, new):
     """-> why this switch is allowed, or a refusal."""
-    if any(Path(new).rglob("__pycache__")):
-        refuse("the new folder holds __pycache__, which no run has looked at: delete it there")
+    why = proof(place, now, new)
+    return why if not any(Path(new).rglob("__pycache__")) else refuse("the new folder holds __pycache__, which no run has looked at: delete it there")
+
+
+def proof(place, now, new):
     if not (other := changed(now, new)):
         return "no file of the brain, or used by it, differs"
     sums = files(new)

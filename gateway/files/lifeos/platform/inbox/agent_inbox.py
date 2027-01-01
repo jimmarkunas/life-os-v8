@@ -6,6 +6,7 @@ are checked for secrets, personal data and synthetic hosts; one sender may add a
 the same key never adds a second row. Output is counts and fixed reason words only."""
 
 import hashlib
+import os
 import re
 from datetime import datetime, time, timedelta, timezone
 
@@ -50,16 +51,32 @@ _SECRET = re.compile(
             r"-----BEGIN [A-Z ]*PRIVATE KEY",
             r"ATATT[A-Za-z0-9_=-]{20,}",
             r"eyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{10,}\.",
-            r"\b[A-Fa-f0-9]{40,}\b",
+            r"\b(?![0-9a-f]{40}\b)[A-Fa-f0-9]{40,}\b",  # a git commit ID (40, lower case) is not one
             r"(?i:bearer\s+[A-Za-z0-9._~+/=-]{20,})",
             r"(?i:(?:password|passwd|secret|token|api[_-]?key)\s*[:=]\s*\S{8,})",
         )
     )
 )
-_PERSONAL = re.compile(
-    "|".join((r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", r"\b\d{3}-\d{2}-\d{4}\b", r"\b(?:\d[ -]?){13,16}\b"))
-)
-_SYNTHETIC_HOST = re.compile(r"(^|\.)(test|invalid|example|localhost)$|^example\.(com|org|net)$")
+_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_SSN = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
+_NUMBER = re.compile(r"\b(?:\d[ -]?){13,19}\b")
+_ISSUER = re.compile(r"^(?:4|5[1-5]|2(?:2[2-9]|[3-6]\d|7[01]|720)|3[0-9]|6(?:011|5|4[4-9]|2)|35)")
+_SYNTHETIC_HOST = re.compile(r"(^|\.)(test|invalid|example)$|^example\.(com|org|net)$")
+
+
+def _card(run):
+    """-> True for a card number: a real issuer prefix and the Luhn sum. Any other long digit string is a record ID."""
+    digits = re.sub(r"\D", "", run)
+    total = sum(sum(divmod(int(d) * (1 + i % 2), 10)) for i, d in enumerate(reversed(digits)))
+    return total % 10 == 0 and bool(_ISSUER.match(digits))
+
+
+def _personal(text):
+    """Somebody else's email address, a social security number or a card number. Jim's own addresses are named by the
+    server in LIFEOS_OWN_CONTACTS, split by `;`; none are written here."""
+    own = {one.strip().lower() for one in os.environ.get("LIFEOS_OWN_CONTACTS", "").split(";")}
+    return (any(found.lower() not in own for found in _EMAIL.findall(text)) or bool(_SSN.search(text))
+            or any(_card(found) for found in _NUMBER.findall(text)))
 
 
 def _text(value, limit, reason, required=False):
@@ -72,7 +89,7 @@ def _text(value, limit, reason, required=False):
         raise InboxError(f"{reason}_invalid")
     if _SECRET.search(text):
         raise InboxError(f"{reason}_has_secret")
-    if _PERSONAL.search(text):
+    if _personal(text):
         raise InboxError(f"{reason}_has_personal_data")
     return text
 

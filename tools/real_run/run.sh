@@ -78,6 +78,6 @@ systemd-run --unit=d01-run --pipe --wait --collect --quiet \
   -p ProtectSystem=strict -p ProtectHome=yes -p PrivateTmp=yes -p PrivateDevices=yes -p NoNewPrivileges=yes \
   -p CapabilityBoundingSet= -p InaccessiblePaths=/var/lib/lifeos-buzz-mcp -p ReadWritePaths="$run/state $run/out" \
   -p PrivateNetwork=yes -p RestrictAddressFamilies=AF_UNIX -p UMask=0077 \
-  -p MemoryMax=800M -p CPUQuota=100% -p RuntimeMaxSec=600 \
+  -p MemoryMax=800M -p CPUQuota=200% -p RuntimeMaxSec=600 \
   /bin/sh -c 'exec /usr/bin/python3 -s -B "$0" "$1" "$CREDENTIALS_DIRECTORY/questions" "$2"' "$run/ask.py" "$run/line/read" "$run/out/answers.json"
 python3 -I "$here/$judge" record "$run" "$code"

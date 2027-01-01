@@ -294,6 +294,7 @@ class Text(unittest.TestCase):
         self.assertIn("status: Done\ndue: 2027-02-01", first["text"])
         self.assertEqual([(p["ref"], p["basis"]) for p in top("What is the status of the harbour shed?")], [("jira:SYN-1", "inferred")])
         self.assertEqual(top("What is the status of SYN-7, the harbour shed?"), [])  # no other ticket stands in for it
+        self.assertEqual([p["ref"] for p in top("What is the status of the Q1-2027 harbour shed?")], ["jira:SYN-1"])  # no ticket number
         self.assertEqual(top("Is varnish the harbour oars done?", "pat"), [])  # pat holds no Bytalos
 
     def test_many_searches_at_once_take_turns_and_each_is_whole(self):  # SO-02 defect 4

@@ -1187,7 +1187,8 @@ def _meant(question, records, guessed=None):
     named = {i for i, name in names.items() if 2 <= len(name) and name <= asked and (len(name) > 2 or tells(name) or name == whole[i])}
     if named or not _OF_A_TASK.search(question):
         return named
-    if numbers:  # a ticket named by its number and not held: no other one stands in for it
+    projects = {str(r["ticket"]).rpartition("-")[0] for r in records if r.get("ticket")}
+    if any(n.rpartition("-")[0] in projects for n in numbers):  # a ticket not held gets no stand-in; "Q1-2027" is no ticket
         return set()
     if named := {i for i, t in parts.items() if len(name := _said(re.sub(r"^\W*\w+", "", t))) >= 2 and name <= asked}:
         guessed |= named

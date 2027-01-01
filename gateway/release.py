@@ -28,8 +28,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 FROZEN = "https://raw.githubusercontent.com/jimmarkunas/life-os-v7"  # public
 OWN = "gateway/files/"
 PACKAGES = "gateway/packages.txt"
-GRANTS = ("gateway/goals_save.grants.json", "gateway/app_chats.grants.json", "gateway/dcc_briefing.grants.json", "gateway/test_brain.grants.json")
-ACCESS = {"lifeos/platform/mcp_access.json": ("tool_purpose", "grants"), "lifeos/platform/capability_catalog.json": ("capabilities",)}
+GRANTS = ("gateway/goals_save.grants.json", "gateway/app_chats.grants.json", "gateway/dcc_briefing.grants.json", "gateway/test_brain.grants.json", "gateway/real_brain.grants.json")
+ACCESS = {"lifeos/platform/mcp_access.json": ("tool_purpose", "grants"), "lifeos/platform/capability_catalog.json": ("principals", "capabilities")}
 _PATH = re.compile(r"(?!.*\.\.)[A-Za-z0-9_][A-Za-z0-9_./-]*")
 
 
@@ -111,7 +111,7 @@ def granted(commit, whole):
     kept = [json.loads(git("show", f"{commit}:{name}")) for name in GRANTS]
     for path, parts in ACCESS.items():
         document = json.loads(whole[path])
-        for rows, part in ((rows, part) for rows in kept for part in parts):
+        for rows, part in ((rows, part) for rows in kept for part in parts if part in rows):  # only a file with a new principal names one
             if isinstance(rows[part], dict):
                 document[part].update(rows[part])
             else:

@@ -1497,26 +1497,29 @@ def unreleased(pr, revision):
 
 def widened(live, revision):
     """What a gateway release of `revision` allows that the one of `live` does not, or changes where that cannot be told, by name; None when the two
-    cannot be compared. Both are made by their own gateway/release.py, without V7's other files: those are compared by their sha256. What V8's own
-    code does with a login's rows is not seen here: a change of that code is stopped by PROVEN_FIRST."""
+    cannot be compared. Both are made by the gateway/release.py of the one that runs, without V7's other files: those are compared by their sha256. A
+    new release.py is never run here: it stops before that. What V8's own code does with a login's rows is not seen: PROVEN_FIRST stops its changes."""
     def git(*words):
         return subprocess.run(["git", "-C", str(ORCA_REPO), *words], check=True, capture_output=True, timeout=60).stdout
     def made(commit):
         maker = {"__name__": "release", "__file__": str(ORCA_REPO / "gateway" / "release.py")}
-        exec(git("show", f"{commit}:gateway/release.py"), maker)
+        exec(program, maker)
         mine, (old, v7) = maker["own"](commit), maker["base"](git("show", f"{commit}:gateway/base.txt").decode())
         whole = maker["granted"](commit, {**{path: maker["frozen"](old, path, v7[path]) for path in maker["ACCESS"] if path not in mine}, **mine})
         sums = {**v7, **{path: hashlib.sha256(body).hexdigest() for path, body in mine.items()}}
-        how = {name: git("ls-tree", commit, name) for name in ("gateway/release.py", "gateway/packages.txt")}
-        return whole, sums, v7.keys() - mine.keys(), how
+        return whole, sums, v7.keys() - mine.keys()
     try:
         git("fetch", "-q", "origin")
-        (was, old, v7, how), (now, new, newer, hows) = made(live), made(revision)
+        other = [name for name in ("gateway/release.py", "gateway/packages.txt") if git("ls-tree", live, name) != git("ls-tree", revision, name)]
+        if "gateway/release.py" in other:
+            return other
+        program = git("show", f"{live}:gateway/release.py")
+        (was, old, v7), (now, new, newer) = made(live), made(revision)
         rows = more(*({path: json.loads(body) for path, body in whole.items() if path.endswith(".json")} for whole in (was, now)))
     except (Exception, SystemExit):  # whatever stops a release stops this too
         return None
     fixed = v7 | newer | {path for path in {*old, *new} if "credential" in path.lower()}
-    return [name for name in how if how[name] != hows[name]] + sorted(path for path in fixed if old.get(path) != new.get(path)) + rows
+    return other + sorted(path for path in fixed if old.get(path) != new.get(path)) + rows
 
 
 def more(before, after, at=""):

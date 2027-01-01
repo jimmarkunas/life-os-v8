@@ -1477,8 +1477,6 @@ class Connector(unittest.TestCase):
         self.assertEqual(agents.more({"grants": [row]}, {"grants": []}), [])
         self.assertEqual(agents.more({}, {"grants": []}), ["grants"])
         self.assertEqual(agents.more([{"name": "a summary", "kind": "read", "summary": "x"}], [{"name": "a summary", "kind": "publish", "summary": "y"}]), ["a summary kind"])
-        with mock.patch.object(agents, "ORCA_REPO", agents.STATE):  # no repository
-            self.assertIsNone(agents.widened("c" * 40, self.MERGE))
 
     def test_what_is_live_already_or_not_covered_or_not_green_starts_no_release(self):
         older = (False, "the live Edge Gateway runs an older one")
@@ -1641,6 +1639,31 @@ class Connector(unittest.TestCase):
                 self.assertEqual(agents.edge("jira_ticket", ticket="K"), want)
                 asked = [json.loads(call.kwargs["input"])["params"]["name"] for call in ran.call_args_list]
                 self.assertEqual(asked, ["buzz_read", "buzz_capabilities", "buzz_read"][:len(answers)])
+
+
+class NewReleaseProgram(unittest.TestCase):
+    """With real git: the class above puts a stand-in for every program."""
+
+    def test_it_stops_and_nothing_of_it_runs(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        repo, ran = folder / "repo", folder / "ran"
+        (repo / "gateway").mkdir(parents=True)
+
+        def git(*words):
+            return agents.subprocess.run(["git", "-C", str(repo), "-c", "user.name=x", "-c", "user.email=x", *words], check=True, capture_output=True, text=True).stdout.strip()
+        git("init", "-q")
+        git("remote", "add", "origin", str(repo))
+        commits, works = [], "ACCESS, own, base, granted = {}, lambda _: {}, lambda _: ('', {}), lambda _, whole: whole\n"
+        (repo / "gateway" / "base.txt").write_text("")
+        for program in (works, works + f"open({str(ran)!r}, 'w').close()"):
+            (repo / "gateway" / "release.py").write_text(program)
+            git("add", ".")
+            git("commit", "-q", "-m", "x")
+            commits.append(git("rev-parse", "HEAD"))
+        with mock.patch.object(agents, "ORCA_REPO", repo):
+            self.assertEqual((agents.widened(*commits), ran.exists()), (["gateway/release.py"], False))
+            self.assertEqual(agents.widened(commits[0], commits[0]), [])  # the program that runs already is run
+            self.assertIsNone(agents.widened(commits[0], "c" * 40))  # cannot be compared
 
 
 if __name__ == "__main__":

@@ -275,6 +275,25 @@ class FixerTests(unittest.TestCase):
         self.assertEqual([b["child_page"]["title"] for b in kept if b["type"] == "child_page"], ["Two", "Two"])
 
 
+    def test_a_restore_after_a_split_killed_in_the_old_version_takes_the_ids_from_its_journal(self):
+        on = {fixer.SWITCH: "on", "NOTION_FIXER_BACKUP_DIR": self.backups}
+        manifest, policy, fake = world()
+        fake.pages[ident(2)]["properties"] = {"Name": {"type": "title", "title": [text("Big page")]}}
+        before = [b["id"] for b in fake.kids[ident(2)]]
+        self.assertEqual(self.run_fixer(fake, manifest, policy, True, **on)["changed"], {"split": 1, "relinked": 1})
+        path = os.path.join(self.backups, next(f for f in os.listdir(self.backups) if f.startswith(ident(2))))
+        with open(path) as handle:
+            copy = json.load(handle)
+        self.assertTrue(copy["made"] and copy["headings"])
+        with open(path, "w") as handle:  # the old version had not yet written what it made into the copy, only into its journal
+            json.dump({**copy, "made": [], "headings": []}, handle)
+        with open(self.env["NOTION_FIXER_STATE"] + ".journal", "w") as handle:
+            json.dump({"page": copy["page_id"], "saved": path, "made": copy["made"], "headings": copy["headings"]}, handle)
+        done = fixer.restore(path, fake, self.env["NOTION_FIXER_STATE"])
+        self.assertEqual(done["result"], "restored")
+        self.assertEqual([b["id"] for b in fake.kids[ident(2)]], before)
+        self.assertFalse(os.path.exists(self.env["NOTION_FIXER_STATE"] + ".journal"))
+
     def test_only_a_whole_policy_list_opens_the_gate_whatever_the_environment_holds(self):
         on = {fixer.SWITCH: "on", "NOTION_FIXER_BACKUP_DIR": self.backups}
         manifest, policy, fake = world()

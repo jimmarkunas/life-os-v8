@@ -8,7 +8,7 @@ with each caller.
 
 def plain_text(rich_text):
     """Join Notion rich-text fragments without changing spacing or trimming the result."""
-    return "".join(str(part.get("plain_text") or "") for part in rich_text or () if isinstance(part, dict))
+    return "".join(part.get("plain_text", "") for part in rich_text or ())
 
 
 def _pages(read, path, body, limit, missing_cursor, limit_error, strict):

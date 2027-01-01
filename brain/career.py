@@ -272,7 +272,9 @@ def _databases(readers, table):
         seen.add(kind)
         try:
             found = []
-            for page in reading.database_rows(readers, ref.split(":", 1)[1], max_pages=100, require_cursor=True, limit_error="too many rows"):
+            for page in reading.database_rows(
+                readers, ref.split(":", 1)[1], max_pages=100, require_cursor=True, limit_error="too many rows", strict=True
+            ):
                 cells = {n: load._prop(p) for n, p in page["properties"].items()}
                 day = str(page.get("last_edited_time") or readers.today())[:10]
                 if kind == "skills":

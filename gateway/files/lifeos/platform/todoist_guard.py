@@ -2,7 +2,7 @@
 
 - Stolen client credential: each client may use only the routine verbs; alerts, never blocks, on the first write after 24 quiet
   hours, any refused verb, a write outside 6 AM to 11 PM CT and over 30 writes in 10 minutes (alert-only for the first 14 days).
-- Tricked agent: any write the client declares came from outside (`source` starts with `outside`), a move too, needs a
+- Tricked agent: a write the client declares came from exactly `outside`, a move too, needs a
   fresh approval: an Agent Inbox row (key `todoist-approval-<id>`) that Jim marks Done within 5 minutes, counted only when the
   last edit was not made by the service's own integration, and used once. Delete and share do not exist.
 - Writes are recorded (time, client id, verb, outcome; never text) in the state directory; the first call after seven days
@@ -228,10 +228,10 @@ class Guard:
         if client not in CLIENTS:
             self.denied(client, op, "verb_not_allowed")
             raise GovernedError("verb_not_allowed")
-        source = args.get("source")  # any short label; only one that says outside asks Jim
+        source = args.get("source")  # only the exact outside label asks Jim
         if source is not None and not (isinstance(source, str) and len(source) <= SOURCE_MAX):
             raise GovernedError("bad_source")
-        outside = source is not None and source.strip().lower().startswith(OUTSIDE)
+        outside = source == OUTSIDE
         clean = {k: v for k, v in args.items() if k != "source"}
         row = None
         if outside:

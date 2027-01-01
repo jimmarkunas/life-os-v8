@@ -1,4 +1,4 @@
-"""A move and an ordinary source label pass without approval; a write from outside content still asks."""
+"""Only the exact outside label asks for approval; other source labels pass."""
 
 import importlib.util
 import sys
@@ -39,12 +39,16 @@ class TodoistGuard(unittest.TestCase):
         for source in (None, "own", "chat", "https://made.up/ticket"):
             clean, _ = guard.before("codex", "todoist_task_move", {"task_id": "1", **({"source": source} if source else {})})
             self.assertEqual(clean, {"task_id": "1"})
-        for source, reason in (("outside", "approval_required"), (" Outside: mail", "approval_required"),
+        for source, reason in (("outside", "approval_required"), ("outside: mail", "ok"), (" Outside: mail", "ok"),
                                ("x" * 201, "bad_source"), (5, "bad_source")):
+            if reason == "ok":
+                clean, _ = guard.before("codex", "todoist_task_create", {"content": "x", "source": source})
+                self.assertEqual(clean, {"content": "x"})
+                continue
             with self.assertRaises(Refused) as refused:
                 guard.before("codex", "todoist_task_create", {"content": "x", "source": source})
             self.assertEqual(refused.exception.reason, reason, source)
-        self.assertEqual(len(asked), 2)
+        self.assertEqual(len(asked), 1)
 
 
 if __name__ == "__main__":

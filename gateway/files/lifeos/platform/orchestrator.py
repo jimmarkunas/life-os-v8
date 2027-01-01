@@ -86,7 +86,6 @@ def _client_of(args):  # the gateway client of the verified caller, None when it
 
 RELEASED = ("Agent Go", "In Progress")
 TICKET = re.compile(r"^(?:LIFE|LOS8)-[0-9]{1,6}$")  # a dispatch key: LIFE (this project) or LOS8 (project life-os-v8)
-LIFE_TICKET = re.compile(r"^LIFE-[0-9]{1,6}$")  # status reads stay LIFE only
 V8_TICKET = re.compile(r"^LOS8-[0-9]{1,6}$")
 V8_PROJECT = "life-os-v8"  # the `project` a window's registry row carries when the window is bound to V8; no row carries one unless the registry says so
 IDEM = re.compile(r"^[A-Za-z0-9_.:@-]{1,128}$")
@@ -119,7 +118,7 @@ FIELDS = {
 }
 OPS = {
     "agent_status": (
-        "Every agent's identity, whether it is online as Concord reports it and its last status, with the time (Concord/Orca gateway; read-only). With ticket (LIFE-nnn) it also returns `task` (that ticket's last Concord event) and `claims` (the tasks Concord shows for it, their file overlaps and the registered agents; read-only, nothing is held or refused).",
+        "Every agent's identity, whether it is online as Concord reports it and its last status, with the time (Concord/Orca gateway; read-only). With ticket (LIFE-nnn) it also returns `task` (that ticket's last Concord event) and `claims` (the tasks Concord shows for it, their file overlaps and the registered agents; read-only, nothing is held or refused). With ticket (LOS8-nnn) `agents` holds only those whose ticket it is.",
         {"ticket": ("str", False)},
     ),
     "agent_dispatch": (
@@ -1020,10 +1019,14 @@ def run(op, args, state):
     wire = state.get("gateway") or gateway
     if op == "agent_status":
         ticket = args.get("ticket")
-        if ticket is not None and not (isinstance(ticket, str) and LIFE_TICKET.match(ticket)):
+        if ticket is not None and not (isinstance(ticket, str) and TICKET.match(ticket)):
             raise OrchestratorError("invalid_argument")
-        reply = wire("agent_status", client, {"ticket": ticket} if ticket else {})
-        return _with_windows(_data(reply), args, state)
+        v8 = bool(ticket) and bool(V8_TICKET.match(ticket))  # Concord holds no LOS8 tickets: ask it for all, and keep this ticket's agents
+        reply = wire("agent_status", client, {"ticket": ticket} if ticket and not v8 else {})
+        data = _with_windows(_data(reply), args, state)
+        if v8:
+            data = {**data, "agents": [one for one in data["agents"] if isinstance(one, dict) and one.get("ticket") == ticket]}
+        return data
     if op == "agent_messages":
         extra = {k: args[k] for k in ("limit", "cursor") if k in args}
         return _data(wire("agent_messages", client, extra))

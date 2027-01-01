@@ -120,9 +120,11 @@ _awake_allowed = True
 
 def _awake_command(pid):
     try:
-        done = subprocess.run(["/bin/ps", "-o", "comm=", "-p", str(pid)], capture_output=True,
-                              text=True, timeout=2, check=False)
-        return done.stdout.strip()
+        command = ps("command", pid)
+        if command is None:
+            return None
+        argv = shlex.split(command)
+        return argv[0] if argv else None
     except (OSError, subprocess.TimeoutExpired):
         return None  # unknown is not the same as gone: never risk a second holder
 
@@ -203,19 +205,47 @@ def _awake_sync(tasks, now=None):
 
 
 def read(path):
-    try:
-        found = json.loads(path.read_text(encoding="utf-8"))
-        return found if isinstance(found, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    path = Path(path)
+    def load():
+        try:
+            found = json.loads(once(("raw", path), lambda: path.read_text(encoding="utf-8")))
+            return found if isinstance(found, dict) else {}
+        except (OSError, ValueError):
+            return {}
+    return once(("read", path), load)
+
+
+def fresh(path):
+    """Re-read a record after taking its lock, even inside a snapshot."""
+    path = Path(path)
+    if _seen is not None:
+        _seen.pop(("read", path), None)
+        _seen.pop(("raw", path), None)
+    return read(path)
 
 
 def write(path, record):
+    path = Path(path)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{os.getpid()}")
     with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as out:
         json.dump(record, out)
     os.replace(temporary, path)
+    if _seen is not None:
+        _seen[("read", path)] = record
+        _seen.pop(("raw", path), None)
+        if path.parent == STATE / "windows":
+            _seen.pop("chats", None)
+    if path.parent == STATE / "tasks":
+        index_path = STATE / "open-tasks.json"
+        index = (_seen.get(("read", index_path), {}) if _seen is not None else read(index_path))
+        ids = set(index.get("ids", []))
+        task = record.get("task")
+        if task and record.get("state") in ("sent", "taken") and not record.get("answer_to"):
+            ids.add(task)
+        elif task:
+            ids.discard(task)
+        write(index_path, {"ids": sorted(ids), "scan_at": index.get("scan_at", 0)})
 
 
 def locked(name="lock", wait=True):
@@ -253,23 +283,53 @@ def once(key, look):
 
 
 def ps(field, pid):
-    return once(("ps", field, str(pid)), lambda: _ps(field, pid))
+    def lookup():
+        table = process_table()
+        return table.get(str(pid), {}).get(field, "") if table is not None else None
+    return once(("ps", field, str(pid)), lookup)
 
 
-def _ps(field, pid):
-    # One clock and language for everyone: a chat and a sender with different settings must read the same start time.
-    done = subprocess.run(["/bin/ps", "-o", field + "=", "-p", str(pid)], capture_output=True, text=True, check=False,
-                          env={"LC_ALL": "C", "TZ": "UTC"})
-    return done.stdout.strip()
+def process_table():
+    def load():
+        try:
+            done = subprocess.run(["/bin/ps", "-axo", "pid=PID,ppid=PPID,lstart=START,comm=COMM,command=COMMAND"],
+                                  capture_output=True, text=True, timeout=2, check=False,
+                                  env={"LC_ALL": "C", "TZ": "UTC"})
+        except subprocess.TimeoutExpired:
+            return None
+        if done.returncode != 0:
+            return None
+        table = {}
+        output = done.stdout if isinstance(done.stdout, str) else ""
+        lines = output.splitlines()
+        if not lines:
+            return table
+        header = lines[0]
+        columns = {name: header.find(name) for name in ("PID", "PPID", "START", "COMM", "COMMAND")}
+        if any(pos < 0 for pos in columns.values()):
+            return table
+        for line in lines[1:]:
+            bits = line.split(None, 7)
+            if len(bits) < 8:
+                continue
+            pid, ppid, started = bits[0], bits[1], " ".join(bits[2:7])
+            comm = line[columns["COMM"]:columns["COMMAND"] - 1].strip()
+            command = line[columns["COMMAND"]:].strip()
+            if pid.isdigit() and ppid.isdigit():
+                table[pid] = {"pid": pid, "ppid": ppid, "lstart": started,
+                              "command": command, "comm": comm}
+        return table
+    return once("process-table", load)
 
 
 def parents(pid):
     """[(pid, command)] from this process up. VS Code runs its extensions, and so their chats, under 'Code Helper (Plugin)'."""
-    chain = []
-    while str(pid).isdigit() and int(pid) > 1 and len(chain) < 25:
-        chain.append((int(pid), ps("command", pid)))
-        pid = ps("ppid", pid)
-    return chain
+    with snapshot():
+        chain = []
+        while str(pid).isdigit() and int(pid) > 1 and len(chain) < 25:
+            chain.append((int(pid), ps("command", pid) or ""))
+            pid = ps("ppid", pid)
+        return chain
 
 
 def window(name):
@@ -417,15 +477,10 @@ def background_running(chat, me=0):
     if not chat.get("pid"):
         return False
     try:
-        done = once("processes", lambda: subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True, timeout=2,
-                                                        check=False))
-        output = done.stdout if isinstance(done.stdout, str) else ""
-        rows = {}
-        for line in output.splitlines():
-            bits = line.strip().split(None, 2)
-            if len(bits) < 3 or not bits[0].isdigit() or not bits[1].isdigit():
-                continue
-            rows[int(bits[0])] = (int(bits[1]), bits[2])
+        table = process_table()
+        if table is None:
+            return True
+        rows = {int(pid): (int(row["ppid"]), row["command"]) for pid, row in table.items()}
         ignore = {pid for pid, _ in parents(me)} if me else set()
         active = [int(chat["pid"])]
         while active:
@@ -475,12 +530,17 @@ def all_tasks(lock=True, hurry=False):
     writes = bool(held) or not lock
     with held or nullcontext(), snapshot():
         for path in sorted((STATE / "tasks").glob("*.json")):
+            try:
+                if now - path.stat().st_mtime > 86400:
+                    continue
+            except OSError:
+                continue
             task = read(path)
             chat = chat_of(task.get("session", ""))
             idle_at = task.get("last_turn_at", task.get("taken", now))
             if task.get("state") == "taken" and (now - task.get("taken", now) >= TAKEN_MAX or
                     not turning(chat) and now - idle_at >= IDLE and not background_running(chat)):
-                current = read(path)  # re-read under the lock before expiring it
+                current = fresh(path)  # re-read under the lock before expiring it
                 if not writes:
                     task = dict(current, state="stopped", stopped_at=now) if current.get("state") == "taken" else current
                 elif current.get("state") == "taken":
@@ -514,7 +574,88 @@ def new_tasks():
 
 
 def open_tasks(lock=True, hurry=False):
-    return [t for t in all_tasks(lock, hurry) if is_open(t) and not t.get("answer_to")]  # an answer on its way back is nobody's job
+    def find():
+        tasks, stopped, now = [], [], time.time()
+        index_path = STATE / "open-tasks.json"
+        held = lock_soon() if lock and hurry else locked() if lock else None
+        writes = bool(held) or not lock
+        with held or nullcontext():
+            index = read(index_path)
+            ids, scanned = set(index.get("ids", [])), index.get("scan_at", 0)
+            for path in (STATE / "tasks").glob("*.json"):
+                try:
+                    modified = path.stat().st_mtime
+                except OSError:
+                    continue
+                if now - modified > 86400 or modified <= scanned:
+                    continue
+                task = pending_task(path, modified, now)
+                if task.get("task"):
+                    if is_open(task) and not task.get("answer_to"):
+                        ids.add(task["task"])
+                    else:
+                        ids.discard(task["task"])
+            for task_id in sorted(ids):
+                if not TASK.fullmatch(task_id):
+                    ids.discard(task_id)
+                    continue
+                path = task_path(task_id)
+                try:
+                    if now - path.stat().st_mtime > 86400:
+                        ids.discard(task_id)
+                        continue
+                except OSError:
+                    ids.discard(task_id)
+                    continue
+                task = read(path)
+                if not task:
+                    ids.discard(task_id)
+                    continue
+                chat = named(task.get("session", ""))
+                idle_at = task.get("last_turn_at", task.get("taken", now))
+                if task.get("state") == "taken" and (now - task.get("taken", now) >= TAKEN_MAX or
+                        not turning(chat) and now - idle_at >= IDLE and not background_running(chat)):
+                    current = fresh(path) if writes else task
+                    if current.get("state") == "taken":
+                        task = dict(current, state="stopped", stopped_at=now)
+                        if writes:
+                            write(path, task)
+                        if writes and task.get("reply_to"):
+                            stopped.append(task)
+                    else:
+                        task = current
+                if task.get("state") == "stopped" and task.get("reply_to") and task not in stopped:
+                    stopped.append(task)
+                if is_open(task) and not task.get("answer_to"):
+                    tasks.append(task)
+                else:
+                    ids.discard(task_id)
+            if writes:
+                write(index_path, {"ids": sorted(ids), "scan_at": time.time()})
+        if held:
+            for task in stopped:
+                send_back(task, f"{task['name'].upper()} stopped task {task['task']} at "
+                          f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(task['stopped_at']))}. Last words:\n\n"
+                          f"{task.get('last_words') or '(none)'}")
+        return tasks
+    return once("open-tasks", find)
+
+
+def pending_task(path, modified=None, now=None):
+    """Read a recent task once; decode only records that can still be open."""
+    path = Path(path)
+    now = time.time() if now is None else now
+    try:
+        raw = once(("raw", path), lambda: path.read_text(encoding="utf-8"))
+        state = re.search(r'(?:\{|,)\s*"state"\s*:\s*"(sent|taken)"', raw)
+        if not state or re.search(r'(?:\{|,)\s*"answer_to"\s*:', raw):
+            return {}
+        if state.group(1) == "sent" and (modified is None or now - modified >= TAKE_BY):
+            return {}
+        found = json.loads(raw)
+        return found if isinstance(found, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
 def used_at(chat):
@@ -530,7 +671,27 @@ def used_at(chat):
 
 def app_records():
     """The Claude app's own record of each of its chats. The app may change these files one day; then every chat counts as opened by Jim."""
-    return once("app", lambda: [about for about in map(read, APP_FILES.glob("*/*/local_*.json")) if about.get("cliSessionId")])
+    def load():
+        index_path = STATE / "app-records.json"
+        previous = read(index_path).get("files", {})
+        current, records = {}, []
+        for path in APP_FILES.glob("*/*/local_*.json"):
+            try:
+                info = path.stat()
+                stamp = [info.st_mtime_ns, info.st_size]
+            except OSError:
+                continue
+            key, saved = str(path), previous.get(str(path), {})
+            about = saved.get("record", {}) if saved.get("stamp") == stamp else read(path)
+            record = {field: about[field] for field in ("cliSessionId", "sessionId", "isArchived", "lastFocusedAt",
+                                                        "spawnedFrom") if field in about}
+            current[key] = {"stamp": stamp, "record": record}
+            if record.get("cliSessionId"):
+                records.append(record)
+        if current != previous:
+            write(index_path, {"files": current})
+        return records
+    return once("app", load)
 
 
 LAYOUT_FRESH = 600  # seconds a layout reading of the Claude app counts; older, an app chat's place is unknown
@@ -864,7 +1025,16 @@ def turning(chat):
 
 def live(chat):
     """Is the process that hosts this chat still the same one?"""
-    return bool(chat) and ps("lstart", chat["pid"]) == chat["began"] != ""
+    started = ps("lstart", chat["pid"]) if chat else ""
+    return bool(chat) and (started is None or started == chat["began"] != "")
+
+
+def command_name(command):
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return ""
+    return Path(argv[0]).name.lower() if argv else ""
 
 
 def wording(task):
@@ -1051,10 +1221,31 @@ def take(task, session):
         return found
 
 
-def reply(task):
-    found = next((one for one in all_tasks(hurry=True) if one.get("task") == task), {}) if TASK.fullmatch(task) else {}
+def reply(task, hurry=False):
+    found = read(task_path(task)) if TASK.fullmatch(task) else {}
     if not found:
         return "refused no_such_task", 8
+    if found.get("state") == "taken":
+        chat = named(found.get("session", ""))
+        now = time.time()
+        idle_at = found.get("last_turn_at", found.get("taken", now))
+        expired = (now - found.get("taken", now) >= TAKEN_MAX or
+                   not turning(chat) and now - idle_at >= IDLE and not background_running(chat))
+        if expired:
+            held = lock_soon() if hurry else locked()
+            with held or nullcontext():
+                current = fresh(task_path(task))
+                if current.get("state") == "taken" and held:
+                    found = dict(current, state="stopped", stopped_at=now)
+                    write(task_path(task), found)
+                elif current.get("state") == "taken":
+                    found = dict(current, state="stopped", stopped_at=now)
+                else:
+                    found = current
+            if held and found.get("reply_to"):
+                send_back(found, f"{found['name'].upper()} stopped task {task} at "
+                          f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(found['stopped_at']))}. Last words:\n\n"
+                          f"{found.get('last_words') or '(none)'}")
     if found["state"] == "answered":
         return f"answered {found['name']} {task}\n{found['answer']}{trail(found)}", 0
     if found["state"] == "stopped":
@@ -1100,6 +1291,11 @@ def misplaced_mark(said, task):
 
 
 def hook(kind, event, me):
+    with snapshot():
+        return _hook(kind, event, me)
+
+
+def _hook(kind, event, me):
     """One lifecycle event from the chat itself. -> what to print, usually nothing."""
     session, what = str(event.get("session_id") or ""), event.get("hook_event_name")
     if not session or event.get("agent_id"):  # a subagent is not a chat of its own
@@ -1136,13 +1332,15 @@ def hook(kind, event, me):
     nameless = app and (by or not live(named(session))) or given and os.environ.get("ORCA_AGENT_SESSION_ID") and not live(named(session))
     if what == "SessionStart" or what == "UserPromptSubmit" and (nameless or wanted):
         chain = parents(me)
-        programs = [(pid, os.path.basename(ps("comm", pid))) for pid, _ in chain]
-        host = next((pid for pid, program in programs if program == kind), None)
+        programs = [(pid, os.path.basename(ps("comm", pid) or "").lower(),
+                     command_name(ps("command", pid) or "")) for pid, _ in chain]
+        host = next((pid for pid, native, executable in programs if kind in (native, executable)), None)
         orca = ORCA_CHAT.fullmatch(os.environ.get("ORCA_AGENT_SESSION_ID", ""))
         place = "vscode" if any("Code Helper (Plugin)" in command for _, command in chain) else "orca" if orca else ""
         if place != "vscode" and desktop:  # the Claude app sets this for its own chats
             place = "" if orca else "claude-app"  # both marks: it cannot tell which one it is
-        if (place != "vscode" or kind == "claude") and sum(program in ("claude", "codex") for _, program in programs) != 1:
+        if (place != "vscode" or kind == "claude") and sum(bool({native, executable} & {"claude", "codex"})
+                                                                for _, native, executable in programs) != 1:
             place = ""  # an agent that a chat runs is inside that chat's window, or has its variable, but it is not that chat
         if host and (place, kind) in STEMS:
             with locked():  # two chats that open at once get two names
@@ -1165,7 +1363,7 @@ def hook(kind, event, me):
                 unname(session, keep=name)  # Orca and VS Code can open the same Codex thread: it has only its newest name
                 write(STATE / "windows" / f"{name}.json", {**({"manual_name": True} if wanted or previous.get("manual_name") else {}),
                                                            "name": name, "kind": kind, "session": session, "pid": host,
-                                                           "began": ps("lstart", host), "program": ps("comm", host),
+                                                           "began": ps("lstart", host) or "", "program": ps("comm", host) or "",
                                                            "orca": orca.group(1) if place == "orca" else "",
                                                            "transcript": str(event.get("transcript_path") or "") if app else "",
                                                            "log": str(event.get("transcript_path") or ""),
@@ -2018,9 +2216,10 @@ def gateway(command, text):
     if verb == "natives" and not words:
         return "{}", 0
     if verb == "window" and len(words) in (3, 4) and words[1].isdigit():  # which chat runs the bridge that just signed a post?
-        chain = parents(words[1])
-        ours = chain and f" --credential {name}" in chain[0][1] and "lifeos_mcp_stdio.py" in chain[0][1]
-        began = subprocess.run(["/bin/ps", "-o", "lstart=", "-p", words[1]], capture_output=True, text=True, check=False).stdout  # local time, as the bridge wrote it
+        with snapshot():
+            chain = parents(words[1])
+            ours = chain and f" --credential {name}" in chain[0][1] and "lifeos_mcp_stdio.py" in chain[0][1]
+            began = ps("lstart", words[1]) or ""
         return (whoami([pid for pid, _ in chain], *words[3:]) if ours and "_".join(began.split()) == words[2] else ""), 0
     if verb == "start" and 3 <= len(words) <= 5:
         until = time.time() + START_BY
@@ -2054,7 +2253,7 @@ def gateway(command, text):
         return cancel(*words)
     with snapshot():
         row = rows().get(name)
-        said = reply(words[1])[0] if verb == "reply" and len(words) in (2, 3) else ""
+        said = reply(words[1], hurry=True)[0] if verb == "reply" and len(words) in (2, 3) else ""
     if verb == "status" and len(words) in (1, 2):
         return row or f"none_live {name}", 0
     row = row or f"{name} - vscode registered 0 ended state=finished project=life-os-v8"
@@ -2116,7 +2315,10 @@ def _main(argv):
             print(json.dumps(said))
         return 0
     try:
-        ps("pid", os.getpid())
+        if ps("pid", os.getpid()) is None:
+            _awake_allowed = False
+            print("refused process lookup unavailable")
+            return 9
     except OSError:  # an agent's own sandbox hides processes, so it cannot tell who is open
         _awake_allowed = False
         print("refused sandboxed: send through Buzz")

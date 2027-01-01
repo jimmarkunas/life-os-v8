@@ -1397,7 +1397,7 @@ class Connector(unittest.TestCase):
         self.assertEqual((len(self.tasks()), agents.due()), (4, []))  # once, never a third time
         self.says_why("stopped: ", "is not live")
 
-        for told, starts in (("the test target, HTTP 200 at 1", True), (new[1], False)):  # as pull requests 143 and 145; a real decision of Jim's
+        for told, started in (("the test target, HTTP 200 at 1", second), (new[1], "proof-7-bbbbbbbbbbbb-decided-1")):  # as pull requests 143 and 145; a real decision of Jim's
             with self.subTest(told=told):
                 self.setUp()
                 self.built(**gateway)
@@ -1412,7 +1412,44 @@ class Connector(unittest.TestCase):
                 self.assertEqual(agents.again(first), (f"due {first}", 0))
                 self.runs = new
                 agents.advance()
-                self.assertEqual((second in self.tasks(), len(agents.due())), (starts, int(starts)))
+                self.assertEqual((started in self.tasks(), len(self.tasks()), len(agents.due())), (True, 4, 1))
+
+    def test_a_held_verdict_is_asked_once_more_after_again_and_a_second_one_stops(self):
+        for stage, revision in (("review", "a" * 12), ("proof", "b" * 12)):
+            with self.subTest(stage=stage):
+                self.setUp()
+                self.built() if stage == "review" else self.merged()
+                first, second, count = f"{stage}-7-{revision}-1", f"{stage}-7-{revision}-decided-1", len(self.tasks())
+                self.verdict("held", first, revision=revision)
+                agents.advance()
+                self.assertEqual((len(self.tasks()), agents.due()), (count, []))  # nobody asked for it yet
+                self.assertEqual(agents.again(first), (f"due {first}", 0))
+                home = agents.STATE / "home"
+                agents.write(home / ".lifeos" / "agent-start" / "DISABLED", {})
+                with mock.patch.object(agents.Path, "home", return_value=home):
+                    agents.advance()
+                self.assertEqual(len(self.tasks()), count)
+                agents.advance()
+                agents.advance()  # a replay
+                self.assertEqual((len(self.tasks()), self.tasks()[second] != "vsc-cx1"), (count + 1, True))
+                self.assertEqual(agents.again(first), (f"refused not_stopped {first}", 10))
+                text, was = agents.read(agents.task_path(second)), agents.read(agents.task_path(first))
+                self.assertEqual(("Line 3 is wrong." in text["text"], "saw one" in text["text"], text["flow"]["fails"]), (True, False, 0))
+                self.assertIn(f"[verdict 7 {revision} held]", was["answer"])  # the held answer stays
+                chat = {"orca-cc1": "R", "vsc-cc2": "S"}[text["name"]]
+                self.verdict("held", second, chat, revision=revision)
+                self.says_why("stopped: it needs a decision of Jim's")
+                agents.again(second)
+                agents.advance()
+                self.assertEqual((len(self.tasks()), agents.due()), (count + 1, []))
+        self.setUp()
+        self.merged()
+        self.verdict("held", "proof-7-bbbbbbbbbbbb-1", revision="b" * 12)
+        agents.again("proof-7-bbbbbbbbbbbb-1")
+        agents.advance()
+        chat = {"orca-cc1": "R", "vsc-cc2": "S"}[self.tasks()["proof-7-bbbbbbbbbbbb-decided-1"]]
+        self.verdict("clean", "proof-7-bbbbbbbbbbbb-decided-1", chat, revision="b" * 12)
+        self.assertIn("close-7-bbbbbbbbbbbb-1", self.tasks())
 
     def test_a_ticket_whose_approval_was_not_really_looked_at_is_held(self):
         good = self.listed[0]
@@ -1459,6 +1496,15 @@ class Connector(unittest.TestCase):
             for answer, why in ((says(ok=False, error="ticket_not_released"), "ticket_not_released"), (None, "did not answer"), ('{"error": {}}', "did not answer")):
                 ran.return_value = answer
                 self.assertIn(why, agents.edge("jira_ticket", ticket="K")[1])
+
+            # After a restart the gateway wants buzz_capabilities first: it is called, and the one read is repeated, once.
+            no, yes, started = says(ok=False, error="startup_required"), says(ok=True, data={"key": "K"}), says(ok=True, data={})
+            for answers, want in (([no, started, yes], ({"key": "K"}, "")), ([no, started, no], ({}, "startup_required")), ([no, None], ({}, "startup_required"))):
+                ran.reset_mock()
+                ran.side_effect = answers
+                self.assertEqual(agents.edge("jira_ticket", ticket="K"), want)
+                asked = [json.loads(call.kwargs["input"])["params"]["name"] for call in ran.call_args_list]
+                self.assertEqual(asked, ["buzz_read", "buzz_capabilities", "buzz_read"][:len(answers)])
 
 
 if __name__ == "__main__":

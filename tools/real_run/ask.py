@@ -83,11 +83,12 @@ def main(line, questions, out):
     host.after_index = lambda self: None  # the quarterly goals job never runs here
     brain_host.wire(dict(os.environ))
     state, deadline = brain_host.STATE, time.monotonic() + 400
-    if state.get("server") is None or not state["warm"].wait(400):
+    brain = getattr(state.get("server"), "STATE", {})  # brain/server.py keeps its own: `warm` and `index` are there, not in the gateway's
+    if "warm" not in brain or not brain["warm"].wait(400):
         raise SystemExit("the brain did not start")
-    while "index" not in state and time.monotonic() < deadline:  # the first pass took 168 s on the server
+    while "index" not in brain and time.monotonic() < deadline:  # the first pass took 168 s on the server
         time.sleep(0.5)
-    read = (state.get("index") or {}).get("status", "not ended")
+    read = (brain.get("index") or {}).get("status", "not ended")
     print(json.dumps({"index_pass": plain(read)}))
     if read not in ("ok", "partial"):
         raise SystemExit("the index was not read")

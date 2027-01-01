@@ -1,6 +1,7 @@
 """brain/text.py against a made-up host: scope first and last, whole sections, out and secret text never held, V8 owns
 what the list names, table rows by their properties, a workspace per ticket from load.py, sub-tasks."""
 
+import datetime
 import hashlib
 import json
 import os
@@ -13,7 +14,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
-from brain import load, server, text
+from brain import load, server, states, text
 from brain.contract import SOURCES_TITLE, Refused
 
 LIST, TABLE, GUIDE, OLD, KID, BELOW, DB, ROW, MAP = (str(n) * 32 for n in range(1, 10))
@@ -234,7 +235,7 @@ class Text(unittest.TestCase):
         self.host.memory = lambda caller, question: []
         every = self.served(limit=20)
         self.assertNotIn("found_but_left_out", every["check"])
-        with mock.patch.object(text, "_turns", side_effect=lambda own, rest: sorted(own + rest, key=lambda p: p["score"])):
+        with mock.patch.object(text, "_turns", side_effect=lambda own, rest, n: sorted(own + rest, key=lambda p: p["score"])):
             got = self.served(limit=1)  # the weakest is shown, so each other one is as near
         left, shown = got["check"]["found_but_left_out"], got["passages"][0]["ref"]
         self.assertTrue(left["count"] == len(left["first"]) >= 1)
@@ -854,6 +855,77 @@ class Text(unittest.TestCase):
         adf = {"type": "paragraph", "content": [{"type": "text", "text": "Ask "}, {"type": "mention", "attrs": {"text": "@Sam"}},
                                                 {"type": "hardBreak"}, {"type": "text", "text": "today"}]}  # fmt: skip
         self.assertEqual(text._adf(adf), "Ask @Sam\ntoday")
+
+    def test_a_near_memory_and_each_document_have_their_place(self):
+        passage = lambda ref, score, source="notion": {"ref": ref, "source": source, "score": score}
+        mem = lambda score: passage("memory:q", score, "memory")
+        own = [passage("a", 0.9), passage("a", 0.89), passage("a", 0.88), passage("b", 0.6)]
+        rest = [passage("c", 0.87), passage("d", 0.86), mem(0.7), mem(0.5)]
+        shown = lambda rows, n: [(p["ref"], p["score"]) for p in rows[:n]]
+        got = text._turns(own, rest, 3)  # one place for "a"; the memory is as near as "b" would be, not as "a" and "c"
+        self.assertEqual(shown(got, 3), [("a", 0.9), ("c", 0.87), ("d", 0.86)])
+        low = [passage("a", 0.5), passage("b", 0.4), passage("e", 0.3)]  # listed documents in turn would push it out
+        got = text._turns(low, rest, 3)
+        self.assertEqual(shown(got, 3), [("c", 0.87), ("a", 0.5), ("memory:q", 0.7)])
+        self.assertEqual(len(got), 7)
+        far = text._turns(own, [passage("c", 0.87), passage("d", 0.86), mem(0.1)], 3)
+        self.assertNotIn("memory:q", [p["ref"] for p in far[:3]])
+        self.assertEqual([p["ref"] for p in text._turns(own, [], 8)], ["a", "b", "a", "a"])  # room left: further sections
+
+    def test_the_nearest_memory_is_found_wherever_the_store_put_it(self):
+        texts = [f"Plain filler {n}" for n in range(7)] + ["zinc marmot lantern"]
+        self.host.memory = lambda caller, question: [{"text": t, "source": "memory", "day": "2027-03-01"} for t in texts]
+        got = text.brain_search(self.host, "pat", "zinc marmot lantern")
+        self.assertIn("zinc marmot lantern", [p["text"] for p in got["passages"]])
+
+    def test_time_words_are_dated_by_the_gateway_before_the_search(self):
+        table = (
+            ("plan for this quarter", "Q1 2027"), ("what is due today?", "2027-03-10"), ("Today's list", "2027-03-10"),
+            ("This week and this month", "2027-W10, from 2027-03-08; March 2027, 2027-03"), ("current year goals", "2027"),
+            ("we may march on today.", "2027-03-10"),
+            # a month name alone is a plain word
+            ("May I still plan this quarter?", "Q1 2027"), ("March on with this week", "2027-W10, from 2027-03-08"),
+            ("this month against April", "March 2027, 2027-03"), ("May versus this month", "March 2027, 2027-03"),
+            # a name, a compound or a file name
+            ("notes from Today Labs meeting", ""), ("Today Labs notes", ""), ("the Today show schedule", ""),
+            ("Project Today-Tomorrow status", ""), ("read today.md", ""), ("open notes/today", ""), ("ask This week", ""),
+            ("the today Show schedule", ""), ("plan for this weekend", ""), ("plan for the kite", ""),
+            # the question names its own date, month or year
+            ("what did I plan this week on 2027-02-01", ""), ("this week of March 2 2027", ""), ("the current year review 2025", ""),
+            ("today versus 3/2", ""), ("this week, not 2 march", ""), ("this week, not March the 2nd", ""),
+            ("In May, what did I plan this month?", ""), ("this week since March", ""), ("today's list of april", ""),
+            ("what changed after Mar this year", ""),
+        )  # fmt: skip
+        for asked, means in table:
+            self.assertEqual(text._dated(self.host, asked), f"{asked} ({means})" if means else asked, asked)
+        seen, embed = [], self.host.embed
+        self.host.embed = lambda value, query: seen.append((value, query)) or embed(value, query)
+        text.brain_search(self.host, "pat", "kite plan this quarter")
+        self.assertIn(("kite plan this quarter (Q1 2027)", True), seen)
+
+    def test_passages_kept_from_an_earlier_read_say_so(self):
+        self.host.list([[*r[:3], "load"] if r[0] == "jira:project KITE" else r for r in self.host.cells])
+        result = f"{self.host.folder}/{os.path.basename(states.RESULT)}"
+        self.host.memory = lambda caller, question: []
+
+        def said():
+            with mock.patch.object(states, "RESULT", result):
+                got = text.brain_search(self.host, "bea", "Pack the kite", limit=20)
+            self.assertIn("jira:KITE-3", [p["ref"] for p in got["passages"]])
+            return got["could_not_read"]
+
+        def index():
+            with mock.patch("brain.sources.SOURCES_MARK", MARK), mock.patch.object(load, "workspaces", rule, create=True):
+                text.index(self.host)
+
+        index()
+        self.assertEqual(said(), ["refresh state unknown for 1 source: jira:KITE"])  # the refresh has left no result
+        states.write({"source:jira:KITE": ("readable", None)}, self.host.folder)
+        self.assertEqual(said(), [])
+        self.host.jira = mock.Mock(side_effect=OSError("jira"))
+        index()  # the refresh is well, the index pass is not: the ticket text is the one held before
+        today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+        self.assertEqual(said(), [f"jira:KITE rows are stale: the last good load was {today}"])
 
     def test_one_search_over_ten_thousand_passages_stays_under_three_seconds(self):
         rand = random.Random(7)

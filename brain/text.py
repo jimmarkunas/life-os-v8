@@ -816,7 +816,8 @@ def index(host):
 
 def _keep_states(db, rows, blocked, lost, failed, broke):
     """How the read of each row of the list ended, for states.py: `failed` by row number, `broke` those whose read stopped,
-    `lost` the pages whose place in Notion is not known. Rows that the refresh loads have no state here."""
+    `lost` the pages whose place in Notion is not known. What brain_map shows of a row that the refresh loads is the refresh's
+    state; the one kept here says how this pass read its text, for _kept_from_before."""
     now, good = _now(), dict(db.execute("SELECT ref, good FROM row"))
     holds = {src for (src,) in db.execute("SELECT DISTINCT doc.src FROM doc JOIN passage ON passage.ref = doc.ref")}
     out = []
@@ -824,7 +825,7 @@ def _keep_states(db, rows, blocked, lost, failed, broke):
         ref = row["ref"]
         if row["use"] == "out":
             state = "excluded", "marked_out"
-        elif row["use"] != "text":
+        elif row["use"] not in ("text", "load"):
             state = None, None
         elif ref in lost:
             state = "unavailable", "place_unknown"
@@ -859,6 +860,29 @@ def failed_rows(host, caller, index):
 
 
 # ---------------------------------------------------------------------------------------------- brain_search
+def _kept_from_before(host, found):
+    """What to say of the sources of the shown passages, as graph.py says it of rows: one dated line for each whose text is
+    kept from an earlier read, and one line for all whose state is unknown. The index pass says how it read a source; of one
+    the refresh loads, the refresh's state counts too."""
+    refs = [p["ref"] for p in found if p["source"] != "memory"]
+    with _own(host) as db:
+        rows = db.execute(f"SELECT DISTINCT r.ref, r.use, r.state, r.at, r.good FROM doc d JOIN row r ON r.ref = d.src "
+                          f"WHERE d.ref IN ({','.join('?' * len(refs))})", refs).fetchall()  # fmt: skip
+    now, refreshed, stale = datetime.datetime.now(datetime.timezone.utc), states.held(), {}
+    for ref, use, state, at, good in rows:
+        name = load._label(ref)
+        if use == "load":
+            stale |= states.stale(refreshed, [name], now)
+        said = states._shown({"state": state, "at": at, "good": good}, now) if state else {"state": "readable"}
+        if said["state"] == "unknown":
+            stale[name] = None
+        elif said["state"] == "unavailable":
+            stale[name] = said["last_good_read"][:10] if good else None
+    unknown = [name for name, day in stale.items() if not day]
+    return [f"{name} rows are stale: the last good load was {day}" for name, day in sorted(stale.items()) if day] + (
+        [f"refresh state unknown for {states.named(unknown)}"] if unknown else [])
+
+
 def _v7(host, query, allowed, n):
     held = _held(host)
     with _v7db(host) as db:
@@ -932,7 +956,6 @@ def _memory(host, caller, question, query, allowed, n, until):
     _stage(host, "memory list")
     held = [m for m in _by(until, lambda: host.memory(caller, question)) if sources.workspace(None, m["text"], default=V7_WS) in allowed]
     _stage(host, "memory vectors")
-    held = held[: min(n, 5)]
     asks = _meanings(host, [m["text"] for m in held], False, until)
     found = [
         _passage(f"memory:{question}", "memory", sources.workspace(None, m["text"], default=V7_WS), m.get("source", ""), "",
@@ -940,7 +963,8 @@ def _memory(host, caller, question, query, allowed, n, until):
         for m, ask in zip(held, asks) if ask.vector
     ]
     _stage(host, None)
-    return found, len(found) < len(held)
+    # the nearest five of all the store gave, not the first five in its order
+    return sorted(found, key=lambda p: -p["score"])[: min(n, 5)], len(found) < len(held)
 
 
 def warm(host):
@@ -989,12 +1013,54 @@ def warm(host):
                 _VECTORS.pop(key, None)
 
 
-def _turns(own, rest):
+# a word of its own: not part of a compound, a path or a file name
+_WHEN = re.compile(r"(?<![\w./\\-])([Tt]oday|(?:[Tt]his|[Cc]urrent) (?:week|month|quarter|year))(?![\w-]|[./\\]\w)")
+_MONTH = r"(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec)"
+# a date or year the question names itself; a month name alone is often a plain word, so it counts only with a day or a
+# year beside it, or after a word that leads to a time
+_NAMED = re.compile(
+    r"(?<!\d)(?:19|20)\d\d(?!\d)|\b\d{1,2}/\d{1,2}\b"
+    rf"|(?i:\b{_MONTH}\b\.? (?:the )?\d{{1,2}}(?:st|nd|rd|th)?\b|\b\d{{1,2}}(?:st|nd|rd|th)? {_MONTH}\b"
+    rf"|\b(?:in|by|since|until|before|after|from|during|of) {_MONTH}\b)")
+
+
+def _dated(host, question):
+    """The line for the search: the question, and the dates its time words mean today by the gateway's own date. A time word
+    counts in lower case or at the start, not before a capitalised word (a name), and not when the question names a date."""
+    said = {}
+    for found in () if _NAMED.search(question) else _WHEN.finditer(question):
+        words = found[1]
+        if words[0].isupper() and question[: found.start()].strip() or re.match(r"\s+[A-Z]", question[found.end() :]):
+            continue
+        said[words.casefold().split()[-1]] = None
+    if not said:
+        return question
+    day = datetime.date.fromisoformat(host.today())
+    year, week, _ = day.isocalendar()
+    means = {"today": day.isoformat(), "week": f"{year}-W{week:02d}, from {day - datetime.timedelta(day.weekday())}",
+             "month": f"{day:%B %Y}, {day:%Y-%m}", "quarter": f"Q{(day.month + 2) // 3} {day.year}", "year": str(day.year)}
+    return f"{question} ({'; '.join(means[w] for w in said)})"
+
+
+def _turns(own, rest, n):
     """His listed documents and everything else in turn, the closer of each two first. By score alone, the far larger body
-    of other pages (job postings, plans) reads like a question and pushes his documents out of the answer."""
+    of other pages (job postings, plans) reads like a question and pushes his documents out of the answer. Each document
+    has one place before any has a second, and the best memory is among the first `n` when it is as near as one of them."""
     near = lambda p: -p["score"]
     own, rest = sorted(own, key=near), sorted(rest, key=near)
-    return [p for pair in itertools.zip_longest(own, rest) for p in sorted((x for x in pair if x), key=near)]
+    every = [p for pair in itertools.zip_longest(own, rest) for p in sorted((x for x in pair if x), key=near)]
+    seen, first, further = set(), [], []
+    for p in every:
+        document = id(p) if p["source"] == "memory" else p["ref"]
+        (further if document in seen else first).append(p)
+        seen.add(document)
+    every = first + further
+    shown = every[:n]
+    best = max((p for p in every if p["source"] == "memory"), key=lambda p: p["score"], default=None)
+    if best and len(shown) > 1 and best not in shown and best["score"] >= min(p["score"] for p in shown):
+        every.remove(best)
+        every.insert(n - 1, best)
+    return every
 
 
 def _employers(name):
@@ -1042,7 +1108,7 @@ def brain_search(host, caller, question, workspace=None, limit=None):
     own, rest, failed = [], [], []
     _stage(host, "question embedding")
     try:
-        query = _meaning(host, question, True, began + TURN)
+        query = _meaning(host, _dated(host, question), True, began + TURN)
     except Exception:  # noqa: BLE001
         return {"status": "partial", "passages": [], "could_not_read": ["embedding"], "as_of": _now()}
     finally:
@@ -1071,7 +1137,7 @@ def brain_search(host, caller, question, workspace=None, limit=None):
         finally:
             _stage(host, None)
     held = _allowed(host, caller, workspace)  # again before the answer leaves
-    every = _turns([p for p in own if p["ws"] in held], [p for p in rest if p["ws"] in held])
+    every = _turns([p for p in own if p["ws"] in held], [p for p in rest if p["ws"] in held], n)
     found, least = every[:n], min((p["score"] for p in every[:n]), default=0)
     beyond = [{k: p[k] for k in ("ref", "title", "edited")} for p in every[n:] if p["score"] >= least]  # as near as one shown
     _stage(host, "checked records")
@@ -1081,6 +1147,10 @@ def brain_search(host, caller, question, workspace=None, limit=None):
         failed.append("checked records")
     finally:
         _stage(host, None)
+    try:
+        failed.extend(_kept_from_before(host, found))
+    except Exception:  # noqa: BLE001
+        failed.append("source states")
     status = "partial" if failed else ("ok" if found else "empty")
     return {"status": status, "passages": found, "could_not_read": failed, "as_of": _now(), "beyond": beyond, "differ": _differ(found, every)}
 

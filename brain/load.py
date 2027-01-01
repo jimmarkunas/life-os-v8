@@ -14,7 +14,7 @@ import re
 import types
 from collections import Counter
 
-from brain import sources, states
+from brain import reading, sources, states
 from brain.contract import (
     AREA_V7,
     AREA_V8,
@@ -361,7 +361,7 @@ def _prop(p):
     kind = p.get("type")
     value = p.get(kind)
     if kind in ("title", "rich_text"):
-        return "".join(t.get("plain_text", "") for t in value or ())
+        return reading.plain_text(value)
     if kind in ("select", "status"):
         return (value or {}).get("name", "")
     if kind == "multi_select":
@@ -413,25 +413,15 @@ def vetted(page, day):
     if choice(props["Status"]) != "reviewed" or choice(props["On resume"]) == "no":
         return False
     cell = props["Employer or client"]
-    text = cell if isinstance(cell, str) else "".join(
-        str(part.get("plain_text") or "") for part in (cell or {}).get("title") or (cell or {}).get("rich_text") or ()
+    text = cell if isinstance(cell, str) else reading.plain_text(
+        (cell or {}).get("title") or (cell or {}).get("rich_text") or (), coerce=True
     )
     return bool(text.strip())
 
 
 def _pages(readers, source_id):
     """The rows of a Notion database as Notion gives them."""
-    out, cursor = [], None
-    for _ in range(100):
-        body = {"page_size": 100, **({"start_cursor": cursor} if cursor else {})}
-        data = readers.notion(f"data_sources/{source_id}/query", body)
-        out += data["results"]
-        cursor = data.get("next_cursor")
-        if data.get("has_more") and not cursor:
-            raise ValueError("PAGING")  # more rows are said to follow, but no way to get them
-        if not data.get("has_more"):
-            return out
-    raise ValueError("too many rows")
+    return reading.database_rows(readers, source_id)
 
 
 def _database(readers, source_id):
@@ -445,21 +435,11 @@ def _database(readers, source_id):
 
 
 def _issues(readers, project):
-    out, token = [], None
-    for _ in range(100):
-        jql = f"project = {project}" if project == "JFM" else f"project = {project} AND (issuetype = Epic OR statusCategory != Done)"
-        fields = "summary,status,duedate,parent,issuetype,issuelinks" + (",labels,description" if project == "JFM" else "")
-        params = {"jql": jql, "maxResults": 100, "fields": fields,
-                  **({"nextPageToken": token} if token else {})}  # fmt: skip
-        data = readers.jira("/rest/api/3/search/jql", params)
-        out += data["issues"]
-        token = data.get("nextPageToken")
-        if data.get("isLast", not token):
-            break
-        if not token:
-            raise ValueError("PAGING")
-    else:
-        raise ValueError("too many issues")
+    jql = f"project = {project}" if project == "JFM" else f"project = {project} AND (issuetype = Epic OR statusCategory != Done)"
+    fields = "summary,status,duedate,parent,issuetype,issuelinks" + (",labels,description" if project == "JFM" else "")
+    params = {"jql": jql, "maxResults": 100, "fields": fields}
+    out = list(reading.jira_search(readers, params, page_limit=100, strict_cursor=True,
+                                   limit_error="too many issues", require_issues=True))
     epics = {i["key"] for i in out if i["fields"]["issuetype"]["name"] == "Epic"}
     parent = {i["key"]: (i["fields"].get("parent") or {}).get("key") for i in out}
     rows = []

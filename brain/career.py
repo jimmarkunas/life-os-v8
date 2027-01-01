@@ -21,7 +21,7 @@ import hashlib
 import re
 from urllib.parse import urlsplit
 
-from brain import load
+from brain import load, reading
 from brain.contract import DRIVE_ROWS
 
 WS, SOURCE_KINDS, MAX_DOCS, MAX_DEPTH, MAX_TEXT = "Personal", ("notion", "drive"), 200, 3, 300
@@ -93,7 +93,7 @@ def _list(value):
 
 
 def _plain(rich):
-    return "".join(str(t.get("plain_text") or "") for t in rich or [] if isinstance(t, dict))
+    return reading.plain_text(rich, coerce=True, dict_only=True)
 
 
 _PREFIX = {"heading_1": "# ", "heading_2": "## ", "heading_3": "### ", "bulleted_list_item": "- ", "numbered_list_item": "- ", "to_do": "- "}  # fmt: skip
@@ -101,16 +101,8 @@ _PREFIX = {"heading_1": "# ", "heading_2": "## ", "heading_3": "### ", "bulleted
 
 def _children(readers, block_id):
     """All blocks below one block, a page at a time: more said to follow without a cursor, or over 50 pages, raises."""
-    after, out = "", []
-    for _ in range(50):
-        page = readers.notion(f"blocks/{block_id}/children?page_size=100" + (f"&start_cursor={after}" if after else ""))
-        out += page.get("results") or []
-        after = page.get("next_cursor")
-        if not page.get("has_more"):
-            return out
-        if not after:
-            raise ValueError("PAGING")
-    raise ValueError("too many blocks")
+    return reading.children(readers, block_id, page_limit=50, strict_cursor=True, limit_error="too many blocks",
+                            empty_results=True)
 
 
 def _blocks(readers, block_id, out, depth=0):
@@ -145,7 +137,7 @@ def _read_notion(readers, ident):
 def _read_drive(readers, ident):
     """A sheet's header is the first of its first 10 rows with two or more known column names. A tab without one gives its
     rows as text, so the file is still Evidence; that is not a failure."""
-    doc = readers.drive(ident)
+    doc = reading.drive_read(readers, ident)
     lines, tabs = [], {}
     for line in str(doc.get("text") or "").splitlines():
         if m := re.match(DRIVE_ROWS, line):

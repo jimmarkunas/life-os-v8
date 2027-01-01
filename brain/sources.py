@@ -12,6 +12,7 @@ import hashlib
 import os
 import re
 
+from brain import reading
 from brain.contract import SOURCES_MARK, SOURCES_TITLE, Refused
 
 COLUMNS = ("ref", "what", "workspace", "use")
@@ -20,20 +21,11 @@ _TEXT = ("paragraph", "bulleted_list_item", "numbered_list_item", "callout")
 
 
 def _plain(rich):
-    return "".join(part.get("plain_text", "") for part in rich or ()).strip()
+    return reading.plain_text(rich, strip=True)
 
 
 def _children(readers, block_id):
-    out, cursor = [], None
-    for _ in range(50):
-        data = readers.notion(
-            f"blocks/{block_id}/children?page_size=100" + (f"&start_cursor={cursor}" if cursor else "")
-        )
-        out += data["results"]
-        cursor = data.get("next_cursor")
-        if not data.get("has_more") or not cursor:
-            return out
-    raise ValueError("too many blocks")
+    return reading.children(readers, block_id, page_limit=50, limit_error="too many blocks", require_results=True)
 
 
 def read(readers):

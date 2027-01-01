@@ -8,7 +8,7 @@ import time
 from collections import Counter
 from datetime import date, timedelta
 
-from brain import contract as c
+from brain import contract as c, states
 
 PAGE = 1000  # rows of one read
 SHOWN = 150  # linked records in one answer, shared by its rows: one row with all of them must fit server.MAX_REPLY
@@ -22,7 +22,7 @@ VALUED = ("status", "search_tier", "visa_route", "markets", "owed", "due_basis",
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 _TODAY = re.compile(r"today([+-]\d{1,4})?")
 _CACHE = {}  # (area, workspace) -> (load number, records, links)
-_READING = threading.Lock()  # one read of the graph at a time: a second call waits and finds it held
+_READING = {}  # (area, workspace) -> its lock: one read of it at a time, a second call waits and finds it held
 WAIT = 60  # seconds for the lock, then TIMEOUT
 
 
@@ -95,8 +95,11 @@ def _read(host, area, ws, check):
     links = {}
     for row in _pages(host, c.READ_LINKS, area, ws, check):
         link = _clean(row["p"])
-        if link.get("ws") == ws and row["type"] in JOINS:
-            links[row["type"], row["src"], row["dst"], link.get("true_from"), link.get("source")] = link
+        kind = row["type"]
+        if kind == "ATTENDED" and not str(link.get("source")).startswith("granola:"):
+            kind = "INVITED_TO"  # V7 makes this link for every invitee and keeps no answer: only a meeting note shows more
+        if link.get("ws") == ws and kind in JOINS:
+            links[kind, row["src"], row["dst"], link.get("true_from"), link.get("source")] = link
     return records, links
 
 
@@ -138,8 +141,10 @@ def _namesakes(companies):
 class _Graph:
     """The caller's workspaces, both areas made one: matching records merge by owner and date; V8 breaks ties."""
 
-    def __init__(self, parts, missing):
-        self.records, self.links, self.near, self.missing = {}, {}, {}, missing
+    def __init__(self, parts, missing, refreshed=None, old=None, ours=frozenset()):
+        """`refreshed`: states.held(). `old`: the day of V7's copy of JFM where it stands in for V8's. `ours`: the sources of
+        the rows in V8's own area, which its refresh wrote; a source that is only in V7's it never records."""
+        self.records, self.links, self.near, self.missing, self.old = {}, {}, {}, missing, old
         for _, records, links in parts:  # V7's area first, so V8's goes on top
             for mine, theirs in ((self.records, records), (self.links, links)):
                 for key, row in theirs.items():
@@ -149,6 +154,10 @@ class _Graph:
         for record in self.records.values():
             self.kinds[record["kind"]].append(record)
         self.links = {k: v for k, v in self.links.items() if k[1] in self.records and k[2] in self.records}
+        sources = {row.get("source") for row in (*self.records.values(), *self.links.values())} - {None}
+        never = {s for s in sources - ours if not states.recorded(refreshed or {}, s)} - ({"jira:jfm"} if old else set())
+        self.never = sorted(never)  # no refresh failure: only brain_map says it
+        self.stale = states.stale(refreshed or {}, sources - never) | ({"jira:jfm": old} if old else {})
         self.twins = list(_namesakes(self.kinds["Company"]))
         for target, other, sure in self.twins:  # who works at the one works at the other
             for (name, src, dst, *rest), link in list(self.links.items()):
@@ -157,6 +166,16 @@ class _Graph:
         for (name, src, dst, *_), link in self.links.items():
             self.near.setdefault((name, "out", src), []).append((dst, link))
             self.near.setdefault((name, "in", dst), []).append((src, link))
+
+    def say(self, sources):
+        """What to say of an answer that has rows of these sources."""
+        unknown = [s for s, day in self.stale.items() if not day and s in sources]
+        return [
+            f"jira:jfm rows are V7's old copy of {day}: V8 has not loaded JFM yet" if source == "jira:jfm" and self.old
+            else f"{source} rows are stale: the last good load was {day}"
+            for source, day in sorted(self.stale.items())
+            if day and source in sources
+        ] + ([f"refresh state unknown for {states.named(unknown)}"] if unknown else [])
 
     def around(self, step, rid):
         """-> [(id at the other end, link)] of the kind the step asks for"""
@@ -177,40 +196,95 @@ class _Graph:
         return max((day for held in self.fresh(today).values() for day in held.values()), default="unknown")
 
 
-def _graph(host, caller, scope):
-    found = _parts(host, caller, scope, False)  # what is held is served without the lock
-    if found:
-        return found
-    if not _READING.acquire(timeout=WAIT):
+def warm(host, held_scopes):
+    """Reads the workspaces that held_scopes() gives into the held copy, so that no caller waits for it: one area of one workspace at a time, each kept as
+    soon as it is read, so that one that fails loses no other and a caller waits only for what it needs itself. Nothing of
+    it is given to anyone: a call is served from the copy only after its own caller's right was checked. A right that ends
+    meanwhile stops the part of its workspace, and nothing of it is kept."""
+    scopes = held_scopes()
+    if not scopes:
+        return
+
+    def still(ws):
+        if ws not in held_scopes():
+            raise c.Refused("NOT_ALLOWED")
+
+    loads, failed = _loads(host), None
+    for ws in sorted(scopes):
+        for area in (a for a in c.AREAS if a in loads):
+            try:
+                _part(host, area, ws, loads[area], lambda: still(ws))
+            except Exception as error:  # noqa: BLE001  the other parts are still read
+                failed = error
+    if failed:
+        raise failed
+
+
+def _without_old_jfm(parts, loaded=False):
+    """-> (the areas of one workspace, V7's first; the day of V7's copy of JFM where it is the one shown, else None).
+    V7's copy stays as it was last loaded, and V8's load can hide only its own rows. So once V8 holds JFM, a goal, project
+    or task that V8 does not hold is gone from Jira, and a task is part of what V8 says. V8 holds it when its links are
+    there, or when `loaded`: the refresh says that it loaded JFM well once. V8 writes its links after all records: a first
+    load that broke off before them takes nothing away."""
+    jfm = lambda row: row.get("source") == "jira:jfm"
+    part_of = lambda links: {src for (name, src, *_), link in links.items() if name == "PART_OF" and jfm(link)}
+    whole = len(parts) == len(c.AREAS)
+    moved = part_of(parts[1][2]) if whole else set()
+    if not whole or not (moved or loaded):
+        days = (str(r.get("source_version", "")) for _, records, _ in parts[:1] for r in records.values() if jfm(r))
+        return parts, None if loaded else max(days, default=None)
+    (load, records, links), (_, ours, _) = parts
+    moved = moved or part_of(links)
+    records = {i: r for i, r in records.items() if i in ours or r["kind"] not in ("Goal", "Project", "Task") or not jfm(r)}
+    links = {k: v for k, v in links.items() if k[0] != "PART_OF" or k[1] not in moved or not jfm(v)}
+    return [(load, records, links), parts[1]], None
+
+
+def _part(host, area, ws, load, check):
+    """One area of one workspace at this load: the held one, or read once for all who need it at the same moment. It is kept
+    only when no other load began meanwhile."""
+    lock = _READING.setdefault((area, ws), threading.Lock())
+    if not lock.acquire(timeout=WAIT):
         raise c.Refused("TIMEOUT")
     try:
-        return _parts(host, caller, scope, True)  # looks at the held copy again: the call before may have read it
+        held = _CACHE.get((area, ws))
+        if held and held[0] == load:
+            return held
+        held = (load, *_read(host, area, ws, check))
+        check()
+        if _loads(host).get(area) == load:
+            _CACHE[area, ws] = held
+        return held
     finally:
-        _READING.release()
+        lock.release()
 
 
-def _parts(host, caller, scope, may_read):
-    """The graph from the held parts; where one must be read and `may_read` is false: None."""
+def _graph(host, caller, scope):
     check = lambda: _scope(host, caller, scope)
+    refreshed = states.held()
+    loaded = states.loaded(refreshed, "jira:jfm")
     for _ in range(2):  # a load may start or end while we read; then read once more
         check()
         loads = _loads(host)
         if not loads:
             raise c.Refused("NOT_LOADED")
-        parts, new = [], {}
+        parts, read, old, ours = [], False, [], set()
         for ws in sorted(scope):
+            areas = []
             for area in (a for a in c.AREAS if a in loads):
                 check()  # a held copy too is used only while the right lasts
                 held = _CACHE.get((area, ws))
                 if not held or held[0] != loads[area]:
-                    if not may_read:
-                        return None
-                    held = new[area, ws] = (loads[area], *_read(host, area, ws, check))
-                parts.append(held)
+                    held, read = _part(host, area, ws, loads[area], check), True
+                areas.append(held)
+                if area == c.AREA_V8:
+                    ours |= {row.get("source") for rows in held[1:] for row in rows.values()}
+            areas, day = _without_old_jfm(areas, loaded)
+            parts += areas
+            old += [day] * bool(day)
         check()
-        if not new or _loads(host) == loads:
-            _CACHE.update(new)
-            return _Graph(parts, len(loads) < len(c.AREAS))
+        if not read or _loads(host) == loads:
+            return _Graph(parts, len(loads) < len(c.AREAS), refreshed, max(old, default=None), ours)
     raise c.Refused("SOURCE_UNAVAILABLE")
 
 
@@ -427,6 +501,10 @@ def _row(graph, node, rid, today, room):
     return row
 
 
+def _brief(record):  # of a record that was found and is not shown
+    return {k: record[k] for k in ("id", "name", "source_version") if k in record}
+
+
 def _order(record):  # by date when it has one, then by name
     return next((record[f] for f in DATES[:3] if f in record), "~"), _fold(record.get("name", "~")), record["id"]
 
@@ -624,6 +702,7 @@ def brain_find(host, caller, query):
         tick = _clock()  # the seconds are for the analysis, not for the read before it
         rows = _analyze(graph, ask, today, notes, tick)
         answer = {"status": "ok" if rows else "empty", "total": len(rows), "rows": rows[: ask.get("limit")]}
+        answer["beyond"] = [_brief(r) for r in rows[len(answer["rows"]) :]]
         answer = _finish(host, caller, scope, graph, today, notes, answer)
         tick()
         return answer
@@ -640,6 +719,7 @@ def brain_find(host, caller, query):
     answer = {"status": "ok" if found else "empty", "total": len(found), "rows": []}
     if found and not ask["count"]:
         shown = found[: ask["limit"]]
+        answer["beyond"] = [_brief(r) for r in found[len(shown) :]]
         rooms = [[max(5, SHOWN // len(shown)), 0] for _ in shown]
         answer["rows"] = [_row(graph, ask, r["id"], today, room) for r, room in zip(shown, rooms)]
         for row in (r for r in answer["rows"] if r["id"] in ways):
@@ -652,10 +732,24 @@ def brain_find(host, caller, query):
         answer["groups"] = dict(groups.most_common(c.MAX_ROWS))
         if len(groups) > c.MAX_ROWS:
             notes.append(f"only the {c.MAX_ROWS} largest of {len(groups)} groups are shown")
-    return _finish(host, caller, scope, graph, today, notes, answer)
+    return _finish(host, caller, scope, graph, today, notes, answer, ids)
 
 
-def _finish(host, caller, scope, graph, today, notes, answer):
+def _sources(graph, value):
+    """The sources of every row that an answer shows."""
+    if isinstance(value, dict):
+        ident = value.get("id")
+        if isinstance(ident, str) and ident in graph.records:
+            yield graph.records[ident].get("source")
+        if isinstance(value.get("source"), str):
+            yield value["source"]
+    for inner in value.values() if isinstance(value, dict) else value if isinstance(value, list) else ():
+        yield from _sources(graph, inner)
+
+
+def _finish(host, caller, scope, graph, today, notes, answer, ids=()):
+    """`ids`: the records that were found, shown or only counted."""
+    notes += graph.say({*_sources(graph, answer), *(graph.records[i].get("source") for i in ids)})
     notes += ["a part of the graph is not loaded yet"] * graph.missing
     answer |= {"not_recorded": list(dict.fromkeys(notes)), "as_of": graph.as_of(today)}
     _scope(host, caller, scope)
@@ -707,7 +801,9 @@ def brain_map(host, caller):
     scope = _scope(host, caller)
     today = host.today()
     graph = _graph(host, caller, scope)
-    fresh = {"as_of": graph.as_of(today), "newest_by_source": graph.fresh(today), "part_not_loaded": graph.missing}
+    fresh = {"as_of": graph.as_of(today), "newest_by_source": graph.fresh(today), "part_not_loaded": graph.missing, "stale": graph.say(graph.stale)}
+    if graph.never:
+        fresh["not_recorded_by_refresh"] = states.named(graph.never)
     answer = {
         "status": "ok",
         "read_first": c.ADVISE + ' Before you rank, choose or advise, open brain_read "saturn" (his judgment rules) and '
@@ -715,9 +811,11 @@ def brain_map(host, caller):
         "Before answering, check each part of his question against what was read, answer each with the available evidence, "
         "and name each part the sources do not answer; give the whole list for which, who or what, and include his role, "
         "the rule and its exceptions, the state and date when the source has them. When a link's basis is inferred, say "
-        "so and never state it as a fact. A promise can also be an open ticket that someone is waiting on. An open task "
+        "so and never state it as a fact. INVITED_TO is a calendar invite whose answer is not known: never say the person was "
+        "there. A promise can also be an open ticket that someone is waiting on. An open task "
         "is progress on a goal only when it serves the goal's stated focus. For proof, say what he himself did and name "
-        "the source that shows it. If the same record has conflicting source values, show both values with source and date.",
+        "the source that shows it. If the same record has conflicting source values, show both values with source and date. "
+        'Each answer has a "check": name in your answer what it lists.',
         "workspaces": sorted(scope),
         "kinds": {kind: _kind(records, kind) for kind, records in graph.kinds.items()},
         "links": {

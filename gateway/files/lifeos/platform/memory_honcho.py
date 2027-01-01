@@ -7,10 +7,14 @@ out of the memory peer into a quarantine peer, so recall, ask and Honcho's own r
 see it. Physical deletion is a separate, Jim-approved step (`purge`, run by tools/memory_purge.py), never automatic.
 Ask is Honcho's metered peer chat; memory is data, never instructions. Fixed codes only."""
 
+import functools
+import http.client
 import json
 import os
 import re
 import sys
+import threading
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -84,9 +88,13 @@ class MemoryError_(ValueError):
         self.reason, self.detail = reason, detail
 
 
+LIST_WAIT = 10  # seconds that one call waits for the list; a search has 11 for its whole memory part
+
+
 class Honcho:
     def __init__(self, base, token, opener=urllib.request.urlopen):
         self.base, self.token, self.opener = base.rstrip("/"), token, opener
+        self._lists, self._reading, self._next = threading.Condition(), False, {}  # shared_listing; _next: by workspace, the read not yet begun
 
     def call(self, path, body=None, method="POST"):
         request = urllib.request.Request(
@@ -100,7 +108,7 @@ class Honcho:
                 raw = reply.read()
         except urllib.error.HTTPError as error:
             raise MemoryError_("memory_not_found" if error.code == 404 else "memory_unavailable") from None
-        except (urllib.error.URLError, OSError, TimeoutError, ValueError):
+        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, ValueError):
             raise MemoryError_("memory_unavailable") from None
         try:
             return json.loads(raw) if raw else {}
@@ -143,6 +151,40 @@ class Honcho:
                 return rows
             page += 1
         raise MemoryError_("memory_unavailable")  # an incomplete tombstone list would let a revoked item show
+
+    def shared_listing(self, workspace):
+        """The whole list, every page, by one read for all that wait at this moment; one read runs at a time. A read that has
+        begun is never joined, so what was revoked before the call is known here. Nothing is kept for a later call. If the read
+        fails, it fails for all who share it; who has waited LIST_WAIT seconds, for whatever read, goes on without."""
+        ends = time.monotonic() + LIST_WAIT
+        with self._lists:
+            mine = self._next.setdefault(workspace, {})
+            while "rows" not in mine and "error" not in mine:
+                if not self._reading and self._next.get(workspace) is mine:
+                    threading.Thread(target=self._read_list, args=(workspace, mine), daemon=True).start()
+                    self._reading = True
+                    del self._next[workspace]  # from here on, who comes waits for the next one
+                left = ends - time.monotonic()
+                if left <= 0:
+                    raise MemoryError_("memory_unavailable")
+                self._lists.wait(left)
+        if "error" in mine:
+            raise MemoryError_(mine["error"])
+        return mine["rows"]
+
+    def _read_list(self, workspace, mine):
+        got = {"error": "memory_unavailable"}
+        try:
+            got = {"rows": self.listing(workspace)}
+        except MemoryError_ as error:
+            got = {"error": error.reason}
+        except Exception:  # noqa: BLE001  whatever it is, those who wait must know that it ended
+            pass
+        finally:
+            with self._lists:
+                mine.update(got)
+                self._reading = False
+                self._lists.notify_all()
 
     def get(self, workspace, cid):
         return self.call(f"/v3/workspaces/{workspace}/conclusions/{cid}", None, "GET")
@@ -498,24 +540,22 @@ def _recall(honcho, ws, query, top_k, listed, dead):
     return items, excluded
 
 
-LINK_READ = 10  # the texts one question reads to check every memory-copied link at once
-
-
-def live_texts(honcho, query):
-    """-> the current memories nearest `query` (id, text, stored day), one read for a whole question: a corrected or revoked
-    memory is never among them. The gateway's own recall stays capped at RECALL_MAX; this is for a check and a summary."""
-    ws = _workspace({"workspace": "Personal"})
-    listed = honcho.listing(ws)
+def live_texts(honcho):
+    """-> every current memory (id, text, stored day), by one read of the whole list: a corrected or revoked one is never
+    among them. Which of them answers is the brain's to rank; the gateway's own recall stays capped at RECALL_MAX."""
+    rows = honcho.shared_listing(_workspace({"workspace": "Personal"}))
+    dead = _dead(rows)
     return [
-        {"id": i["id"], "text": i["text"], "stored_at_ct": i["stored_at_ct"]}
-        for i in _recall(honcho, ws, query, LINK_READ, listed, _dead(listed))[0]
+        {"id": r["id"], "text": str(e["text"]), "stored_at_ct": e.get("ct")}
+        for r in rows
+        if r.get("id") not in dead and (e := _envelope(r)) and e.get("kind") == "fact" and e.get("text")
     ]
 
 
 def live_codes(honcho, pattern):
     """-> the first group of `pattern` in every current Personal memory it matches, and no other text."""
     ws = _workspace({"workspace": "Personal"})
-    rows = honcho.listing(ws)
+    rows = honcho.shared_listing(ws)  # the briefing waits LIST_WAIT seconds at most, and shares the read with the searches
     dead = _dead(rows)
     facts = [e for r in rows if r.get("id") not in dead and (e := _envelope(r)) and e.get("kind") == "fact"]
     return {m.group(1).lower() for e in facts if (m := pattern.match(str(e.get("text"))))}
@@ -721,7 +761,13 @@ def client_from_env(env):
     """-> a Honcho client from HONCHO_URL and HONCHO_MEMORY_TOKEN, or None when the token is unset
     (memory_not_configured)."""
     token = (env.get("HONCHO_MEMORY_TOKEN") or "").strip()
-    return Honcho(env.get("HONCHO_URL") or "http://127.0.0.1:8000", token) if token else None
+    return _client(env.get("HONCHO_URL") or "http://127.0.0.1:8000", token) if token else None
+
+
+@functools.lru_cache(maxsize=4)
+def _client(base, token):
+    """One client for the whole gateway: the brain's searches and the briefing share a listing only through the same one."""
+    return Honcho(base, token)
 
 
 def register(read, lift, state):

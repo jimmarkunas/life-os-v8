@@ -19,7 +19,6 @@ import urllib.request
 
 TTL = 900
 MAX, SHARE, ENTRY_MAX = 1000, 100, 2000  # keys held in all, keys of one client, characters of a stored answer
-TASK = tuple(f"todoist_task_{verb}" for verb in ("create", "update", "move", "complete", "reopen")) + ("todoist_comment_add",)
 EVENT = ("calendar_event_create", "calendar_event_update")
 FIELDS = ("content", "description", "due", "project_id", "checked", "completed_at", "updated_at", "note_count")
 REFUSED = ("rejected", "not_found", "conflict", "consent_revoked")  # the provider said no, so nothing changed
@@ -265,6 +264,8 @@ def install(source):
     """Puts the check in front of the two frozen `run` functions and adds the two fields to the eight operations."""
     from lifeos.platform import google_write, todoist_governed
 
+    task_names = tuple(name for name in todoist_governed.OPS if name not in todoist_governed.READS)
+
     try:
         from lifeos.platform import native_first
     except ImportError:  # without the gate, calendar clients share one unnamed share
@@ -277,7 +278,7 @@ def install(source):
 
         gate.noted = True
         native_first.gate = gate
-    for module, look, names in ((todoist_governed, look_task, TASK), (google_write, look_event, EVENT)):
+    for module, look, names in ((todoist_governed, look_task, task_names), (google_write, look_event, EVENT)):
         if getattr(module.run, "keyed", False):
             continue
 
@@ -290,6 +291,6 @@ def install(source):
         run.keyed = True
         module.run = run
     for row in source["operations"]:
-        if row["name"] in TASK + EVENT:
+        if row["name"] in task_names + EVENT:
             row["parameters"] = {**row["parameters"], **{field: {"type": "str", "required": False} for field in ("preview", "key")}}
     return source

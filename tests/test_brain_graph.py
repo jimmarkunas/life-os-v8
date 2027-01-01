@@ -1,9 +1,12 @@
 import json
+import threading
+import contextlib
+import tempfile
 import unittest
 from unittest import mock
 
 from brain import contract as c
-from brain import graph, server
+from brain import graph, server, states
 
 TODAY = "2026-12-29"
 
@@ -63,6 +66,11 @@ class Host:
 class Graph(unittest.TestCase):
     def setUp(self):
         graph._CACHE.clear()
+        folder = tempfile.mkdtemp()  # a refresh that ran and left a result
+        states.write({"notiondb:made-up": ("readable", None)}, folder)
+        patch = mock.patch.object(states, "RESULT", f"{folder}/{states.RESULT.rsplit('/', 1)[1]}")
+        patch.start()
+        self.addCleanup(patch.stop)
         self.addCleanup(setattr, graph, "PAGE", graph.PAGE)
         graph.PAGE = 2  # every read takes several pages
 
@@ -248,14 +256,70 @@ class Graph(unittest.TestCase):
             with mock.patch.object(graph, "_Net", late(net)):
                 self.assertEqual(self.refused(hubs).reason, "TIMEOUT")
 
+    @contextlib.contextmanager
+    def taken(self):
+        """Every part's lock held by another, and no time to wait for one."""
+        locks = [graph._READING.setdefault((area, ws), threading.Lock()) for area in c.AREAS for ws in c.WORKSPACES]
+        for lock in locks:
+            lock.acquire()
+        try:
+            with mock.patch.object(graph, "WAIT", 0):
+                yield
+        finally:
+            for lock in locks:
+                lock.release()
+
     def test_a_held_graph_is_served_while_the_lock_is_taken(self):
         self.ask(kind="Task")
-        with graph._READING, mock.patch.object(graph, "WAIT", 0):
+        with self.taken():
             self.assertEqual(self.ask(kind="Task")["total"], 4)
 
     def test_a_call_that_waits_too_long_for_the_lock_gives_up(self):
-        with graph._READING, mock.patch.object(graph, "WAIT", 0):
+        with self.taken():
             self.assertEqual(self.refused(json.dumps({"kind": "Task"})).reason, "TIMEOUT")
+
+    def test_a_warmed_graph_is_served_without_a_read_and_only_to_a_caller_with_the_right(self):
+        host = Host(P, B)
+        graph.warm(host, lambda: {P, B})
+        self.assertEqual({ws for _, ws in host.reads if ws}, {P, B})  # a workspace that was not given is never read
+        host.reads.clear()
+        with self.taken():
+            self.assertEqual(self.ask(host, kind="Task")["total"], 4)
+        self.assertEqual({statement for statement, _ in host.reads}, {c.READ_LOAD})
+        with self.assertRaises(c.Refused):
+            graph.brain_find(Host(), "nobody", json.dumps({"kind": "Task"}))
+
+    def test_a_workspace_that_fails_in_the_warm_up_loses_no_other(self):
+        host = Host(P, B)
+        answered = host.aura
+
+        def aura(statement, **p):
+            if p.get("ws") == B:
+                raise TimeoutError
+            return answered(statement, **p)
+
+        host.aura = aura
+        with self.assertRaises(c.Refused):
+            graph.warm(host, lambda: {P, B})
+        host = Host(P)
+        with self.taken():
+            self.assertTrue(self.ask(host, kind="Task")["total"])
+        self.assertEqual({statement for statement, _ in host.reads}, {c.READ_LOAD})
+
+    def test_a_right_withdrawn_while_the_warm_up_reads_stops_that_part_and_keeps_none_of_it(self):
+        host, held = Host(P, B), {P, B}
+        answered = host.aura
+
+        def aura(statement, **p):
+            if p.get("ws") == B:
+                held.discard(B)  # withdrawn while its first page is read
+            return answered(statement, **p)
+
+        host.aura = aura
+        with self.assertRaises(c.Refused):
+            graph.warm(host, lambda: set(held))
+        self.assertEqual(sum(ws == B for _, ws in host.reads), 1)
+        self.assertEqual({ws for _, ws in graph._CACHE}, {P})
 
     def test_a_record_with_too_many_links_says_so(self):
         tasks = [rec(P, "Task", f"t{n:03}", "A made-up task " * 5, due="2027-01-10") for n in range(200)]
@@ -324,6 +388,42 @@ class Graph(unittest.TestCase):
             {"field": "status", "value": "Done", "source": "todoist:personal", "date": "2026-12-29"}
         ])
 
+    def served(self, **query):
+        return server.run("brain_find", {"_client": "caller", "query": json.dumps(query)}, {"host": Host(P, B)})
+
+    def test_an_inferred_link_is_never_a_confirmed_claim(self):
+        works = {"link": "WORKS_AT", "dir": "out", "to": {"kind": "Company"}}
+        got = self.served(kind="Person", links=[works])
+        basis = {i["claim"]: (i["basis"], i["source"], i["date"]) for i in got["context"]["claims"]}
+        guess, sure = "Person Ann Example WORKS_AT Company Acme Boats", "Person Bo Sample WORKS_AT Company Zed Kites"
+        self.assertEqual((basis[guess], basis[sure]), tuple((b, "fixture:made-up", "2026-12-21") for b in ("inferred", "confirmed")))
+        self.assertEqual(got["check"], {"inferred_not_confirmed": {"count": 1, "first": [guess]}})
+
+    def test_a_record_of_hubs_or_bridges_with_an_inferred_link_is_named_as_inferred(self):
+        def unsure(got):
+            return {i["claim"] for i in got["context"]["claims"] if i["basis"] == "inferred"}, got["check"]["inferred_not_confirmed"]["first"]
+
+        hubs = self.served(kind="Company", analyze="hubs")
+        self.assertEqual(unsure(hubs), ({"Company Acme Boats"}, ["Company Acme Boats"]))
+        rows = [rec(P, "Company", "kl", "Kitely Analytics Limited", V8, markets=["North"]), rec(P, "Company", "k", "Kitely"),
+                *(rec(P, "Person", x, f"P {x}") for x in "pqrs")]  # fmt: skip
+        links = [*(link("WORKS_AT", f"{P}/Person:{x}", f"{P}/Company:k") for x in "pr"), link("KNOWS", f"{P}/Person:p", f"{P}/Person:q"), link("KNOWS", f"{P}/Person:r", f"{P}/Person:s")]
+        graph._CACHE.clear()
+        with mock.patch(f"{__name__}.RECORDS", rows), mock.patch(f"{__name__}.LINKS", links):
+            bridges = self.served(kind="Company", analyze="bridges")
+        name = "Company Kitely Analytics Limited"
+        self.assertEqual(unsure(bridges), ({name}, [name]))
+
+    def test_both_values_of_two_sources_that_disagree_are_named(self):
+        old = {"field": "due", "value": "2027-01-09", "source": "fixture:other", "date": "2026-12-01"}
+        task = rec(P, "Task", "sails", "Mend sails", due="2027-01-20", conflicts=c.encode_conflicts([old]))
+        with mock.patch(f"{__name__}.RECORDS", [*RECORDS, task]):
+            got = self.served(kind="Task", where=[["name", "is", "Mend sails"]])
+        now = {"value": "2027-01-20", "source": "fixture:made-up", "date": "2026-12-20"}
+        then = {k: old[k] for k in ("value", "source", "date")}
+        self.assertEqual(got["check"]["sources_disagree"]["first"], [{"about": "Task Mend sails", "field": "due", "values": [now, then]}])
+        self.assertEqual(got["context"]["claims"][0]["conflicts"], [old])
+
     def test_brain_find_decodes_conflicts_from_neo4j_string_properties(self):
         conflict = {"field": "status", "value": "Done", "source": "todoist:personal", "date": "2026-12-29"}
         row = rec(P, "Task", "conflict", "A fixture task", V8, source="jira:project LOS8", status="To Do",
@@ -331,6 +431,61 @@ class Graph(unittest.TestCase):
         with mock.patch(f"{__name__}.RECORDS", [*RECORDS, row]):
             answer = self.ask(kind="Task", where=[["key", "is", "conflict"]])
         self.assertEqual(answer["rows"][0]["conflicts"], [conflict])
+
+    def jfm(self, *ours, links=True):
+        """V7's old copy: task `a` in epic 1, task `b` in epic 1, a quarter page about epic 1; V8 holds `ours` as {task: epic}."""
+        epic, task, page = (lambda n: f"{P}/Goal:e{n}"), (lambda k: f"{P}/Task:{k}"), f"{P}/Page:q1"
+        old, new = {"source": "jira:jfm", "source_version": "2026-12-20"}, {"source": "jira:jfm", "source_version": "2026-12-29"}
+        records = [*(rec(P, "Goal", f"e{n}", f"Epic {n}", **old) for n in (1, 2)), *(rec(P, "Task", k, f"Task {k}", status="To Do", **old) for k in "ab"),
+                   rec(P, "Task", "own", "Own task", source="todoist:personal"), rec(P, "Page", "q1", "Q1 page", source="notion:vision-master")]
+        edges = [*(link("PART_OF", task(k), epic(1), source="jira:jfm") for k in "ab"), link("PART_OF", task("own"), epic(1), source="todoist:personal"),
+                 link("ABOUT", page, epic(1), source="notion:vision-master")]
+        if ours:
+            records += [rec(P, "Goal", f"e{n}", f"Epic {n}", V8, **new) for n in (1, 2)]
+            records += [rec(P, "Task", k, f"Task {k}", V8, status="Done", **new) for k, _ in ours]
+            edges += [link("PART_OF", task(k), epic(n), V8, source="jira:jfm") for k, n in ours if links]
+        graph._CACHE.clear()
+        with mock.patch(f"{__name__}.RECORDS", records), mock.patch(f"{__name__}.LINKS", edges):
+            tasks = self.ask(kind="Task", links=[{"link": "PART_OF", "dir": "out", "to": {"kind": "Goal"}}])["rows"]
+            pages = self.ask(kind="Page", links=[{"link": "ABOUT", "dir": "out", "to": {"kind": "Goal"}}])["rows"]
+        self.assertEqual([[v["record"]["key"] for v in r["via"]] for r in pages], [["e1"]])  # the quarter page keeps its link
+        return {r["key"]: (r.get("status"), sorted(v["record"]["key"] for v in r["via"])) for r in tasks}
+
+    def test_once_v8_holds_jfm_a_gone_ticket_leaves_and_a_moved_task_has_one_goal(self):
+        self.assertEqual(self.jfm(("a", 2)), {"a": ("Done", ["e2"]), "own": (None, ["e1"])})
+
+    def test_without_a_whole_jfm_load_nothing_of_the_old_copy_is_taken_away(self):
+        old = {"a": ("To Do", ["e1"]), "b": ("To Do", ["e1"]), "own": (None, ["e1"])}
+        self.assertEqual(self.jfm(), old)
+        self.assertEqual(self.jfm(("a", 1), links=False), {**old, "a": ("Done", ["e1"])})  # the first load broke off before its links
+        self.assertEqual(self.jfm(("a", 1), ("b", 1)), {**old, "a": ("Done", ["e1"]), "b": ("Done", ["e1"])})  # a failed read keeps V8's earlier rows
+
+    def test_an_answer_says_which_of_its_rows_are_stale_or_the_old_copy(self):
+        folder, unlinked = tempfile.mkdtemp(), dict(links=False)
+        said = lambda: [n for n in self.ask(kind="Task")["not_recorded"] if "jira:jfm" in n]
+        with mock.patch.object(states, "RESULT", f"{folder}/{states.RESULT.rsplit('/', 1)[1]}"):
+            self.jfm(("a", 1), **unlinked)  # V8 has never loaded JFM well: V7's copy stays, and is named
+            with mock.patch(f"{__name__}.RECORDS", [rec(P, "Task", "b", "Task b", source="jira:jfm")]):
+                graph._CACHE.clear()
+                self.assertEqual(said(), ["jira:jfm rows are V7's old copy of 2026-12-20: V8 has not loaded JFM yet"])
+            states.write(states.by_source({"jira:jfm": 1}, {}, []), folder, "2026-12-30T10:00:00+00:00")
+            self.assertEqual(self.jfm(("a", 1), **unlinked), {"own": (None, ["e1"])})  # loaded once: V7's copy gives way
+            states.write(states.by_source({}, {"jira:jfm": "SOURCE_UNAVAILABLE"}, ["jira:jfm"]), folder)
+            with mock.patch(f"{__name__}.RECORDS", [rec(P, "Task", "b", "Task b", V8, source="jira:jfm")]):
+                graph._CACHE.clear()
+                self.assertEqual(said(), ["jira:jfm rows are stale: the last good load was 2026-12-30"])
+                self.assertFalse([n for n in self.ask(kind="Person")["not_recorded"] if "stale" in n])
+
+    def test_only_a_meeting_note_shows_that_a_person_attended(self):
+        met = f"{P}/Meeting:sync"
+        links = [link("ATTENDED", f"{P}/Person:{who}", met, source=source)
+                 for who, source in (("ann", "granola:notes"), ("bo", "calendar:people"), ("cy", "unknown"))]
+        with mock.patch(f"{__name__}.RECORDS", [*RECORDS, rec(P, "Meeting", "sync", "Boat sync")]), mock.patch(f"{__name__}.LINKS", links):
+            for kind, people in (("ATTENDED", ["ann"]), ("INVITED_TO", ["bo", "cy"])):
+                got = self.ask(kind="Person", links=[{"link": kind, "dir": "out", "to": {"kind": "Meeting"}}])
+                self.assertEqual(sorted(r["key"] for r in got["rows"]), people)
+            shown = graph.brain_map(Host(P), "caller")["links"]
+        self.assertEqual((shown["ATTENDED"]["count"], shown["INVITED_TO"]["count"]), (1, 2))
 
     def test_equal_owner_uses_newer_date_and_missing_dates_keep_v8_fallback(self):
         base = {"kind": "Decision", "ws": P, "key": "fixture", "status": "old"}

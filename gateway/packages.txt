@@ -1,0 +1,3 @@
+# Python packages from PyPI that go into every release below vendor/: sha256 and address of the wheel, nothing else is accepted.
+# pypdf 7.4.2, BSD-3-Clause, pure Python: the text of a PDF (lifeos/platform/pdf_text.py). Look at its advisories at each gateway release.
+50c057d2928b337757944aff50d9da4f72666381f9f94f3684f490f1380bd3f7  https://files.pythonhosted.org/packages/22/9e/d1dfa9f3fe72390050fff365c34137aab93f9d46771046fdd33ba0281ada/pypdf-7.4.2-py3-none-any.whl

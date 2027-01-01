@@ -1,6 +1,19 @@
 {
  "operations": [
   {
+   "name": "test_brain",
+   "kind": "read",
+   "summary": "For proofs: the four brain tools of the live release over made-up data only (workspace Test), never Jim's. tool: brain_map, brain_find, brain_search or brain_read, with that tool's own arguments. brain_map and brain_search show what there is. characters is the size of answer as JSON.",
+   "parameters": {
+    "tool": {"type": "str", "required": true},
+    "query": {"type": "str", "required": false},
+    "question": {"type": "str", "required": false},
+    "limit": {"type": "int", "required": false},
+    "ref": {"type": "str", "required": false},
+    "part": {"type": "int", "required": false}
+   }
+  },
+  {
    "name": "goals_save",
    "kind": "read",
    "summary": "Save a quarter's approved goals. person: JFM or MEJ. quarter: like Q1 2027. words: the exact words of approval. A saved quarter changes only if the words say this replaces the old list.",
@@ -63,6 +76,35 @@
      "required": true
     }
    }
+  },
+  {
+   "name": "daily_briefing",
+   "kind": "read",
+   "summary": "Today's briefing alone, for the command center: at most three sourced things worth raising, and the sources that could not be read.",
+   "parameters": {}
+  },
+  {
+    "name": "jira_ticket",
+    "kind": "read",
+    "summary": "The canonical Jira record of one ticket as ids only: its key, status word, the tickets it blocks, the tickets that block it, its parent key, type, creation date, open_steps and whether a signed approval event proves approval; never any text. With done_when=yes also the number of lines in its Done when list and a hash of them, or why there is no such list. Or ask before making a LOS8 ticket: give proposed (and no ticket) as JSON text with type, summary, description, parent, components and fix_versions; the answer is allow or refuse with a code, one sentence, the ticket to reuse and similar keys. Read only, with provenance.",
+    "parameters": {
+      "ticket": {
+        "type": "str",
+        "required": false
+      },
+      "proposed": {
+        "type": "str",
+        "required": false
+      },
+      "done_when": {
+        "type": "str",
+        "required": false
+      },
+      "workspace": {
+        "type": "str",
+        "required": false
+      }
+    }
   }
  ]
 }

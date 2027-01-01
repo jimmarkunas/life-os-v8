@@ -1,0 +1,31 @@
+{
+ "note": "Jim's real brain for two agent logins (LOS8-14): mac-claude-code and codex, read only, until March 31, 2027. Workspaces Personal and Bytalos, not TGP. The brain_find row of a workspace is the right to read it; the four tools then answer from it, with the memories and originals they show any holder. To switch it off, set revoked to true and release.",
+ "tool_purpose": {},
+ "principals": [
+  {"id": "codex-bytalos", "kind": "agent", "workspace": "bytalos"}
+ ],
+ "grants": [
+  {"id": "g-mac-claude-code-personal-brain_map", "principal": "mac-claude-code", "tenant": "personal", "account": "buzz", "tool": "brain_map", "purpose": "graph-read", "actions": ["read"], "credential_ref": "buzz-scoped-member-key", "expires": "2027-03-31", "revoked": false},
+  {"id": "g-mac-claude-code-personal-brain_find", "principal": "mac-claude-code", "tenant": "personal", "account": "buzz", "tool": "brain_find", "purpose": "graph-read", "actions": ["read"], "credential_ref": "buzz-scoped-member-key", "expires": "2027-03-31", "revoked": false},
+  {"id": "g-mac-claude-code-personal-brain_search", "principal": "mac-claude-code", "tenant": "personal", "account": "buzz", "tool": "brain_search", "purpose": "graph-read", "actions": ["read"], "credential_ref": "buzz-scoped-member-key", "expires": "2027-03-31", "revoked": false},
+  {"id": "g-mac-claude-code-personal-brain_read", "principal": "mac-claude-code", "tenant": "personal", "account": "buzz", "tool": "brain_read", "purpose": "graph-read", "actions": ["read"], "credential_ref": "buzz-scoped-member-key", "expires": "2027-03-31", "revoked": false},
+  {"id": "g-mac-claude-code-bytalos-brain_find", "principal": "mac-claude-code-bytalos", "tenant": "bytalos", "account": "buzz", "tool": "brain_find", "purpose": "graph-read", "actions": ["read"], "credential_ref": "buzz-scoped-member-key", "expires": "2027-03-31", "revoked": false},
+  {"id": "g-codex-personal-brain_map", "principal": "codex", "tenant": "personal", "account": "buzz", "tool": "brain_map", "purpose": "graph-read", "actions": ["read"], "credential_ref": "buzz-scoped-member-key", "expires": "2027-03-31", "revoked": false},
+  {"id": "g-codex-personal-brain_find", "principal": "codex", "tenant": "personal", "account": "buzz", "tool": "brain_find", "purpose": "graph-read", "actions": ["read"], "credential_ref": "buzz-scoped-member-key", "expires": "2027-03-31", "revoked": false},
+  {"id": "g-codex-personal-brain_search", "principal": "codex", "tenant": "personal", "account": "buzz", "tool": "brain_search", "purpose": "graph-read", "actions": ["read"], "credential_ref": "buzz-scoped-member-key", "expires": "2027-03-31", "revoked": false},
+  {"id": "g-codex-personal-brain_read", "principal": "codex", "tenant": "personal", "account": "buzz", "tool": "brain_read", "purpose": "graph-read", "actions": ["read"], "credential_ref": "buzz-scoped-member-key", "expires": "2027-03-31", "revoked": false},
+  {"id": "g-codex-bytalos-brain_find", "principal": "codex-bytalos", "tenant": "bytalos", "account": "buzz", "tool": "brain_find", "purpose": "graph-read", "actions": ["read"], "credential_ref": "buzz-scoped-member-key", "expires": "2027-03-31", "revoked": false}
+ ],
+ "capabilities": [
+  {"principal": "mac-claude-code", "tool": "brain_map", "action": "read", "provider": "buzz", "account_alias": null, "host": "oracle-edge", "source": "lifeos/platform/brain_host.py", "as_of": "2026-12-31", "max_age_days": 90, "status": "synthetic"},
+  {"principal": "mac-claude-code", "tool": "brain_find", "action": "read", "provider": "buzz", "account_alias": null, "host": "oracle-edge", "source": "lifeos/platform/brain_host.py", "as_of": "2026-12-31", "max_age_days": 90, "status": "synthetic"},
+  {"principal": "mac-claude-code", "tool": "brain_search", "action": "read", "provider": "buzz", "account_alias": null, "host": "oracle-edge", "source": "lifeos/platform/brain_host.py", "as_of": "2026-12-31", "max_age_days": 90, "status": "synthetic"},
+  {"principal": "mac-claude-code", "tool": "brain_read", "action": "read", "provider": "buzz", "account_alias": null, "host": "oracle-edge", "source": "lifeos/platform/brain_host.py", "as_of": "2026-12-31", "max_age_days": 90, "status": "synthetic"},
+  {"principal": "mac-claude-code-bytalos", "tool": "brain_find", "action": "read", "provider": "buzz", "account_alias": null, "host": "oracle-edge", "source": "lifeos/platform/brain_host.py", "as_of": "2026-12-31", "max_age_days": 90, "status": "synthetic"},
+  {"principal": "codex", "tool": "brain_map", "action": "read", "provider": "buzz", "account_alias": null, "host": "oracle-edge", "source": "lifeos/platform/brain_host.py", "as_of": "2026-12-31", "max_age_days": 90, "status": "synthetic"},
+  {"principal": "codex", "tool": "brain_find", "action": "read", "provider": "buzz", "account_alias": null, "host": "oracle-edge", "source": "lifeos/platform/brain_host.py", "as_of": "2026-12-31", "max_age_days": 90, "status": "synthetic"},
+  {"principal": "codex", "tool": "brain_search", "action": "read", "provider": "buzz", "account_alias": null, "host": "oracle-edge", "source": "lifeos/platform/brain_host.py", "as_of": "2026-12-31", "max_age_days": 90, "status": "synthetic"},
+  {"principal": "codex", "tool": "brain_read", "action": "read", "provider": "buzz", "account_alias": null, "host": "oracle-edge", "source": "lifeos/platform/brain_host.py", "as_of": "2026-12-31", "max_age_days": 90, "status": "synthetic"},
+  {"principal": "codex-bytalos", "tool": "brain_find", "action": "read", "provider": "buzz", "account_alias": null, "host": "oracle-edge", "source": "lifeos/platform/brain_host.py", "as_of": "2026-12-31", "max_age_days": 90, "status": "synthetic"}
+ ]
+}

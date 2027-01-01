@@ -16,6 +16,37 @@ from brain.contract import Refused
 
 
 class Server(unittest.TestCase):
+    def test_a_slow_memory_warm_does_not_delay_the_first_answer(self):
+        warm_started, release_warm, index_started = threading.Event(), threading.Event(), threading.Event()
+        state = {}
+
+        def slow_warm(_host):
+            warm_started.set()
+            self.assertTrue(release_warm.wait(2))
+
+        def index(_host):
+            index_started.set()
+            return {"status": "ok"}
+
+        with mock.patch.object(server.text, "warm", side_effect=slow_warm), \
+                mock.patch.object(server.text, "index", side_effect=index), \
+                mock.patch.object(server.text, "_recent"), \
+                mock.patch.object(server, "_run", return_value={"status": "ok"}), \
+                mock.patch.object(server, "_log"):
+            try:
+                started = time.monotonic()
+                server.wire(object(), state)
+                self.assertTrue(warm_started.wait(1))
+                answer = server.run("brain_map", {"_client": "claude"}, state)
+                elapsed = time.monotonic() - started
+                self.assertEqual(answer, {"status": "ok"})
+                self.assertLess(elapsed, 0.15)
+                self.assertFalse(index_started.is_set())
+            finally:
+                release_warm.set()
+                state["stop"].set()
+            self.assertTrue(index_started.wait(1))
+
     def test_gateway_notion_clients_are_thread_local_and_share_attempt_pacing(self):
         path = pathlib.Path(__file__).parents[1] / "gateway/files/lifeos/platform/brain_host.py"
         spec = importlib.util.spec_from_file_location("made_up_paced_host", path)
@@ -91,6 +122,47 @@ class Server(unittest.TestCase):
         self.assertTrue(0 < cut["shown"] == len(cut["rows"]) < 100 and cut["total"] == 100)
         self.assertEqual(server.fit({"rows": [1]}, "rows"), {"rows": [1]})
 
+    def test_a_part_too_long_for_one_reply_is_cut_and_every_character_can_still_be_read(self):
+        kids = [{"ref": "memory:x", "title": "Дочерняя страница"}] * 40
+        words = "".join(chr(0x400 + n % 256) for n in range(12_000))
+        for name, whole, more in (("one part", words, {}), ("three parts, astral signs", "🙂é\n" * 9_000, {"children": kids}), ("check with a source it could not read", words, {"could_not_read": ["Ж" * 100] * 6})):
+            with self.subTest(name):
+                read, part, seen, cuts = "", 1, [], 0
+                while part:
+                    got = self.read(whole, part, **more)
+                    self.assertLessEqual(len(json.dumps(got)), 60_000)
+                    self.assertEqual(got.get("children"), more.get("children"))
+                    self.assertEqual([c["source"] for c in got["context"]["claims"]], ["memory:made up"])  # its source whole
+                    self.assertTrue(all("first" in held for held in got["check"].values()), got["check"])  # and its check
+                    self.assertEqual(got["check"].get("found_but_left_out", {"count": 0})["count"], got["parts"] - 1)
+                    read, seen = read + got["text"], [*seen, part]
+                    if "rest" in got:
+                        cuts += 1
+                        self.assertIn(f"part {got['part']} stops early. brain_read the same ref with part {got['rest']} for the rest of it", got["cut"])
+                    part = got.get("rest") or (got["part"] + 1 if got["part"] < got["parts"] else 0)
+                self.assertEqual(read, whole)
+                self.assertTrue(cuts and len(seen) < 12, seen)
+
+    def test_an_ordinary_part_is_the_same_as_before(self):
+        for whole in ("Plain English words, \"quoted\".\n" * 900, "short", ""):
+            for part in range(1, max(1, -(-len(whole) // 12_000)) + 1):
+                got = self.read(whole, part)
+                with mock.patch.object(server, "_within", lambda _op, args, run_with: run_with(args)):
+                    self.assertEqual(got, self.read(whole, part))
+                self.assertEqual(got["text"], whole[(part - 1) * 12_000:part * 12_000])
+                self.assertFalse({"cut", "rest", "starts_at"} & {*got})
+        for wrong in (3, 12_000 * server.REST + 1, server.REST + 3):  # no such part, nothing after its last character
+            with self.assertRaises(Refused) as refused:
+                self.read("x" * 24_000, wrong)
+            self.assertEqual(refused.exception.reason, "BAD_QUERY")
+
+    def read(self, whole, part, **more):
+        """brain_read as the gateway calls it, on a made-up original."""
+        original = {"source": "memory", "title": "Made up", "edited": "2026-12-31", "text": whole, **more}
+        with mock.patch.object(server.text, "_allowed", return_value={"Personal"}), mock.patch.object(server.text, "_original", side_effect=lambda *_: dict(original)), \
+             mock.patch.object(server.text, "_seen", side_effect=lambda _host, _ws, _ref, children, _allowed: children), mock.patch.object(server, "_log"):
+            return server.run("brain_read", {"_client": "claude", "ref": "memory:made up", "part": part}, {"host": mock.MagicMock()})
+
     def test_a_failed_refresh_is_tried_again_soon_and_the_goals_hook_keeps_its_four_hours(self):
         waits, hooks, state = [], [], {}
         host = types.SimpleNamespace(after_index=lambda: hooks.append(sum(waits)))
@@ -114,6 +186,13 @@ class Server(unittest.TestCase):
         self.assertEqual(waits, [300, 900, 3600, 3600, 3600, 2400, 3600, 14400, 14400])
         self.assertEqual(hooks[:2], [0, 14400])
         self.assertTrue(all(b - a >= 14400 for a, b in zip(hooks, hooks[1:])), hooks)
+
+    def test_warm_is_said_only_when_the_graph_is_held_too(self):
+        for broken, warm in ((OSError, False), (None, True)):
+            state = {"warm": threading.Event()}
+            with mock.patch.object(server.graph, "warm", side_effect=broken), mock.patch.object(server.text, "warm"):
+                server._warm(None, state)
+            self.assertEqual(state["warm"].is_set(), warm)
 
     def test_no_caller_and_a_broken_source_give_a_fixed_code_only(self):
         with self.assertRaisesRegex(Refused, "NOT_ALLOWED"):
@@ -143,6 +222,26 @@ class Server(unittest.TestCase):
                              ("ask_sources", {"_client": "unknown"}), ("ask_sources", {"_client": "holder", "out": long})):  # fmt: skip
                 self.assertIs(ask(op, args, {}), args.get("out", old))
             self.assertIs(host.pointing(lambda *_: old, {})("ask_sources", {"_client": "holder"}, {}), old)  # no brain running
+
+    def test_what_is_read_ahead_is_what_a_live_login_may_read_through_its_scope(self):
+        path = pathlib.Path(__file__).parents[1] / "gateway/files/lifeos/platform/brain_host.py"
+        spec = importlib.util.spec_from_file_location("made_up_scopes_host", path)
+        module, names = importlib.util.module_from_spec(spec), ("", ".platform", ".platform.clock", ".platform.gate", ".platform.graph")
+        names += (".platform.notion", ".platform.notion.notion_adapter")
+        with mock.patch.dict(sys.modules, {f"lifeos{n}": mock.MagicMock() for n in names}):
+            with mock.patch.object(pathlib.Path, "read_text", return_value='{"operations": []}'):
+                spec.loader.exec_module(module)
+        clients = [{"transport": "http", "facts": {"oauth_client": "pat"}}, {"transport": "http", "facts": {"credential": "gone"}},
+                   {"transport": "stdio", "facts": {"os_user": "made-up"}}]
+        module.mcp_access.load.return_value = types.SimpleNamespace(clients=clients)
+        held = {"pat": frozenset({"Personal", "TGP"})}
+        host = object.__new__(module.Host)
+        host._refused = Refused
+        with mock.patch.object(module, "scope", side_effect=lambda caller: held.get(caller, frozenset())):
+            self.assertEqual(host.held_scopes(), {"Personal", "TGP"})
+            own = module.Host.scope  # as the run on real data takes a workspace away
+            with mock.patch.object(module.Host, "scope", lambda self, caller: own(self, caller) - {"TGP"}):
+                self.assertEqual(host.held_scopes(), {"Personal"})
 
     def test_questions_go_to_the_model_in_one_call_and_come_back_in_order(self):
         path = pathlib.Path(__file__).parents[1] / "gateway/files/lifeos/platform/brain_host.py"

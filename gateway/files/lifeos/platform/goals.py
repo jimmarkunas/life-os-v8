@@ -102,7 +102,7 @@ def project_epics(jira, project):
         labels = e["fields"].get("labels") or []
         if not any(name.startswith("goals-") for name in labels):
             lanes = [name[5:].lower() for name in labels if name.startswith("lane-")]
-            done = ((e["fields"].get("status") or {}).get("statusCategory") or {}).get("key") == "done"
+            done = state({"fields": e["fields"]})["done"]
             out.append({"key": e["key"], "lane": lanes[0] if len(lanes) == 1 else None, "done": done})
     return out
 

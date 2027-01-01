@@ -16,7 +16,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from lifeos.platform import app_chats, drive_text, google_read, limits, memory_honcho
+from lifeos.platform import app_chats, drive_text, google_read, limits, memory_honcho, pdf_text
 from lifeos.platform.clock import CT
 from lifeos.platform.gate import authorization_gate, mcp_access
 from lifeos.platform.graph import graph_aura, graph_connected, graph_workspace as gw
@@ -31,6 +31,13 @@ NOT_A_READ = re.compile(
     r"\b(?:CREATE|MERGE|SET|DELETE|DETACH|REMOVE|DROP|FOREACH|INSERT)\b|\bCALL\s*[\w{(]|\bLOAD\s+CSV\b", re.IGNORECASE
 )
 MAX_FILE = 200_000  # characters of one file
+DRIVE_SECONDS, SCREENING = 25, 3  # one Drive read of a PDF ends by the first; the second, its last part, is for the screening
+NO_TEXT = {  # why the frozen reader gives no text -> the word the brain shows; no text and no note is an empty file
+    "not_a_text_file": "file_type",
+    "not_a_readable_workbook": "unreadable",
+    "not_a_readable_document": "unreadable",
+    None: "empty",
+}
 USE_INSTEAD = (
     "You hold the brain, and this older tool gives a partial answer that can be wrong. Ask brain_map, brain_find, "
     "brain_search and brain_read before you reply to Jim: they give the full answer."
@@ -40,7 +47,7 @@ OPS = {
     row["name"]: (row["summary"], {k: (v["type"], v["required"]) for k, v in row["parameters"].items()})
     for listed in ("gateway_ops.json", "gateway_ops_v8.json")  # V7's frozen list, then V8's own
     for row in json.loads((Path(__file__).parents[1] / "buzz" / listed).read_text())["operations"]
-    if row["name"].startswith(("brain_", "app_chat")) or row["name"] == "goals_save"
+    if row["name"].startswith(("brain_", "app_chat")) or row["name"] in ("goals_save", "test_brain")
 }
 
 
@@ -95,19 +102,43 @@ def local(stamp):
     return datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone(CT).strftime("%Y-%m-%d %I:%M %p")
 
 
-def whole_file(google, account, file_id):
+def pdf(google, account, quoted, due):
+    """The text of a PDF, or None and why there is none; parsed in the gateway's one parsing place, screened like any file.
+    `due` (monotonic seconds) ends the download, the wait for that place and the parsing together."""
+    end = due - SCREENING
+    url = f"{google_read.DRIVE}/{quoted}?alt=media"
+    data = google._get(account, "drive", url, raw=True, limit=pdf_text.BYTES + 1, binary=True, due=end)
+    if not google_read.PARSE.acquire(timeout=max(0.0, end - time.monotonic())):
+        raise google_read.GoogleError("google_unavailable", "no_place")
+    try:
+        text, why = pdf_text.read(data, end - time.monotonic())
+        if why == "late":
+            raise google_read.GoogleError("google_unavailable", "out_of_time")  # no fault of the file
+        if text:
+            text = drive_text.without_private(text, drive_text.Limit(), None, under_headings=True)[0]
+        return text, why
+    finally:
+        google_read.PARSE.release()
+
+
+def whole_file(google, account, file_id, due):
     """One Drive file as text, with the reader's own screening: barred files stay closed, private lines are left out."""
     if not isinstance(file_id, str) or not google_read.ID.match(file_id):
         raise google_read.GoogleError("bad_id")
     quoted = urllib.parse.quote(file_id)
-    meta = google._get(account, "drive", f"{google_read.DRIVE}/{quoted}?fields=id,name,mimeType,modifiedTime,size")
+    meta = google._get(account, "drive", f"{google_read.DRIVE}/{quoted}?fields=id,name,mimeType,modifiedTime,size", due=due)
     if drive_text.barred(meta.get("name")):
         raise google_read.GoogleError("not_found")
-    text = google._drive_text(account, quoted, meta.get("mimeType", ""), google_read.FIND_BYTES)[0]
+    mime = meta.get("mimeType", "")
+    if mime == "application/pdf":
+        text, why = pdf(google, account, quoted, due)
+    else:
+        text, _, _, why, _ = google._drive_text(account, quoted, mime, google_read.FIND_BYTES)
     return {
         "title": drive_text.safe(meta.get("name")),
         "edited": meta.get("modifiedTime"),
         "text": (text or "")[:MAX_FILE],
+        "why": None if text else NO_TEXT.get(why, why),
     }
 
 
@@ -197,14 +228,23 @@ class Readers:
         return self._notion_call("GET" if body is None else "POST", path, body)
 
     def drive(self, file_id):
+        """The file as text. When there is none the error says why in one fixed word; a barred file is only not found."""
+        why, due = "not_found", time.monotonic() + DRIVE_SECONDS
         for account in ("personal", "bytalos"):
+            if time.monotonic() >= due:
+                why = "google_unavailable"
+                break
             try:
-                found = whole_file(self._client(), account, file_id)
-            except google_read.GoogleError:
+                found = whole_file(self._client(), account, file_id, due)
+            except google_read.GoogleError as error:
+                if error.reason not in ("not_found", "bad_id"):
+                    why = "google_unavailable"
                 continue
             if found["text"]:
                 return found
-        raise BrainError("source_unavailable")
+            why = found["why"]
+            break  # this account opened it: the other would find the same file
+        raise BrainError("source_unavailable", file=why)
 
     def _client(self):
         return google_read.Google(self._google["creds"], kept=self._google.setdefault("kept", {}))
@@ -252,6 +292,19 @@ class Host(Readers):
         if not found:
             raise self._refused("NOT_ALLOWED")
         return found
+
+    def held_scopes(self):
+        """The workspaces that some live login may read now, for what is read ahead. Each login is asked through `scope`, so
+        what is taken from every caller's scope, as in a run on real data, is not read ahead either."""
+        found = set()
+        for client in mcp_access.load().clients:
+            caller = client["facts"].get("credential") or client["facts"].get("oauth_client")
+            if client["transport"] == "http" and caller:
+                try:
+                    found |= self.scope(caller)
+                except Exception:  # noqa: BLE001  a login that holds none
+                    continue
+        return frozenset(found)
 
     def aura(self, statement, **params):
         return self._run(statement, "READ", **params)
@@ -384,16 +437,14 @@ class Host(Readers):
             return []
         return [
             {"text": m["text"], "source": "memory", "day": m["stored_at_ct"], "id": m["id"]}
-            for m in memory_honcho.live_texts(self._honcho, what)
+            for m in memory_honcho.live_texts(self._honcho)
         ]
 
     def memories(self):
         """The texts of all current Personal memories, for their vectors only: nothing of it is given to a caller."""
         if self._honcho is None:
             return []
-        rows = self._honcho.listing(memory_honcho.WORKSPACES["Personal"])
-        dead, facts = memory_honcho._dead(rows), ((r.get("id"), memory_honcho._envelope(r) or {}) for r in rows)
-        return [str(e.get("text")) for i, e in facts if e.get("kind") == "fact" and e.get("text") and i not in dead]
+        return [m["text"] for m in memory_honcho.live_texts(self._honcho)]
 
     def memory_history(self, caller, what):
         """Current memories and their superseded versions; a revoked/missing version contributes no text."""
@@ -527,6 +578,11 @@ def run(op, args, state):
         if state.get("host") is None:
             raise BrainError("source_unavailable")
         return state["host"].goals_save(args)
+    if op == "test_brain":  # made-up data in a process of its own: neither the live brain nor its host is asked
+        v8()
+        from brain import made_up
+
+        return made_up.ask(args)
     server = state.get("server")
     if server is None:
         raise BrainError("source_unavailable")

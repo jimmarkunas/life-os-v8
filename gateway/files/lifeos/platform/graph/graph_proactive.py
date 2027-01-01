@@ -10,8 +10,9 @@ only inferred is named as inferred, and the signal is marked so.
 
 Off by default behind one switch (GRAPH_PROACTIVE). `detect` and `brief` work only on the records and links they are given;
 `for_caller` gets those through `graph_workspace_read.Reader`, under the caller's own live grants, and is the `signals` part
-of `jim_context`. Nothing is stored or sent here. A dismissal is one ordinary memory line that holds a code and no content;
-the code changes with the evidence, so a signal whose facts changed comes back.
+of `jim_context`: the daily briefing on demand, with the overdue items of `jim_context` (`late_signals`) in the same three
+places. Nothing is stored or sent here. An answer of Jim's is one ordinary memory line that holds a code and no content; the
+code changes with the evidence, so a signal whose facts changed comes back.
 
 A signal needs a source on its records and links, or it is dropped. A signal Jim dismissed, marked known or incorrect, or
 that was shown with the same evidence, is not shown again until the evidence changes. A snoozed one waits for its date.
@@ -21,6 +22,7 @@ import calendar
 import functools
 import hashlib
 import re
+import time
 from datetime import date, timedelta
 
 from lifeos.platform.gate import mcp_access
@@ -43,9 +45,17 @@ def enabled(value):
     return (value or "").strip().lower() in ("on", "1", "true", "yes")
 
 
-DISMISS = "Dismissed briefing signal "  # the memory line is this and the code, nothing else
-DISMISSED = re.compile(r"^\s*(?:\[decision\]\s*)?" + DISMISS + r"(sig-[a-p]{10})\b", re.IGNORECASE)
-HOW = f"If Jim dismisses one, store '{DISMISS}<code>' with memory_store (Personal), with no other words."
+GRAPH, ANSWERS = "AuraDB workspace graph", "Honcho memory (Jim's answers to signals)"
+# Jim's answer to a signal is one memory line: a word, the code and, for a snooze, its date. Nothing else.
+FEEDBACK = re.compile(
+    r"^\s*(?:\[decision\]\s*)?(?:Dismissed|Known|Wrong|Pursued|Snoozed(?= briefing signal \S+ until \d))"
+    r" briefing signal (sig-[a-p]{10}(?: until \d{4}-\d\d-\d\d)?)\b",
+    re.IGNORECASE,
+)
+HOW = (
+    "When Jim answers one, store one line with memory_store (Personal), with no other words: 'Dismissed briefing signal "
+    "<code>' (or Known, Wrong, Pursued in place of Dismissed), or 'Snoozed briefing signal <code> until YYYY-MM-DD'."
+)
 
 
 def _day(text):
@@ -65,6 +75,55 @@ def _scope(allowed):
     """Build is a view of its own: never mixed with the life workspaces."""
     allowed = set(allowed or ())
     return {BUILD} if allowed == {BUILD} else allowed - {BUILD, "TGP"}  # TGP never comes out, whatever is asked
+
+
+def _brain_rows(host, caller, own):
+    """The same merged, permission-checked graph that brain_find reads; no separate V7-area view."""
+    from brain import graph as brain_graph
+
+    class ScopedHost:
+        def scope(self, asked):
+            return ("Personal",) if own else host.scope(asked)
+
+        def aura(self, statement, **params):
+            return host.aura(statement, **params)
+
+        def today(self):
+            return host.today()
+
+    scoped = ScopedHost()
+    scope = brain_graph._scope(scoped, caller)
+    graph = brain_graph._graph(scoped, caller, scope)
+    links = [
+        {"type": key[0], "src": key[1], "dst": key[2], **link}
+        for key, link in graph.links.items()
+    ]
+    return list(graph.records.values()), links, scope, graph.stale
+
+
+def _resolve_signal_records(host, caller, records, candidates, scope):
+    """Apply the brain's shared evidence resolver to the exact graph records behind these signals."""
+    if not candidates:
+        return set()
+    from brain import text as brain_text
+
+    by_id = {str(row.get("id") or f"{row.get('ws')}/{row.get('kind')}:{row.get('key')}"): row for row in records}
+    wanted = {ident for signal in candidates for ident in str(signal.get("key") or "").partition(":")[2].split(",") if ident}
+    selected = [row for ident, row in by_id.items() if ident in wanted]
+    passages = []
+    for row in selected:
+        source = str(row.get("source") or "unknown")
+        key = str(row.get("key") or "")
+        ref = brain_text._record_ref(row) or f"record:{row.get('id')}"
+        details = [str(row.get("name") or "record"), str(row.get("id") or "")]
+        details.extend(f"{field}: {row[field]}" for field in ("status", "due", "quarter", "ticket") if row.get(field) not in (None, ""))
+        passages.append({"ref": ref, "source": source.partition(":")[0], "ws": row.get("ws"), "title": row.get("name") or "record",
+                         "heading": "current graph record", "text": "\n".join(details), "edited": row.get("source_version") or "",
+                         "score": 0, "more": False, "owner_current": True, "record_id": str(row.get("id"))})
+    if not passages:
+        return set()
+    brain_text._truth(host, caller, passages, set(scope), time.monotonic() + brain_text.END, records=selected)
+    return {p["record_id"] for p in passages if p.get("basis") not in ("confirmed", "inferred")}
 
 
 def _seen(item):
@@ -187,7 +246,7 @@ def detect(nodes, links, allowed, today):
         elif k["type"] == "OWES":
             owes.setdefault(k["src"], []).append(k)
             owes.setdefault(k["dst"], []).append(k)
-        elif k["type"] == "ATTENDED":
+        elif k["type"] == "ATTENDED" and str(k.get("source")).startswith("granola:"):  # an invite alone is no meeting
             attended.setdefault(k["src"], []).append(k)
         elif k["type"] == "WORKS_AT":
             works.setdefault(k["src"], []).append(k)
@@ -472,13 +531,77 @@ def _listed(signal, ticket_keys, record_ids):
     return any(record.rsplit("/", 1)[-1] in record_ids for record in ids)
 
 
-def pick(candidates, today, projects=()):
+def _records(row):
+    """The ids the graph may hold this same item under: its followup thread, its ticket or its Todoist task."""
+    ids = {f"Commitment:{str(row['thread_id'])[:16]}"} if row["thread_id"] else set()
+    if row["key"]:
+        ids |= {f"{kind}:{graph_life_key.id_key(kind.lower(), row['key'])}" for kind in ("Commitment", "Task")}
+    if row["task_id"]:
+        ids.add("Task:" + graph_life_key.id_key("task", f"todoist-{row['task_id']}"))
+    return ids
+
+
+def late_signals(rows, seen, today):
+    """The overdue items of `jim_context` as signals. `rows` are its overdue rows with their `item`; `seen` says how fresh each
+    source is. An answer holds until something material changes: the words, the date, who owes whom, or the other party.
+    Each is taken from the item's own source, so an outage of another source does not look like a change; a row that
+    `waits` depends on a source that is down and is not shown until that is read again. What Jim owes or is owed is news; his own late ticket only repeats a dated item."""
+    found = []
+    for row in rows:
+        item, due = row["item"], _day(row["due"])
+        own = _day(item.get("due"))
+        mine = row["direction"] == "own_work"
+        ident = row["key"] or row["task_id"] or row["thread_id"]
+        party = item.get("party") or {}
+        stated = party.get("basis") == "source" and not item.get("party_source")
+        who = f" ({party['name']})" if stated else ""
+        guess = row["date_basis"] != "source"
+        way = {"owed_by_jim": "you owe it", "owed_to_jim": "it is owed to you"}.get(row["direction"], "it is your own ticket")
+        ref = row["key"] or next(iter(item.get("source_refs") or ()), None) or f"{row['kind']} {ident}"
+        found.append(
+            {
+                "key": f"late:{ident}",
+                "kind": "risk" if mine else "promise",
+                "title": f"{item.get('text') or 'A promise'}{who} is overdue since {due.isoformat()}",
+                "why_now": way + (", and its date is a guess" if guess else ", and its date is written in the source"),
+                "evidence": [{"source": s, "seen": seen.get(s) or "unknown", "ref": ref} for s in row["date_source"]],
+                "facts": [
+                    f"due {(own if own and own < today else due).isoformat()}",
+                    row["direction"],
+                    str(item.get("text") or item.get("words_revision") or ""),
+                    str(party["name"]) if stated else "",
+                ],
+                "due": due.isoformat(),
+                "timing": f"by {due.isoformat()}",
+                "effort": "unknown",
+                "repeats": mine,
+                "confirmed": not guess,
+                "next": "Do it, move its date or close it" if row["direction"] != "owed_to_jim" else "Ask for it or close it",
+                "score": WEIGHT["promise"] + (1 if (today - due).days <= SOON else 0) - (1 if guess else 0),
+                "ticket": row["key"],
+                "waits": bool(row.get("waits")),
+                "records": _records(row),
+            }
+        )
+    return found
+
+
+def quiet(answers, today):
+    """The codes that stay away today: every answer without a date, and a snooze until its date."""
+    pairs = [a.partition(" until ") for a in answers]
+    return {code_ for code_, _, until in pairs if not until or (_day(until) or today) > today}
+
+
+def pick(candidates, today, projects=(), late=(), gone=()):
     """The signals for the daily picture: first what it does not say yet, nearest due date first. One that only repeats an
     open dated item comes last, at most one, and only into a place that is left. A dated Jira ticket already listed in the
-    same `jim_context` answer is omitted. Fewer than three, or none, is an answer."""
+    same `jim_context` answer is omitted, and so is a stored record of an item that `late` holds, also when
+    Jim answered that one (`gone` has the codes he answered). Fewer than three, or none, is an answer."""
+    projects = [*(projects or ()), *({"key": s["ticket"], "due": s["due"]} for s in late if s["ticket"])]
     listed = _listed_ticket_keys(projects)
-    record_ids = _ticket_record_ids(projects)
+    record_ids = _ticket_record_ids(projects).union(*(s["records"] for s in late))
     candidates = [s for s in candidates if not _listed(s, listed, record_ids)]
+    candidates = [s for s in [*candidates, *(s for s in late if not s["waits"])] if code(s) not in gone]
     new, _, _ = brief([s for s in candidates if not s.get("repeats")], {}, today)
     again, _, _ = brief([s for s in candidates if s.get("repeats")], {}, today)
     return sorted(new, key=lambda s: _due_rank(s, today)) + again[: min(1, MAX_SHOWN - len(new))]
@@ -514,7 +637,7 @@ def text(shown, degraded=()):
     lines = [
         f"{i}. {s['title']} ({'confirmed' if s['confirmed'] else 'inferred'}): {s['why_now']}. "
         f"{'By ' + s['due'] + '. ' if s['due'] else 'Timing: ' + s['timing'] + '. ' if s.get('timing') else ''}Effort {s['effort']}. Next: {s['next']}. "
-        "Sources: " + "; ".join(f"{e['source']} ({e['seen']})" for e in s["evidence"])
+        "Sources: " + "; ".join(f"{e['source']}, {e['ref']} ({e['seen']})" for e in s["evidence"]) + f". Code {code(s)}"
         for i, s in enumerate(shown, 1)
     ]
     if degraded:
@@ -531,28 +654,37 @@ def code(signal):
     return "sig-" + digest.translate(str.maketrans("0123456789", "ghijklmnop"))
 
 
-def wire(environ, dismissed):
-    """-> `signals(client id, today)` for jim_context, or None while the switch is off. `dismissed()` gives the codes Jim
-    dismissed."""
+def wire(environ, answers, brain_host=None):
+    """-> `signals(client id, today)` for jim_context, or None while the switch is off. `answers()` gives what `FEEDBACK`
+    finds in memory: the codes Jim answered. Graph candidates come from brain_find's merged, permission-checked read."""
     if not enabled(environ.get("GRAPH_PROACTIVE")):
         return None
-    login = [
-        (environ.get("NEO4J_AURA_FREE_URI") or "").strip(),
-        (environ.get("NEO4J_AURA_FREE_USERNAME") or "").strip(),
-        (environ.get("NEO4J_AURA_FREE_PASSWORD") or "").strip(),
-    ]
-    try:
-        run = gw.AuraArea(gwr.Driver(*login, timeout=5)).run
-    except Exception:  # noqa: BLE001  no or a wrong login: the part says unknown and the gateway starts
-        run = None
-    return lambda client_id, today, projects=(): for_caller(run, dismissed, client_id, today, projects=projects)
+    return lambda client_id, today, **more: for_caller(
+        None, answers, client_id, today, brain_host=brain_host, **more
+    )
 
 
-def for_caller(run, dismissed, client_id, today, access=mcp_access.load, projects=()):
-    """The `signals` part for one signed-in caller. It never breaks the pack around it: what cannot be read is named, and
-    when the dismissals cannot be read nothing is shown, because a dismissed signal must not come back."""
-    for facts in ({"credential": client_id}, {"oauth_client": client_id}):
-        reader = gwr.Reader(run, gw.NS_REAL, "http", facts, want=("Personal", "Bytalos"), access=access)
+BRIEFING = object()  # stands for the `daily_briefing` operation in place of a client id; no caller can send it
+
+
+class _Briefing(gwr.Reader):
+    """The reader of `daily_briefing`. Its login holds that one grant and none on the graph or memory; the gate has already
+    checked it, so what it may read is fixed here: Personal, for the briefing alone."""
+
+    def _scope(self):
+        return "daily-briefing", ("Personal",)
+
+    def may(self, tool):
+        return tool == "memory_recall"  # only the codes of Jim's answers are read, never a memory
+
+
+def for_caller(run, answers, client_id, today, access=mcp_access.load, projects=(), late=(), down=(), brain_host=None):
+    """The `signals` part for one signed-in caller: at most three items and the same as `text`. It never breaks the pack
+    around it: a source that cannot be read (`down`, or the graph) is named and the rest is shown. When Jim's answers cannot
+    be read nothing is shown, because a dismissed signal must not come back."""
+    own = client_id is BRIEFING
+    for facts in ({},) if own else ({"credential": client_id}, {"oauth_client": client_id}):
+        reader = (_Briefing if own else gwr.Reader)(run, gw.NS_REAL, "http", facts, want=("Personal", "Bytalos"), access=access)
         try:
             reader._scope()
         except gi.Refused as error:
@@ -562,19 +694,45 @@ def for_caller(run, dismissed, client_id, today, access=mcp_access.load, project
         except Exception:  # noqa: BLE001  an unreadable grant file is a no
             break
         try:
-            found = reader.cached(
-                ("signals", today.isoformat()), lambda r: detect(*r.signal_rows(), r._scope()[1], today)
-            )
+            if brain_host is None:
+                raise gi.Refused("SOURCE_UNAVAILABLE")
+            records, links, scope, stale = _brain_rows(brain_host, client_id, own)
+            # a row kept from an earlier load is no news: its source is named stale, and nothing is raised from it.
+            # Where the state of a source is unknown, its rows stay, and it is named
+            candidates = detect(records, links, scope, today)
+            uncertain = _resolve_signal_records(brain_host, client_id, records, candidates, scope)
+            for signal in candidates:
+                ids = set(str(signal.get("key") or "").partition(":")[2].split(","))
+                if ids & uncertain:
+                    signal["confirmed"] = False
+                    signal["why_now"] = f"{signal['why_now']}; a current record owner was not established"
+            found = [s for s in candidates if not any(stale.get(e["source"]) for e in s["evidence"])]
+            down = [*down, *(f"{source} (stale, last good load {day})" for source, day in sorted(stale.items()) if day)]
+            if unknown := [source for source, day in stale.items() if not day]:
+                from brain import states
+
+                down.append(f"refresh state unknown for {states.named(unknown)}")
         except Exception:  # noqa: BLE001  never a message or a value
-            return {"status": "unknown", "source": "AuraDB workspace graph"}
+            found, down = [], [*down, GRAPH]
+        # a stored commitment or task cannot be matched to an answered item while its own source is down
+        unread = {name.split()[0].strip(":").lower() for name in down}
+        found = [s for s in found if not s["repeats"] or s["evidence"][0]["source"].partition(":")[0] not in unread]
         try:
-            gone = dismissed() if reader.may("memory_recall") else None
+            gone = answers() if reader.may("memory_recall") else None
         except Exception:  # noqa: BLE001
             gone = None
         if gone is None:
-            return {"status": "unknown", "source": "Honcho memory (dismissed signals)"}
-        shown = pick([s for s in found if code(s) not in gone], today, projects)
+            return {"status": "unknown", "source": ANSWERS, "not_checked": sorted([*down, ANSWERS]),
+                    "text": f"No briefing: {ANSWERS} could not be read."}
+        shown = pick(found, today, projects, late, quiet(gone, today))
         fields = ("title", "why_now", "evidence", "due", "timing", "effort", "confirmed", "next")
         items = [{"code": code(s), **{f: s[f] for f in fields}} for s in shown]
-        return {"status": "ok", "source": "AuraDB workspace graph", "items": items, "dismiss": HOW}
-    return {"status": "not_allowed", "source": "AuraDB workspace graph"}
+        return {
+            "status": "partial" if down else "ok",
+            "source": GRAPH,
+            "items": items,
+            "not_checked": sorted(down),
+            "text": text(shown, down) or "Nothing new: every source was read.",
+            "dismiss": HOW,
+        }
+    return {"status": "not_allowed", "source": GRAPH}

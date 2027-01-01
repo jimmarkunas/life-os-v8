@@ -5,6 +5,7 @@ import io
 import json
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -42,6 +43,17 @@ class Release(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 r.base(f"{OLD}\n{bad}")
 
+    def test_a_package_is_the_pinned_wheel_or_the_release_stops(self):
+        held, url = io.BytesIO(), "https://files.pythonhosted.org/kite.whl"
+        with zipfile.ZipFile(held, "w") as wheel:
+            wheel.writestr("kite/__init__.py", b"up")
+        web = lambda *_, **__: io.BytesIO(held.getvalue())  # noqa: E731
+        good = line(url, held.getvalue()).replace("  ", " ")
+        self.assertEqual(r.packages(f"# made up\n{good}", web), {"vendor/kite/__init__.py": b"up"})
+        for bad in (line(url, b"other"), good.replace("files.pythonhosted.org", "example.org")):
+            with self.assertRaises(SystemExit):
+                r.packages(bad, web)
+
     def test_verify_names_each_difference(self):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (folder / "a").write_bytes(b"1")
@@ -76,12 +88,31 @@ class Release(unittest.TestCase):
 
     def test_a_release_keeps_the_switched_on_grants(self):
         self.tree.update({name: (r.ROOT / name).read_bytes() for name in r.GRANTS})
-        whole = {p: json.dumps({part: {} if part == "tool_purpose" else [] for part in parts}).encode() for p, parts in r.ACCESS.items()}
+        empty = {"clients": [], "credentials": [], "policy": {"agents": {}}}
+        whole = {p: json.dumps({**({"principals": []} if "catalog" in p else empty), **{part: {} if part == "tool_purpose" else [] for part in parts}}).encode()
+                 for p, parts in r.ACCESS.items()}
         got = {p: json.loads(data) for p, data in r.granted("c", whole).items()}
         held = {(row["principal"], row["tool"]) for row in got["lifeos/platform/mcp_access.json"]["grants"]}
-        self.assertEqual(held, {("claude-chat", "goals_save"), ("chatgpt-chat", "goals_save"),
+        self.assertEqual(held, {("claude-chat", "goals_save"), ("chatgpt-chat", "goals_save"), ("dcc-briefing", "daily_briefing"),
+                                ("mac-claude-code", "test_brain"), ("codex", "test_brain"),
+                                *((login, tool) for login in ("mac-claude-code", "codex") for tool in ("brain_map", "brain_find", "brain_search", "brain_read")),
+                                ("mac-claude-code-bytalos", "brain_find"), ("codex-bytalos", "brain_find"),
                                 *(("claude-chat", tool) for tool in ("app_chats", "app_chat_show", "app_chat_new"))})
-        self.assertEqual(len(got["lifeos/platform/capability_catalog.json"]["capabilities"]), 5)
+        self.assertEqual(len(got["lifeos/platform/capability_catalog.json"]["capabilities"]), 18)
+        self.assertEqual([p["id"] for p in got["lifeos/platform/capability_catalog.json"]["principals"]], ["codex-bytalos", "dcc-briefing"])  # no TGP one
+        self.assertEqual(list(got["lifeos/platform/mcp_access.json"]["policy"]["agents"].values()), [{"buzz": "read"}])  # the one login: it reads
+
+    def test_a_login_brings_its_client_credential_and_policy(self):
+        login = {"client": {"id": "x", "policy_key": "k"}, "credential": {"id": "x"}, "policy": {"buzz": "read"}}
+        plain = {"tool_purpose": {}, "grants": [], "capabilities": []}
+        rows = {**plain, "login": login}
+        self.tree.update({name: json.dumps(rows if name == r.GRANTS[0] else plain).encode() for name in r.GRANTS})
+        access = {"tool_purpose": {}, "grants": [], "clients": [], "credentials": [], "policy": {"agents": {}}}
+        whole = {p: json.dumps(access if "mcp_access" in p else {"principals": [], "capabilities": []}).encode() for p in r.ACCESS}
+        whole = r.granted("c", whole)
+        got = json.loads(whole["lifeos/platform/mcp_access.json"])
+        self.assertEqual([p["id"] for p in json.loads(whole["lifeos/platform/capability_catalog.json"])["principals"]], ["x"])
+        self.assertEqual((got["clients"], got["credentials"], got["policy"]["agents"]), ([login["client"]], [login["credential"]], {"k": login["policy"]}))
 
     def test_the_real_list_is_well_formed(self):
         _, files = r.base((r.ROOT / "gateway/base.txt").read_text())

@@ -44,7 +44,7 @@ FIELDS = {
     "Company": ("visa_route[]", "search_tier", "markets[]"),
     "Task": ("ticket", "status", "due"),
     "Project": ("ticket", "status", "due"),
-    "Goal": ("quarter",),
+    "Goal": ("status", "quarter"),
     "Commitment": ("status", "due", "owed", "due_basis", "ticket"),
     "Meeting": ("day",),
     "Person": ("job_title", "connected_on"),  # both of the LinkedIn export; the day they connected there, not how they met
@@ -172,10 +172,12 @@ def decode_conflicts(conflicts):
     return decoded
 
 
-# link: (from, to). `basis` is "confirmed" or "inferred"; an inferred link is always shown as inferred.
+# link: (from, to). `basis` is "confirmed" or "inferred"; an inferred link is always shown as inferred. INVITED_TO is made
+# by graph.py when it reads: an ATTENDED of V7 that does not come from a Granola note. It is never written.
 LINKS = {
     "WORKS_AT": "Person > Company", "WORKED_FOR": "Person > Company", "CO_FOUNDER_OF": "Person > Company",
     "CONTACT_FOR": "Person > Role, Company", "KNOWS": "Person > Person", "ATTENDED": "Person > Meeting",
+    "INVITED_TO": "Person > Meeting",
     "ABOUT": "Meeting, Page, Asset > Company, Role, Goal, Project, Concept", "IN_INDUSTRY": "Role, Company > Industry",
     "AT": "Role, Experience > Company; Company, Meeting, Task > Place", "USES": "Role > Skill",
     "DEMONSTRATES": "Experience > Skill", "SUPPORTED_BY": "Experience, Outcome, Concept, Skill > Evidence",
@@ -263,7 +265,13 @@ MAX_DEPTH, MAX_ROWS = 5, 100
 #            "edited", "score" (0 to 1, by meaning), "checked"?: {"note", "refs": [{"ref", "title"}]}}  <- it names an
 #            employer that a reviewed Career Evidence row holds
 # brain_read answer: {"status": "ok", "ref", "source", "ws", "title", "edited", "text" (at most 12,000), "part", "parts",
-#            "children"?: [{"ref", "title", "status"?, "due"?}]}
+#            "children"?: [{"ref", "title", "status"?, "due"?}], and when its text was cut to fit one reply "cut" (says so) and
+#            "rest" (the `part` that goes on at the next character); such a rest has "starts_at"}
+# brain_find, brain_search and brain_read also give (context.py):
+# "context": {"version", "claims": [CLAIM], "current_goals", "saturn"}; CLAIM = {"claim", "source", "revision", "date", "basis"
+#            ("confirmed" | "inferred" | "unknown"), "owner" (its workspace), "conflicts", "missing", "why_it_matters"}
+# "check":   what the answer must not pass over; a part with nothing in it is left out: {"found_but_left_out", "sources_disagree",
+#            "inferred_not_confirmed", "could_not_read": {"count", "first": [...]}, "claims_not_listed": int}
 # brain_read opens a notion:, drive: or jira: ref only when it is known: held in a text index, named in the source list (or
 # below a page of it), or the source of a graph record the caller may see. Any other id is UNKNOWN_REF: the same logins can
 # reach pages about health, money and keys, and those must stay closed.
@@ -321,6 +329,7 @@ class Host(Protocol):
     """What the gateway gives the brain. Each call uses a login the gateway already has, and reads only."""
 
     def scope(self, caller: str) -> frozenset: ...  # the caller's workspaces now, from live grants; Refused when none
+    def held_scopes(self) -> frozenset: ...  # what some live caller's scope holds now, for the warm-up; optional
     def aura(self, statement: str, **params) -> list: ...  # rows as dicts; only STATEMENTS
     def embed(self, text: str, query: bool) -> list: ...  # 768 numbers, made on Oracle; raises when it is down
     def embed_questions(self, texts: list) -> list: ...  # the vectors of several questions from one model call; optional
@@ -328,10 +337,10 @@ class Host(Protocol):
     def sections(self) -> str: ...  # path of V7's Notion section file (SQLite; open it read-only); see text.py
     # Notion paths start after /v1, as "/pages/<id>"; events carry Chicago times as "YYYY-MM-DD 09:00 AM", whole days a date only.
     def notion(self, path: str, body: dict | None = None) -> dict: ...  # GET, or POST for search and database query
-    def drive(self, file_id: str) -> dict: ...  # {"title", "edited", "text"}; a sheet comes one row a line, see DRIVE_ROWS
+    def drive(self, file_id: str) -> dict: ...  # {"title", "edited", "text"}; a sheet comes one row a line, see DRIVE_ROWS; an error's detail may say in `file` why there is no text
     def jira(self, path: str, params: dict) -> dict: ...  # GET /rest/api/3/...
     def calendar(self, start: str, end: str) -> list: ...  # [{"title", "start", "end", "where", "people", "ws"}]
-    def memory(self, caller: str, what: str) -> list: ...  # [{"text", "source", "day", "id"}], live ones only
+    def memory(self, caller: str, what: str) -> list: ...  # [{"text", "source", "day", "id"}], every live one
     def memories(self) -> list: ...  # the texts of all live memories, for their vectors only; optional
     def memory_history(self, caller: str, what: str) -> list: ...  # current/replaced versions newest first; revoked is only a missing marker
     def state_dir(self) -> str: ...  # a folder only the gateway can read, for V8's own index file

@@ -1,6 +1,7 @@
 """Small synthetic contract checks for sourced commitments."""
 
 import ast
+import hashlib
 import re
 import unittest
 from datetime import date, datetime, timezone
@@ -23,6 +24,11 @@ def load():
         "_visible_source",
         "_commitment_answer",
         "_with_overdue_signal",
+        "_briefing_input",
+        "wire",
+        "_last_good",
+        "_jira_owed",
+        "_projects",
     }
     values = {"LABELS", "DIRECTIONS", "LISTS", "NOTE", "_NAME", "_OWES", "_STEP_OWNER", "_NOBODY", "PARTY_NOTE"}
     body = [
@@ -31,8 +37,15 @@ def load():
         if isinstance(node, ast.FunctionDef) and node.name in names
         or isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") in values
     ]
+    wired = {}
+
+    def signal_wire(environ, answers, brain_host=None):
+        wired.update(environ=environ, brain_host=brain_host, answers=answers)
+        return "signals"
+
     scope = {
         "date": date,
+        "hashlib": hashlib,
         "re": re,
         "parse_qsl": parse_qsl,
         "unquote": unquote,
@@ -42,14 +55,23 @@ def load():
         "LIMIT": 3,
         "OWED_LIMIT": 15,
         "JIRA_OWED_SHOWN": 30,
+        "JIRA_OWED_READ": 100,
+        "OWED_PROJECTS": ("JFM",),
         "MERGED_OWED_SHOWN": 100,
         "TITLE_CHARS": 120,
+        "graph_proactive": SimpleNamespace(late_signals=lambda rows, seen, today: rows,
+                                            FEEDBACK=object(), wire=signal_wire),
+        "followup_threads": SimpleNamespace(switched_on=lambda _environ: False),
+        "memory_honcho": SimpleNamespace(client_from_env=lambda _environ: None, live_codes=lambda *_args: set()),
+        "configured_id": lambda _name, _environ: "",
+        "read_people_table": lambda _since, _environ: [],
+        "CT": timezone.utc,
         "_held_back": lambda text: "secret" in str(text),
         "_ct": str,
         "_unknown": lambda source: {"status": "unknown", "source": source},
     }
     exec(compile(ast.Module(body=body, type_ignores=[]), str(path), "exec"), scope)
-    return SimpleNamespace(**{name: scope[name] for name in names})
+    return SimpleNamespace(**{name: scope[name] for name in names}, wired=wired)
 
 
 JIM = load()
@@ -65,6 +87,14 @@ def source(name, **groups):
 
 
 class CommitmentView(unittest.TestCase):
+    def test_jim_context_passes_its_brain_host_to_the_signal_reader(self):
+        host = object()
+        state = {"host": host}
+        environ = {"GRAPH_PROACTIVE": "on"}
+        JIM.wire(environ, state, {})
+        self.assertEqual(JIM.wired["brain_host"], host)
+        self.assertEqual(state["signals"], "signals")
+
     def test_full_count_then_cut_keeps_legacy_sections(self):
         threads = [
             {
@@ -252,6 +282,30 @@ class CommitmentView(unittest.TestCase):
     def test_overdue_also_reaches_signals(self):
         overdue = {"count": 1, "items": [{"kind": "task", "due": "2026-12-30"}]}
         self.assertEqual(JIM._with_overdue_signal({"status": "ok", "items": []}, overdue)["overdue"], overdue)
+
+    def test_a_down_source_is_named_and_its_thread_waits(self):
+        thread = lambda ident, ref: {"thread_id": ident, "due": "2026-12-20", "kind": "promise", "source_refs": [ref]}  # fmt: skip
+        threads = source("Followup", owed_by_jim=[thread("a", "https://app.todoist.com/app/task/x-t1"), thread("b", "https://mail.example/b")], owed_to_jim=[])  # fmt: skip
+        down = {"status": "unknown", "source": "Todoist (labels)"}
+        late = JIM._commitment_answer(down, threads, None, TODAY)["late"]
+        rows, named = JIM._briefing_input(late, {"Todoist": down, "Followup threads": threads, "Jira": None}, TODAY)
+        self.assertEqual(([row["thread_id"] for row in rows if not row["waits"]], named), (["b"], ["Todoist (labels)"]))
+        ticket = {"kind": "ticket", "item": {}}
+        self.assertTrue(JIM._briefing_input([ticket], {"Followup threads": down}, TODAY)[0][0]["waits"])
+
+    def test_a_failed_read_keeps_the_last_good_rows_as_stale(self):
+        def down(_limit):
+            raise OSError("not read")
+
+        row = {"key": "JFM-1", "summary": "Fly the kite", "due": "2026-12-01"}
+        state = {"jira": lambda _limit: [row], "jira_owed": lambda _limit: [row], "last_good": {}}
+        JIM._projects(state, "first"), JIM._jira_owed(state, "first")
+        state.update(jira=down, jira_owed=down)
+        projects, owed = JIM._projects(state, "later"), JIM._jira_owed(state, "later")
+        self.assertEqual([(p["status"], p["fetched_ct"]) for p in (projects, owed)], [("stale", "first")] * 2)
+        self.assertEqual((projects["projects"][0]["key"], owed["own_work"]["count"]), ("JFM-1", 1))
+        self.assertTrue(JIM._briefing_input([{"kind": "ticket", "item": {}}], {"Jira": owed}, TODAY)[1])
+        self.assertEqual(JIM._projects({"jira": down}, "later")["status"], "unknown")  # nothing was ever read
 
 
 if __name__ == "__main__":

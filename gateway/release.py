@@ -4,12 +4,13 @@
   python3 gateway/release.py verify <commit> <dir>       # an installed release against that commit, file by file
   python3 gateway/release.py brain <commit> <dir>        # only vendor/brain, for the four-hour refresh
 
-A release is made of two parts. V8's own files, taken from the commit: brain/*.py as vendor/brain/, and every file below
+A release is made of three parts. V8's own files, taken from the commit: brain/*.py as vendor/brain/, and every file below
 gateway/files/, which replaces the frozen file of the same path. The rest is the last life-os-v7 version, which never changes
 again: base.txt names its commit and the sha256 of each file, and nothing else is accepted. To move a part of the gateway
-to V8, write it below gateway/files/ and take its line out of base.txt.
+to V8, write it below gateway/files/ and take its line out of base.txt. Last, the packages of packages.txt: each is one wheel
+from PyPI, held to its sha256 and unpacked below vendor/.
 
-The rows of the files in GRANTS (switched on with Jim's yes) are added to the two access files of every release, so that no release drops them."""
+The rows of the files in GRANTS (switched on with Jim's yes, or revoked until he gives it) are added to the two access files of every release, so that no release drops them."""
 
 import ast
 import hashlib
@@ -21,12 +22,14 @@ import subprocess
 import sys
 import tarfile
 import urllib.request
+import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 FROZEN = "https://raw.githubusercontent.com/jimmarkunas/life-os-v7"  # public
 OWN = "gateway/files/"
-GRANTS = ("gateway/goals_save.grants.json", "gateway/app_chats.grants.json")
-ACCESS = {"lifeos/platform/mcp_access.json": ("tool_purpose", "grants"), "lifeos/platform/capability_catalog.json": ("capabilities",)}
+PACKAGES = "gateway/packages.txt"
+GRANTS = ("gateway/goals_save.grants.json", "gateway/app_chats.grants.json", "gateway/dcc_briefing.grants.json", "gateway/test_brain.grants.json", "gateway/real_brain.grants.json")
+ACCESS = {"lifeos/platform/mcp_access.json": ("tool_purpose", "grants"), "lifeos/platform/capability_catalog.json": ("principals", "capabilities")}
 _PATH = re.compile(r"(?!.*\.\.)[A-Za-z0-9_][A-Za-z0-9_./-]*")
 
 
@@ -62,6 +65,23 @@ def own(commit):
     return {path: git("show", f"{commit}:{name}") for path, name in placed.items()}
 
 
+def packages(text, opener=urllib.request.urlopen):
+    """{release path: bytes} of every wheel that packages.txt names, or a stop."""
+    out = {}
+    for line in (line.split() for line in text.splitlines() if line.strip() and not line.startswith("#")):
+        if len(line) != 2 or not line[1].startswith("https://files.pythonhosted.org/"):
+            raise SystemExit("packages_malformed")
+        with opener(line[1], timeout=30) as reply:
+            data = reply.read(5_000_000)
+        if hashlib.sha256(data).hexdigest() != line[0]:
+            raise SystemExit("package_changed")
+        with zipfile.ZipFile(io.BytesIO(data)) as wheel:
+            out.update({f"vendor/{name}": wheel.read(name) for name in wheel.namelist() if not name.endswith("/")})
+    if not all(_PATH.fullmatch(path) for path in out):
+        raise SystemExit("packages_malformed")
+    return out
+
+
 def unmet(files):
     """The imports of the brain, inside a function too, that {release path: bytes} holds no module for."""
     out = set()
@@ -91,11 +111,18 @@ def granted(commit, whole):
     kept = [json.loads(git("show", f"{commit}:{name}")) for name in GRANTS]
     for path, parts in ACCESS.items():
         document = json.loads(whole[path])
-        for rows, part in ((rows, part) for rows in kept for part in parts):
+        for rows, part in ((rows, part) for rows in kept for part in parts if part in rows):  # only a file with a new principal names one
             if isinstance(rows[part], dict):
                 document[part].update(rows[part])
             else:
                 document[part] += rows[part]
+        for login in (rows["login"] for rows in kept if "login" in rows):  # a login of its own, with the sha256 of its credential
+            if "principals" in document:
+                document["principals"].append({"id": login["client"]["id"], "kind": "agent", "workspace": "personal"})
+            else:
+                document["clients"].append(login["client"])
+                document["credentials"].append(login["credential"])
+                document["policy"]["agents"][login["client"]["policy_key"]] = login["policy"]
         whole[path] = (json.dumps(document, indent=2) + "\n").encode()
     return whole
 
@@ -107,6 +134,8 @@ def release(commit, opener=urllib.request.urlopen):
         raise SystemExit("brain_missing")
     old, files = base(git("show", f"{commit}:gateway/base.txt").decode())
     whole = {**{p: frozen(old, p, d, opener) for p, d in files.items() if p not in mine}, **mine}
+    if PACKAGES in git("ls-tree", "--name-only", commit, PACKAGES).decode().splitlines():  # an older commit has none
+        whole = {**packages(git("show", f"{commit}:{PACKAGES}").decode(), opener), **whole}
     if unmet(whole):
         raise SystemExit("brain_import_missing " + " ".join(unmet(whole)))
     return granted(commit, whole) if ACCESS.keys() <= whole.keys() else whole

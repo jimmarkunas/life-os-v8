@@ -1,0 +1,59 @@
+{
+ "note": "Switched on with Jim's yes of Dec 31 2026 (LOS8-43): one read-only login for the command-center job on GitHub. It can read daily_briefing and nothing else. release.py adds these rows to the access files of every release; only the sha256 of the credential is here. To switch it off, set revoked to true in the credential and the grant.",
+ "tool_purpose": {
+  "daily_briefing": "daily-briefing"
+ },
+ "grants": [
+  {
+   "id": "g-dcc-briefing-personal-daily_briefing",
+   "principal": "dcc-briefing",
+   "tenant": "personal",
+   "account": "jim-context",
+   "tool": "daily_briefing",
+   "purpose": "daily-briefing",
+   "actions": [
+    "read"
+   ],
+   "credential_ref": "mcp-credential-dcc-briefing",
+   "expires": "2027-12-31",
+   "revoked": false
+  }
+ ],
+ "capabilities": [
+  {
+   "principal": "dcc-briefing",
+   "tool": "daily_briefing",
+   "action": "read",
+   "provider": "buzz",
+   "account_alias": null,
+   "host": "oracle-edge",
+   "source": "lifeos/platform/jim_context.py",
+   "as_of": "2026-12-31",
+   "max_age_days": 365,
+   "status": "working"
+  }
+ ],
+ "login": {
+  "client": {
+   "id": "dcc-briefing",
+   "transport": "http",
+   "facts": {
+    "credential": "dcc-briefing"
+   },
+   "policy_key": "e7d43433161e8fb9c0f1354b414bbe2697467669b57ca358b4ea19b64e074b49"
+  },
+  "credential": {
+   "id": "dcc-briefing",
+   "sha256": "e8b48ed55586dca8282509388adf6d6585ad84e436fa8ca708901f53724c47f4",
+   "expires": "2027-12-31",
+   "revoked": false,
+   "buzz_identity": null,
+   "communities": [
+    "life-os"
+   ]
+  },
+  "policy": {
+   "buzz": "read"
+  }
+ }
+}

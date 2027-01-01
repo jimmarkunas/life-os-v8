@@ -95,12 +95,14 @@ class ContextContractTests(unittest.TestCase):
         self.assertEqual(got["claims"], [evidence])
 
     def test_cut_history_is_still_named_with_its_replacement(self):
-        passage = {"ref": "fixture:old", "title": "Old value", "edited": "2026-12-21", "basis": "superseded",
-                   "superseded_by": {"ref": "fixture:current", "date": "2026-12-30"}}
-        got = account("brain_search", {"passages": [passage]}, {"passages": []})
-        self.assertEqual(got["check"]["superseded"], {"count": 1, "first": [
-            {"ref": "fixture:old", "date": "2026-12-21", "superseded_by": {"ref": "fixture:current", "date": "2026-12-30"}}
+        history = [{"ref": f"fixture:old-{n}", "date": "2026-12-21", "superseded_by": {"ref": "fixture:current", "date": "2026-12-30"}}
+                   for n in range(7)]
+        got = account("brain_search", {"passages": [], "superseded_history": history}, {"passages": []})
+        self.assertEqual(got["check"]["superseded"], {"count": 7, "first": [
+            {"ref": f"fixture:old-{n}", "date": "2026-12-21", "superseded_by": {"ref": "fixture:current", "date": "2026-12-30"}}
+            for n in range(5)
         ]})
+        self.assertEqual(got["passages"], [])
 
 
 if __name__ == "__main__":

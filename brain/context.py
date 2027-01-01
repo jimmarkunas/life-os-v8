@@ -191,7 +191,14 @@ def _of_passage(p):
                   p.get("why_it_matters") or (f"near the question in meaning: {p['score']}" if "score" in p else "the original that was opened"),
                   p.get("conflicts", ()), p.get("missing", missing))
     item["superseded_by"] = p.get("superseded_by")
-    return item
+    claims = [item]
+    for resolved in p.get("record_claims", ()):
+        claim = _claim(f"{resolved.get('kind') or 'record'} {resolved.get('record')}: {resolved.get('field')} = {resolved.get('value')}",
+                       resolved.get("source"), resolved.get("date"), resolved.get("basis", _UNKNOWN),
+                       resolved.get("owner"), "a value about this record in the passage")
+        claim["superseded_by"] = resolved.get("superseded_by")
+        claims.append(claim)
+    return claims
 
 
 def _some(items):
@@ -205,7 +212,7 @@ def account(op, given, shown, ref="", failed=(), room=60_000):
     beyond, differ = answer.pop("beyond", []), answer.pop("differ", [])
     slots = {"current_goals": [unknown_evidence("current goals: brain_read goals")], "saturn": [unknown_evidence("Saturn: brain_read saturn")]}
     if op == "brain_read":
-        claims = [_of_passage(shown)]
+        claims = _of_passage(shown)
         failed = [*failed, *(c["ref"] for c in shown.get("children", ()) if c.get("status") == "")]  # a sub-task Jira did not give
         beyond = [{"part": n} for n in range(1, shown["parts"] + 1) if n != shown["part"]]
         slot = {"goals": "current_goals", "saturn": "saturn"}.get(str(ref).strip())
@@ -219,14 +226,18 @@ def account(op, given, shown, ref="", failed=(), room=60_000):
         if op == "brain_find":
             claims, differ = _of_rows(shown["rows"])
         else:
-            claims = [_of_passage(p) for p in shown["passages"]]
+            claims = [claim for p in shown["passages"] for claim in _of_passage(p)]
         known = claims
     check = {
         "found_but_left_out": _some(beyond),
         "sources_disagree": _some(differ),
         "inferred_not_confirmed": _some([c["claim"] for c in known if c["basis"] == "inferred"]),
         "could_not_read": _some([*shown.get("could_not_read", ()), *failed]),
-        "superseded": ({"count": len(history), "first": history} if (history := [
+        "superseded": ({"count": len(history), "first": history[:NAMED]} if (history := [
+            {"ref": _short(h.get("ref") or _UNKNOWN), "date": _on(h.get("date")),
+             "superseded_by": h.get("superseded_by") or {"ref": _UNKNOWN, "date": _UNKNOWN}}
+            for h in given.get("superseded_history", ())
+        ] or [
             {"ref": _short(p.get("ref") or _UNKNOWN), "date": _on(p.get("edited")),
              "superseded_by": p.get("superseded_by") or {"ref": _UNKNOWN, "date": _UNKNOWN}}
             for p in given.get("passages", ()) if p.get("basis") == "superseded"

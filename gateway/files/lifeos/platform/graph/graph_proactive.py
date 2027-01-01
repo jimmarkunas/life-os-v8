@@ -8,7 +8,7 @@ open task moving it; a person met before who works at a target company with noth
 meeting is not among them: no link joins a commitment to a meeting, so no record can state it.) A link or a match that is
 only inferred is named as inferred, and the signal is marked so.
 
-Off by default behind one switch (GRAPH_PROACTIVE). `detect` and `brief` work only on the records and links they are given;
+Off by default behind one switch (GRAPH_PROACTIVE). `detect` works only on the records and links it is given.
 `for_caller` gets those through `graph_workspace_read.Reader`, under the caller's own live grants, and is the `signals` part
 of `jim_context`: the daily briefing on demand, with the overdue items of `jim_context` (`late_signals`) in the same three
 places. Nothing is stored or sent here. An answer of Jim's is one ordinary memory line that holds a code and no content; the

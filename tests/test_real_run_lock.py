@@ -56,7 +56,7 @@ class Lock(unittest.TestCase):
         def systemd(words, **_):
             self.asked.append(" ".join(map(str, words)))
             return mock.Mock(returncode=int("is-active" in words and any(name in words[-1] for name in self.dead)))
-        for name, value in (("HOME", self.home), ("LINKS", self.links), ("roots", lambda path: path), ("TURN", self.top / "turn"),  # no root here
+        for name, value in (("HOME", self.home), ("VERDICTS", self.top / "verdicts.json"), ("LINKS", self.links), ("roots", lambda path: path), ("TURN", self.top / "turn"),  # no root here
                             ("healthy", lambda: self.links["gateway"].resolve().name not in self.sick)):
             self.enterContext(mock.patch.object(lock, name, value))
         self.enterContext(mock.patch.object(lock.subprocess, "run", systemd))
@@ -121,6 +121,22 @@ class Lock(unittest.TestCase):
         self.switch(new)
         (self.home / "questions.json").write_text(json.dumps(SET[::-1]))
         self.refused("no run|agreed questions", self.switch, self.release("gateway", "other", **{"vendor/brain/text.py": "A = 3"}))
+
+    def test_others_read_only_the_verdict_of_exactly_this_folder(self):
+        def said():
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                lock.verdict(new)
+            return out.getvalue().strip()
+        new = self.release("gateway", "new", **{"vendor/brain/text.py": "A = 2"})
+        self.assertEqual(said(), "NONE")
+        for given, want in (({}, "PASS"), ({"text": "grey"}, "FAIL"), ({}, "PASS"), ({"ends": False}, "NONE")):
+            self.real_run(new, **given)
+            self.assertEqual(said(), want)
+        self.real_run(new)
+        self.assertEqual([sorted(one) for one in json.loads(lock.VERDICTS.read_text()).values()], [["ended", "result"]])
+        self.assertEqual(lock.VERDICTS.stat().st_mode & 0o777, 0o644)
+        with mock.patch.object(lock, "now_utc", lambda later=lock.now_utc() + timedelta(hours=25): later):
+            self.assertEqual(said(), "NONE")
 
     def test_the_refresh_needs_the_run_of_the_same_brain(self):
         self.release("refresh", "old")

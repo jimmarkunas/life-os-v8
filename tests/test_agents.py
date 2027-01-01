@@ -1431,7 +1431,7 @@ class Connector(unittest.TestCase):
 
     RELEASE, whole = "release-7-bbbbbbbbbbbb-1", staticmethod(agents.unreleased)
 
-    def unreleased(self, changed="gateway/x.grants.json", status="behind", runs=(False, "the live Edge Gateway runs an older one"), new=()):
+    def unreleased(self, changed="gateway/x.grants.json", status="behind", runs=(False, "the live Edge Gateway runs an older one"), new=(), verdict="NONE"):
         """Merged, and the gateway runs a commit of before; `changed`: what main changed since, `new`: what that allows. APP-CC2 is open too."""
         agents.write(agents.STATE / "windows" / "app-cc2.json", {"name": "app-cc2", "kind": "claude", "session": "P", "pid": 5, "began": "then"})
         self.status, self.main, self.gap = status, "SUCCESS", self.whole
@@ -1440,7 +1440,8 @@ class Connector(unittest.TestCase):
                 return [{"conclusion": self.main}]
             return {"status": self.status, "sha": "c" * 40}.get(field) or [{"path": name, "sha": path[10:12] if name == changed else "1"} for name in ("gateway/x.grants.json", changed)]
         for patch in (mock.patch.object(agents, "github_field", github), mock.patch.object(agents, "on_server", lambda place, _: ("c" * 40, [], "")),
-                      mock.patch.object(agents, "widened", lambda *_: new if new is None else list(new))):
+                      mock.patch.object(agents, "widened", lambda *_: new if new is None else list(new)),
+                      mock.patch.object(agents, "server", lambda command: verdict if f"verdict /opt/lifeos-buzz-mcp/releases/{self.MERGE}" in command else "")):
             patch.start()
             self.addCleanup(patch.stop)
         self.built(files=[{"path": "gateway/x.grants.json"}])
@@ -1458,6 +1459,9 @@ class Connector(unittest.TestCase):
         self.runs = (True, "the live Edge Gateway, release b")
         self.ends(self.RELEASE, "P", "[release 7 bbbbbbbbbbbb live]")
         self.assertEqual(self.tasks()["proof-7-bbbbbbbbbbbb-1"], "orca-cc1")
+        self.setUp()
+        self.unreleased("brain/text.py", verdict="PASS\n")
+        self.assertIn(self.RELEASE, self.tasks())  # the lock's own PASS lets a change of brain/ go
         self.setUp()
         with mock.patch.object(agents, "live", lambda chat: bool(chat) and chat.get("name") != "app-cc2"), mock.patch.object(agents, "startable", lambda _: False):
             self.unreleased()

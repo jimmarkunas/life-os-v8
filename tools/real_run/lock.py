@@ -1,6 +1,7 @@
 """The real-data lock: the one step on Oracle that switches the gateway or the refresh to another release folder. Run as root.
 
   lock.py check <folder that runs> <new folder> [gateway|refresh]   # only says what `switch` would decide
+  lock.py verdict <folder>   # PASS, FAIL or NONE: what VERDICTS says of exactly this folder; anyone may ask, it changes nothing
   lock.py switch gateway|refresh <new folder>   # the whole step: decide, arm the way back, switch, restart, look at the health, undo when it is bad
   lock.py confirm <new folder>                  # the last step of a gateway release: still healthy, Hermes too, so the armed way back is called off
   lock.py back gateway|refresh <folder that runs>   # to the folder before it, without asking for a run; the armed way back does this by itself
@@ -12,8 +13,9 @@ of the gateway folder with the same brain counts; another changed file that its 
 HOME belongs to root alone: questions.json is the agreed private set, runs.jsonl every run ever started and how it ended (only added to), before-*.json
 the way back. A question is {"id", "tool", "args", "expect": [words], "forbid": [words], "page": ref}; the page is where its answer stands, the answer
 must name it, and a TGP page is refused.
+VERDICTS is all of that which others may read: folder fingerprint, PASS or FAIL, and when the run ended. Only the lock writes it.
 Limits: whoever is root can move the link by hand or write the history, and the names of starter and authors are what the starter says they are.
-Every job but `check` works only from a folder that root alone can change, as /opt/lifeos-release-lock."""
+Every job but `check` and `verdict` works only from a folder that root alone can change, as /opt/lifeos-release-lock."""
 
 import ast
 import contextlib
@@ -33,6 +35,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HERE, HOME = Path(__file__).resolve().parent, Path("/var/lib/lifeos-release-lock")
+VERDICTS = Path("/var/lib/lifeos-release-verdicts.json")  # beside HOME, which only root can open
 LINKS = {"gateway": Path("/opt/lifeos-buzz-mcp/current"), "refresh": Path("/opt/lifeos-graph-refresh/current")}
 TOOLS = ("brain_map", "brain_find", "brain_search", "brain_read")
 SOURCES = ("index", "graph", "memories")
@@ -192,6 +195,22 @@ def keep(path, what):
     os.replace(new, path)
 
 
+def tell(folder, verdict):
+    """Put this folder's verdict where others may read it, or take the old one away when `verdict` is None."""
+    said = json.loads(roots(VERDICTS).read_text()) if VERDICTS.exists() else {}
+    said.pop(folder, None)
+    keep(VERDICTS, said | ({folder: verdict} if verdict else {}))
+    os.chmod(VERDICTS, 0o644)  # run.sh's umask would hide it
+
+
+def verdict(folder):
+    """A PASS older than a run may be counts no more."""
+    want = whole(files(folder))
+    said = json.loads(roots(VERDICTS).read_text()).get(want) if VERDICTS.exists() else None
+    fresh = said and timedelta() <= now_utc() - datetime.fromisoformat(said["ended"]) <= FRESH
+    print(said["result"] if fresh else "NONE")
+
+
 def system(*words):
     return subprocess.run(["systemctl", *words], capture_output=True, timeout=120).returncode == 0
 
@@ -338,6 +357,7 @@ def prepare(run, code, starter, *authors):
     began = now_utc().isoformat()
     record = {"run": f"{began} {os.getpid()}", "began": began, "folder": whole(sums), "brain": whole(brain(sums)), "lock": own(), "index": rows,
               "set": hashlib.sha256(text).hexdigest(), "count": len(asked), "starter": starter, "authors": authors}
+    tell(record["folder"], None)  # a run that began takes the place of the one before it
     add(record)
     keep(f"{run}/record.json", record)
     keep(f"{run}/asked.json", [{key: q[key] for key in ("id", "tool", "args")} for q in asked])
@@ -365,7 +385,9 @@ def record(run, code):
            "rows": {"index": kept["index"], **{name: seen[name] for name in ("graph", "memories")}}, "not_a_read": seen["not_a_read"],
            "ended": now_utc().isoformat()}
     add(end)
-    print(json.dumps({key: end[key] for key in ("results", "rows", "not_a_read")} | {"proves": unproven(kept | end, kept["set"]) or "yes"}))
+    why = unproven(kept | end, kept["set"])
+    tell(kept["folder"], {"result": "FAIL" if why else "PASS", "ended": end["ended"]})
+    print(json.dumps({key: end[key] for key in ("results", "rows", "not_a_read")} | {"proves": why or "yes"}))
 
 
 JOBS = {"switch": (switch, 2), "back": (back, 2), "confirm": (confirm, 1), "record": (record, 2), "prepare": (prepare, 4)}
@@ -373,6 +395,8 @@ if __name__ == "__main__":
     job, rest = (sys.argv[1:2] or [""])[0], sys.argv[2:]
     if job == "check" and len(rest) in (2, 3):
         print("allowed:", decide(rest[2] if rest[2:] else "gateway", *rest[:2]))
+    elif job == "verdict" and len(rest) == 1:
+        verdict(*rest)
     elif job in JOBS and (len(rest) == JOBS[job][1] or job == "prepare" and len(rest) > 4):
         for path in [HERE, *(HERE / name for name in PARTS), *HERE.parents]:
             roots(path)  # a lock that an agent can edit is none

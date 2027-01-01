@@ -1188,7 +1188,8 @@ _MONTH_DATE = re.compile(rf"(?i)\b(?P<month>{_MONTH_WORD})\s+(?P<day>\d{{1,2}})(
 _DAY_MONTH_DATE = re.compile(rf"(?i)\b(?P<day>\d{{1,2}})\s+(?P<month>{_MONTH_WORD})(?:\s+(?P<end>\d{{1,2}}))?(?:,?\s+(?P<year>\d{{4}}))?\b")
 _NUMERIC_DATE = re.compile(r"\b(?P<month>\d{1,2})/(?P<day>\d{1,2})/(?P<year>\d{4})\b")
 _DATE_FIELDS = frozenset(("due", "day", "decided", "connected_on"))
-_OTHER_DATE_WORD = re.compile(r"(?i)\b(?:starts?|started|created|moved|meeting\s+on|decided|connected\s+on)\b")
+_OTHER_DATE_WORD = re.compile(r"(?i)\b(?:starts?|started|created|finished|done|completed|closed|delivered|shipped|moved(?:\s+on)?|meeting\s+on|decided|connected\s+on)\b")
+_STATUS_CONDITION = re.compile(r"(?i)\b(?:when|if|once|after|until|before|as\s+soon\s+as|would\s+be|should\s+be|will\s+be)\b")
 _STATUS_VALUES = {
     "Task": ("To Do", "In Progress", "Done", "Open", "Closed", "Reopened", "Blocked", "Cancelled", "Canceled", "Resolved", "In Review", "Waiting", "Backlog", "Planned", "Active", "On Hold"),
     "Project": ("To Do", "In Progress", "Done", "Open", "Closed", "Active", "Paused", "On Hold", "Cancelled", "Canceled", "Complete", "Completed"),
@@ -1402,6 +1403,9 @@ def _field_values(passage, record):
                     left = line[max(0, match.start() - 40):match.start()].casefold()
                     right = line[match.end():min(len(line), match.end() + 20)].casefold()
                     if re.search(r"\b(?:not|never|isn't|wasn't|no longer)\s*$", left) or re.match(r"\s+(?:not|never)\b", right):
+                        continue
+                    clause_start = max(line.rfind(";", 0, match.start()), line.rfind("|", 0, match.start())) + 1
+                    if _STATUS_CONDITION.search(line[clause_start:match.start()]):
                         continue
                     if label_status or re.search(r"(?i)\bstatus\s*[:=]", line):
                         candidates.append((match.start(), candidate))

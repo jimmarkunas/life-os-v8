@@ -1304,6 +1304,27 @@ class Connector(unittest.TestCase):
         self.verdict("clean", f"{proof}-1", revision="b" * 12, lines="")
         self.says_why("held: LOS8-1 cannot close by itself: it carries neither the label feature nor the label no-feature")
         self.assertFalse([name for name in self.tasks() if name.startswith("close")])
+        del self.jira["LOS8-1"]["done_when"]  # a person has added the label
+        agents.advance()
+        self.assertIn("2 lines under Done when", agents.read(agents.task_path(f"proof-7-{'b' * 12}-lines-1"))["text"])
+
+    def test_a_feature_ticket_that_waits_for_its_check_goes_on_after_two_more_releases(self):
+        self.merged()
+        proof = f"proof-7-{'b' * 12}"
+        agents.task_path(f"{proof}-1").unlink()
+        self.jira["LOS8-1"]["done_when"] = {"count": 0, "sha256": None, "why": "no_feature_result"}
+        land = agents.task_path("land-7-aaaaaaaaaaaa-1")
+        agents.write(land, dict(agents.read(land), flow_due=True, flow_next=""))
+        agents.advance()
+        self.verdict("clean", f"{proof}-1", revision="b" * 12, lines="")
+        self.says_why("held: LOS8-1 cannot close by itself: it is a feature")
+        for release in ("it runs 2", "it runs 3"):  # released again while it waits: that is no stop
+            self.runs = (True, release)
+            agents.advance()
+            self.says_why("held: LOS8-1 cannot close by itself: it is a feature")
+        del self.jira["LOS8-1"]["done_when"]  # its check has passed on the live release
+        agents.advance()
+        self.assertIn(f"{proof}-again-1", self.tasks())  # it tests the release that runs now, once: no stop
 
     def test_only_a_close_that_jira_confirms_starts_the_next_ticket_and_only_a_ready_one(self):
         for status, said, change, word, waits in (

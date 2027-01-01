@@ -10,6 +10,7 @@ from connector import naming, outside, releasing, store, work
 
 VERDICT = re.compile(r"\[verdict ([0-9]+) ([0-9a-f]{12}) (clean|problems|held|not live)\]")
 LINE = re.compile(r"(?:[-*] )?\[line ([0-9]+) (PASS|FAIL|NOT RUN|HELD)\] (\S.*)")  # the proof chat's word on one line of the ticket's Done when list, with its receipt
+FEATURE = ("no_feature_label", "no_feature_result")  # why a ticket has no list yet: it carries no label, or its feature check has not passed
 NO_LIST = {"no_heading": "it has no heading Done when", "two_headings": "it has more than one heading Done when", "no_list": "no list stands under its heading Done when",
            "no_feature_label": "it carries neither the label feature nor the label no-feature, and nothing else says whether it delivers a feature",
            "no_feature_result": "it is a feature, and no feature check has passed on the live release (39 of 40 real questions right, no wrong one confirmed, a set that no builder wrote)"}
@@ -262,6 +263,11 @@ def step(task):
         return stop(task, f"the verdict is clean, but {live}")
     if "listed" not in flow:  # asked by an older connector: its verdict stands, and only the lines are asked, once
         return hand(task, dict(flow, live=live, lines=flow["live"]), "proof", pr)
+    seen, why = listed_now(ticket)
+    if why:
+        return hold(task, why)
+    if seen["status"] != "Done" and seen["done_when"].get("why") in FEATURE:  # before any release is compared: nobody is asked to close it, and it goes on by itself
+        return hold(task, unproven(ticket, seen["done_when"], flow))  # when it carries a label and its check has passed, however often it was released meanwhile
     if live != flow["live"]:  # released again while the chat tested: its verdict is about the older one
         if flow.get("again"):
             return stop(task, f"the verdict is clean, but it is about {flow['live']}, and now {live}")
@@ -270,16 +276,9 @@ def step(task):
     told = [(int(number), word) for number, word, receipt in work.marked(LINE, task["answer"]) if " ".join(receipt.split()).casefold() not in asked]
     lines = range(1, (flow.get("listed") or {}).get("count", 0) + 1)  # one PASS each: a line that is missing or answered twice is open
     flow = dict(flow, live=live, open=[n for n in lines if [word for number, word in told if number == n] != ["PASS"]])
-    seen, why = listed_now(ticket)
-    if why:
-        return hold(task, why)
     if seen["status"] == "Done":  # closed already: nothing more starts on it, so what its closing chat said is judged now
         return finish(dict(task, answer=flow.get("closed") or f"[ticket {ticket} Done]"), flow)
-    if seen["done_when"].get("why") == "no_feature_label":  # a person must label it first; the check cannot be skipped by leaving the label off
-        return hold(task, unproven(ticket, seen["done_when"], flow))
-    if seen["done_when"].get("why") == "no_feature_result":  # nobody is asked to close it; it goes on by itself when the check has passed
-        return hold(task, unproven(ticket, seen["done_when"], flow))
-    if (flow.get("listed") or {}).get("why") == "no_feature_result":  # it has passed since: now there are lines to answer
+    if (flow.get("listed") or {}).get("why") in FEATURE:  # the label was added or the check has passed since: now there are lines to answer
         return hand(task, dict(flow, lines=live), "proof", pr)
     return hand(task, flow, "close", pr)
 

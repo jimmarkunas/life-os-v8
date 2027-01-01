@@ -398,7 +398,7 @@ def step(task):
     flow = {"stage": "build", "builder": task["name"], "session": task["session"], "fails": 0, "asker": task.get("reply_session", ""), **(task.get("flow") or {})}
     if task["state"] != "answered":
         return unanswered(task, flow)
-    if time.time() - task.get("last_turn_at", 0) > (RELEASE_BY if flow["stage"] in ("land", "release", "proof", "close") else store.TAKEN_MAX):
+    if time.time() - task.get("last_turn_at", 0) > (RELEASE_BY if flow["stage"] in ("land", "realrun", "release", "proof", "close") else store.TAKEN_MAX):
         return stop(task, f"the next stage could not start in time; last: {task.get('flow_note', 'nothing')}")
     stage, ticket = flow["stage"], task["ticket"]
     if blocked := work.marked(BLOCKED, task["answer"]):
@@ -432,7 +432,7 @@ def step(task):
         return later(task, "GitHub could not be read")
     if pr["headRefOid"] != flow["head"]:
         return stop(task, f"pull request {flow['pr']} has another revision than the one in this stage")
-    if stage == "land":
+    if stage in ("land", "realrun"):  # after a real-data run the same questions again: the lock's verdict decides, not that chat's words
         if pr["state"] == "OPEN" and (wrong := blocker(pr)):
             return fix(task, flow, pr, wrong)
         if pr["state"] != "MERGED":
@@ -442,7 +442,8 @@ def step(task):
         if there:
             return hand(task, flow, "proof", pr)
         where, why = ({}, "") if there is None else releasing.unreleased(pr, flow["merge"])
-        if not where:
+        run = why == releasing.NO_RECORD  # nothing else bars it
+        if not where and (not run or stage == "realrun"):  # no PASS yet, or a FAIL: held, and read again at each later event
             return hold(task, "; ".join(filter(None, (live, why))))
         state = checks({"statusCheckRollup": outside.github_field(f"commits/{flow['merge']}/check-runs", "check_runs")})
         if state != "green":
@@ -450,7 +451,7 @@ def step(task):
                 task, f"waiting: the checks of main at {flow['merge'][:12]} have not finished", waits=True)
         if why := releasing.release_first(flow):
             return settle(task, why, waits=True, tell="held" if why.startswith("held") else "")
-        return hand(task, dict(flow, where=where), "release", pr)
+        return hand(task, dict(flow, where=where), "realrun" if run else "release", pr)
     if stage == "release":  # what runs decides; the mark can only stop it
         said, (there, live) = work.marked(SHIPPED, task["answer"]), releasing.running(pr, flow["merge"])
         word = said[0][2] if len(said) == 1 and said[0][:2] == (str(flow["pr"]), flow["merge"][:12]) else "no clear answer"
@@ -599,7 +600,7 @@ def reviewers(ticket, flow, pr, tried):
 def hand(task, flow, stage, pr, findings=""):
     """Start `stage` for this revision once. Its id comes from the revision, so a replay or a restart finds the task that is there already."""
     judge, flow = stage in ("review", "proof"), dict(flow, stage=stage)
-    revision = flow["merge"] if stage in ("release", "proof", "close") else flow["head"]
+    revision = flow["merge"] if stage in ("realrun", "release", "proof", "close") else flow["head"]
     stem = f"{stage}-{flow['pr']}-{revision[:12]}" + (
         "-lines" if stage in ("proof", "close") and flow.get("lines") else "-again" if stage == "proof" and flow.get("again") else "") + (
         "-decided" if judge and flow.get("decided") else "")
@@ -625,13 +626,13 @@ def hand(task, flow, stage, pr, findings=""):
             lines += LINES.format(ticket=task["ticket"], **now) if now["count"] else f" {unproven(task['ticket'], now, flow)}, so there are no lines to answer."
         elif why := unproven(task["ticket"], now, flow):
             lines = f" Leave the ticket open and say why on it: {why}."
-    name, why = f"{stem}-{len(before) + 1}", "no idle independent chat" if judge else "no idle chat that may release" if stage == "release" else f"{flow['builder'].upper()}'s chat is closed"
+    name, why = f"{stem}-{len(before) + 1}", "no idle independent chat" if judge else "no idle chat that may release" if stage in ("realrun", "release") else f"{flow['builder'].upper()}'s chat is closed"
     text = STAGES[stage].format(pr=flow["pr"], revision=revision, short=revision[:12], builder=flow["builder"].upper(), by=task["name"].upper(),
                                 live=flow.get("live", ""), places=" and ".join(f"{place} (it runs {now})" for place, now in (flow.get("where") or {}).items()), findings=findings[:6000]) + lines + (JUDGE.format(pr=flow["pr"], short=revision[:12]) if judge else "")
     tried = [one["name"] for one in before]
     if judge:
         whom = reviewers(task["ticket"], flow, pr, tried)
-    elif stage == "release":
+    elif stage in ("realrun", "release"):
         whom = releasing.releasers(flow)
     else:
         own = [] if moved else releasing.writer(flow)
@@ -668,6 +669,10 @@ STAGES = {
             "needs. Then do the test deploy that the ticket allows, and wait until main's own checks on the merge commit have finished. Do not release the "
             "Edge Gateway or the refresh and ask nobody to: the connector starts a routine release itself. Any other production release needs Jim's own "
             "yes. Put what happened on the ticket.",
+    "realrun": "Put the gateway release folder of exactly {revision} (pull request {pr}, reviewed and merged) on the server, with steps 1 to 3 of "
+               "skills/buzz-release. Moving it into releases/ makes the server itself run the real-data test on a private copy that it deletes; you start "
+               "no run and name nobody. Switch nothing and release nothing. Wait until /opt/lifeos-release-lock/lock.py verdict of that folder says PASS "
+               "or FAIL, and put that on the ticket. The connector reads the verdict itself and releases only on PASS.",
     "release": "Release exactly commit {revision} (pull request {pr}, reviewed and merged) to {places}. Now: {live}. This is a routine release under "
                "Jim's standing approval in AGENTS.md; use skills/buzz-release, and switch only with its lock.py. Check its conditions yourself first. It covers no change of permissions, "
                "credentials, the Mac connector or V7, and no data load by hand. If a condition fails, another release is under way, or this commit is "

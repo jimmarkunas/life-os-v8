@@ -1,12 +1,20 @@
 #!/bin/bash
 # Ask an unswitched gateway folder the agreed private questions, against a copy of the live index, AuraDB and Honcho. Run as root:
-#   run.sh <release folder> <who starts it> <author> [<author> ...]
+#   run.sh staged   # what lifeos-real-run.service does: the folder that was just put into releases/; no caller names anyone
+#   run.sh <release folder>   # one folder, as `staged` calls it; lock.py refuses it outside that unit
 #   run.sh feature <ticket> <who wrote the set> <builder> [<builder> ...]   # the folder that is live now, by feature.py
 # reader.py alone holds the logins, lets only reads through and counts them; the release has no network. lock.py judges and keeps PASS or FAIL and counts.
 # The answers and the index copy are deleted on exit.
 set -euo pipefail
 umask 077
 judge=lock.py; code=$1; shift; here=$(dirname "$(realpath "$0")")
+if [ "$code" = staged ]; then
+  while true; do  # again after each run: a folder may have come meanwhile
+    code=$(python3 -I "$here/lock.py" staged)
+    [ -n "$code" ] || exit 0
+    /bin/bash "$here/run.sh" "$code"
+  done
+fi
 if [ "$code" = feature ]; then judge=feature.py; code=/opt/lifeos-buzz-mcp/current; fi
 code=$(realpath "$code")
 run=/run/d01-run

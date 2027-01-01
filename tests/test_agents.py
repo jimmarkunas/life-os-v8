@@ -1636,7 +1636,7 @@ class Connector(unittest.TestCase):
 
     RELEASE, whole = "release-7-bbbbbbbbbbbb-1", staticmethod(agents.unreleased)
 
-    def unreleased(self, changed="gateway/x.grants.json", status="behind", runs=(False, "the live Edge Gateway runs an older one"), new=()):
+    def unreleased(self, changed="gateway/x.grants.json", status="behind", runs=(False, "the live Edge Gateway runs an older one"), new=(), verdict="NONE"):
         """Merged, and the gateway runs a commit of before; `changed`: what main changed since, `new`: what that allows. APP-CC2 is open too."""
         agents.write(agents.STATE / "windows" / "app-cc2.json", {"name": "app-cc2", "kind": "claude", "session": "P", "pid": 5, "began": "then"})
         self.status, self.main, self.gap = status, "SUCCESS", self.whole
@@ -1645,7 +1645,8 @@ class Connector(unittest.TestCase):
                 return [{"conclusion": self.main}]
             return {"status": self.status, "sha": "c" * 40}.get(field) or [{"path": name, "sha": path[10:12] if name == changed else "1"} for name in ("gateway/x.grants.json", changed)]
         for patch in (mock.patch.object(agents, "github_field", github), mock.patch.object(agents, "on_server", lambda place, _: ("c" * 40, [], "")),
-                      mock.patch.object(agents, "widened", lambda *_: new if new is None else list(new))):
+                      mock.patch.object(agents, "widened", lambda *_: new if new is None else list(new)),
+                      mock.patch.object(agents, "server", lambda command: verdict if f"verdict /opt/lifeos-buzz-mcp/releases/{self.MERGE}" in command else "")):
             patch.start()
             self.addCleanup(patch.stop)
         self.built(files=[{"path": "gateway/x.grants.json"}])
@@ -1664,9 +1665,24 @@ class Connector(unittest.TestCase):
         self.ends(self.RELEASE, "P", "[release 7 bbbbbbbbbbbb live]")
         self.assertEqual(self.tasks()["proof-7-bbbbbbbbbbbb-1"], "orca-cc1")
         self.setUp()
+        self.unreleased("gateway/files/x.py", verdict="PASS\n")
+        self.assertIn(self.RELEASE, self.tasks())  # the lock's own PASS lets a change of brain/ go
+        self.setUp()
         with mock.patch.object(agents, "live", lambda chat: bool(chat) and chat.get("name") != "app-cc2"), mock.patch.object(agents, "startable", lambda _: False):
             self.unreleased()
         self.assertEqual(self.tasks()[self.RELEASE], "vsc-cx1")  # APP-CC2's chat is closed: the builder, never the reviewer
+
+    def test_a_change_of_the_brain_gets_a_real_data_run_and_is_released_only_on_the_locks_pass(self):
+        run = "realrun-7-bbbbbbbbbbbb-1"
+        for verdict, released in (("PASS", True), ("FAIL", False)):
+            with self.subTest(verdict=verdict):
+                self.setUp()
+                self.unreleased("brain/text.py")
+                self.assertEqual(self.tasks()[run], "app-cc2")
+                self.assertNotIn(self.RELEASE, self.tasks())
+                with mock.patch.object(agents, "server", lambda _: verdict):
+                    self.ends(run, "P", "It passed.")  # its words decide nothing
+                self.assertEqual(self.RELEASE in self.tasks(), released)
 
     def test_no_release_starts_while_the_releaser_works_or_any_open_task_speaks_of_one(self):
         for name, text, turns in (("app-cc2", "Read the log.", False), ("orca-cx4", "Roll back the gateway.", False), ("orca-cx4", "Switch the refresh to main.", False), ("", "", True)):
@@ -1701,7 +1717,7 @@ class Connector(unittest.TestCase):
         older = (False, "the live Edge Gateway runs an older one")
         for given, main, why in (({"runs": (True, "it runs")}, "", "proof-7-bbbbbbbbbbbb-1 with"), ({"status": "ahead"}, "", "held: the live Edge Gateway runs an older one"),
                                  ({"status": "diverged"}, "", "does not hold"), ({"new": ["grants g-1"]}, "", "needs Jim's yes, because it also brings grants g-1"),
-                                 ({"new": None}, "", "could not be compared"), ({"changed": "brain/text.py"}, "", "no real-data record"), ({"changed": "gateway/files/x.py"}, "", "no real-data record"), ({"runs": (None, "could not be read")}, "", "held: could not be read")):
+                                 ({"new": None}, "", "could not be compared"), ({"runs": (None, "could not be read")}, "", "held: could not be read")):
             with self.subTest(given=given):
                 self.setUp()
                 self.unreleased(**{"runs": older, **given})

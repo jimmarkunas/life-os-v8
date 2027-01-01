@@ -1,4 +1,4 @@
-Session start: read this file, the current task and the canon pages the task links. Nothing else is required: no startup receipt and no full-document gate.
+Session start: read this file, the current task and the canon pages the task links. Nothing else is required: no startup receipt and no full-document gate. The shared assistant rules are generated into `docs/assistant-rules.md` with the revision of their source; `python3 scripts/rules_ref.py show --live <canon revision from buzz_capabilities>` prints them and says CURRENT, STALE, INCOMPLETE or UNVERIFIED. Believe a STALE or INCOMPLETE answer over the file, and regenerate with `rules_ref.py build` from the gateway's `source_read` of the rules file. Hosted chats, Hermes, OpenClaw and Muse do not read this file; the gateway sends them the rules at connect. The Saturn doctrine is walled: read it through the gateway, never copy it here.
 
 # LIFE OS agent rules
 

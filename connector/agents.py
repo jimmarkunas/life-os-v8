@@ -1510,7 +1510,7 @@ def widened(live, revision):
         return whole, sums, v7.keys() - mine.keys()
     try:
         git("fetch", "-q", "origin")
-        other = [name for name in ("gateway/release.py", "gateway/packages.txt") if git("ls-tree", live, name) != git("ls-tree", revision, name)]
+        other = [name for name in ("gateway/release.py", "gateway/packages.txt", "tools/real_run") if git("ls-tree", live, name) != git("ls-tree", revision, name)]
         if "gateway/release.py" in other:
             return other
         program = git("show", f"{live}:gateway/release.py")

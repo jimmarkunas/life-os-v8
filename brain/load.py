@@ -313,8 +313,8 @@ def _jfm(rows, build):
 
 
 def _decisions(rows, build, _rules=()):
-    """TGP when anything of the row names TGP, else Bytalos. A row with a money amount never enters the graph. Links only
-    where the row itself holds one: to a page of the source list, and to the row that superseded it. None for TGP."""
+    """Bytalos. A row with a money amount never enters the graph. Links only where the row itself holds one: to a page of
+    the source list, and to the row that superseded it."""
     ids = {}
     for r in rows:
         if _MONEY.search(f"{r.get('title')} {r.get('all')}") or not r.get("id"):
@@ -340,8 +340,8 @@ def _decisions(rows, build, _rules=()):
 
 
 def _meetings(rows, build, _rules=()):
-    """Title and day only. The workspace is Filed to, else File as, but anything naming TGP is TGP; Status Deleted is
-    out; a row that is neither filed nor names TGP is left out and counted."""
+    """Title and day only. The workspace is Filed to, else File as; Status Deleted is out; a row that is neither filed
+    nor names TGP is left out and counted."""
     for r in rows:
         if str(r.get("status")).strip().lower() == "deleted" or not r.get("id"):
             continue

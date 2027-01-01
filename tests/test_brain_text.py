@@ -1171,7 +1171,7 @@ class Text(unittest.TestCase):
         only = text._fuse([], words(), 2)
         self.assertEqual([(x["ref"], x["score"]) for x in only], [("d", 1.0), ("c", 1.0)])
 
-    def test_search_holds_back_a_v7_page_that_names_tgp(self):
+    def test_search_shows_a_v7_page_that_names_tgp(self):
         page = "c" * 32
         with sqlite3.connect(self.host.sections()) as db:
             db.execute("INSERT INTO node VALUES (?, 'page', '', 0, '')", (page,))
@@ -1179,10 +1179,8 @@ class Text(unittest.TestCase):
             for n, (head, line) in enumerate((("Wind", "A kite needs a long tail."), ("Owner", "Filed for TGP.")), 100):
                 db.execute("INSERT INTO passage VALUES (?, ?, ?)", (n, page, text._small(self.host.embed(line, False))))
                 db.execute("INSERT INTO words (rowid, title, heading, text) VALUES (?, 'Tails', ?, ?)", (n, head, line))
-        self.assertNotIn("long tail", str(text.brain_search(self.host, "pat", "a kite needs a long tail")))
-        self.host.grants["tia"] = {"Personal", "TGP"}
-        got = text.brain_search(self.host, "tia", "a kite needs a long tail")["passages"]
-        self.assertEqual({p["ws"] for p in got if p["title"] == "Tails"}, {"TGP"})
+        got = text.brain_search(self.host, "pat", "a kite needs a long tail")["passages"]
+        self.assertEqual({p["ws"] for p in got if p["title"] == "Tails"}, {"Personal"})
 
     def test_v7_out_mark_is_read_live(self):
         ask = "a kite needs wind"
@@ -1200,13 +1198,11 @@ class Text(unittest.TestCase):
             text.index(self.host)
         self.assertEqual(text._where(self.host, f"notion:{GUIDE}")[0], "Bytalos")
 
-    def test_search_gives_a_v7_page_that_names_tgp_only_to_who_holds_tgp(self):
+    def test_a_v7_page_that_names_tgp_is_not_walled_off(self):
         with sqlite3.connect(self.host.sections()) as db:
             db.execute("INSERT INTO passage VALUES (9, ?, ?)", ("a" * 32, text._small(self.host.embed("TGP flies", False))))
             db.execute("INSERT INTO words (rowid, title, heading, text) VALUES (9, 'Field notes', 'Late', 'TGP flies')")
-        self.host.grants["tia"] = {"Personal", "TGP"}
-        self.assertNotIn("needs wind", str(text.brain_search(self.host, "pat", "a kite needs wind")))
-        self.assertIn("needs wind", str(text.brain_search(self.host, "tia", "a kite needs wind")))
+        self.assertIn("needs wind", str(text.brain_search(self.host, "pat", "a kite needs wind")))
 
     def test_a_number_that_is_no_account_stays_and_a_secret_is_hidden_with_all_of_its_text(self):
         self.assertEqual(text._adf({"type": "date", "attrs": {"timestamp": "1804896000000"}}), "2027-03-13")

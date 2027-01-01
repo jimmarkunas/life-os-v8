@@ -932,7 +932,6 @@ def _memory(host, caller, question, query, allowed, n, until):
     _stage(host, "memory list")
     held = [m for m in _by(until, lambda: host.memory(caller, question)) if sources.workspace(None, m["text"], default=V7_WS) in allowed]
     _stage(host, "memory vectors")
-    held = held[: min(n, 5)]
     asks = _meanings(host, [m["text"] for m in held], False, until)
     found = [
         _passage(f"memory:{question}", "memory", sources.workspace(None, m["text"], default=V7_WS), m.get("source", ""), "",
@@ -940,7 +939,8 @@ def _memory(host, caller, question, query, allowed, n, until):
         for m, ask in zip(held, asks) if ask.vector
     ]
     _stage(host, None)
-    return found, len(found) < len(held)
+    # the nearest five of all the store gave, not the first five in its order
+    return sorted(found, key=lambda p: -p["score"])[: min(n, 5)], len(found) < len(held)
 
 
 def warm(host):
@@ -989,12 +989,40 @@ def warm(host):
                 _VECTORS.pop(key, None)
 
 
-def _turns(own, rest):
+_WHEN = re.compile(r"\b(today|(?:this|current) (?:week|month|quarter|year))\b", re.IGNORECASE)
+
+
+def _dated(host, question):
+    """The question with the dates its time words mean today, by the gateway's own date; without such words, as asked."""
+    said = dict.fromkeys(w.casefold().split()[-1] for w in _WHEN.findall(question))
+    if not said:
+        return question
+    day = datetime.date.fromisoformat(host.today())
+    year, week, _ = day.isocalendar()
+    means = {"today": day.isoformat(), "week": f"{year}-W{week:02d}, from {day - datetime.timedelta(day.weekday())}",
+             "month": f"{day:%B %Y}, {day:%Y-%m}", "quarter": f"Q{(day.month + 2) // 3} {day.year}", "year": str(day.year)}
+    return f"{question} ({'; '.join(means[w] for w in said)})"
+
+
+def _turns(own, rest, n):
     """His listed documents and everything else in turn, the closer of each two first. By score alone, the far larger body
-    of other pages (job postings, plans) reads like a question and pushes his documents out of the answer."""
+    of other pages (job postings, plans) reads like a question and pushes his documents out of the answer. Each document
+    has one place before any has a second, and the best memory is among the first `n` when it is as near as one of them."""
     near = lambda p: -p["score"]
     own, rest = sorted(own, key=near), sorted(rest, key=near)
-    return [p for pair in itertools.zip_longest(own, rest) for p in sorted((x for x in pair if x), key=near)]
+    every = [p for pair in itertools.zip_longest(own, rest) for p in sorted((x for x in pair if x), key=near)]
+    seen, first, further = set(), [], []
+    for p in every:
+        document = id(p) if p["source"] == "memory" else p["ref"]
+        (further if document in seen else first).append(p)
+        seen.add(document)
+    every = first + further
+    shown = every[:n]
+    best = max((p for p in every if p["source"] == "memory"), key=lambda p: p["score"], default=None)
+    if best and len(shown) > 1 and best not in shown and best["score"] >= min(p["score"] for p in shown):
+        every.remove(best)
+        every.insert(n - 1, best)
+    return every
 
 
 def _employers(name):
@@ -1042,7 +1070,7 @@ def brain_search(host, caller, question, workspace=None, limit=None):
     own, rest, failed = [], [], []
     _stage(host, "question embedding")
     try:
-        query = _meaning(host, question, True, began + TURN)
+        query = _meaning(host, _dated(host, question), True, began + TURN)
     except Exception:  # noqa: BLE001
         return {"status": "partial", "passages": [], "could_not_read": ["embedding"], "as_of": _now()}
     finally:
@@ -1071,7 +1099,7 @@ def brain_search(host, caller, question, workspace=None, limit=None):
         finally:
             _stage(host, None)
     held = _allowed(host, caller, workspace)  # again before the answer leaves
-    every = _turns([p for p in own if p["ws"] in held], [p for p in rest if p["ws"] in held])
+    every = _turns([p for p in own if p["ws"] in held], [p for p in rest if p["ws"] in held], n)
     found, least = every[:n], min((p["score"] for p in every[:n]), default=0)
     beyond = [{k: p[k] for k in ("ref", "title", "edited")} for p in every[n:] if p["score"] >= least]  # as near as one shown
     _stage(host, "checked records")

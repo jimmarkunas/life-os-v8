@@ -234,7 +234,7 @@ class Text(unittest.TestCase):
         self.host.memory = lambda caller, question: []
         every = self.served(limit=20)
         self.assertNotIn("found_but_left_out", every["check"])
-        with mock.patch.object(text, "_turns", side_effect=lambda own, rest: sorted(own + rest, key=lambda p: p["score"])):
+        with mock.patch.object(text, "_turns", side_effect=lambda own, rest, n: sorted(own + rest, key=lambda p: p["score"])):
             got = self.served(limit=1)  # the weakest is shown, so each other one is as near
         left, shown = got["check"]["found_but_left_out"], got["passages"][0]["ref"]
         self.assertTrue(left["count"] == len(left["first"]) >= 1)
@@ -854,6 +854,39 @@ class Text(unittest.TestCase):
         adf = {"type": "paragraph", "content": [{"type": "text", "text": "Ask "}, {"type": "mention", "attrs": {"text": "@Sam"}},
                                                 {"type": "hardBreak"}, {"type": "text", "text": "today"}]}  # fmt: skip
         self.assertEqual(text._adf(adf), "Ask @Sam\ntoday")
+
+    def test_a_near_memory_and_each_document_have_their_place(self):
+        passage = lambda ref, score, source="notion": {"ref": ref, "source": source, "score": score}
+        mem = lambda score: passage("memory:q", score, "memory")
+        own = [passage("a", 0.9), passage("a", 0.89), passage("a", 0.88), passage("b", 0.6)]
+        rest = [passage("c", 0.87), passage("d", 0.86), mem(0.7), mem(0.5)]
+        shown = lambda rows, n: [(p["ref"], p["score"]) for p in rows[:n]]
+        got = text._turns(own, rest, 3)  # one place for "a"; the memory is as near as "b" would be, not as "a" and "c"
+        self.assertEqual(shown(got, 3), [("a", 0.9), ("c", 0.87), ("d", 0.86)])
+        low = [passage("a", 0.5), passage("b", 0.4), passage("e", 0.3)]  # listed documents in turn would push it out
+        got = text._turns(low, rest, 3)
+        self.assertEqual(shown(got, 3), [("c", 0.87), ("a", 0.5), ("memory:q", 0.7)])
+        self.assertEqual(len(got), 7)
+        far = text._turns(own, [passage("c", 0.87), passage("d", 0.86), mem(0.1)], 3)
+        self.assertNotIn("memory:q", [p["ref"] for p in far[:3]])
+        self.assertEqual([p["ref"] for p in text._turns(own, [], 8)], ["a", "b", "a", "a"])  # room left: further sections
+
+    def test_the_nearest_memory_is_found_wherever_the_store_put_it(self):
+        texts = [f"Plain filler {n}" for n in range(7)] + ["zinc marmot lantern"]
+        self.host.memory = lambda caller, question: [{"text": t, "source": "memory", "day": "2027-03-01"} for t in texts]
+        got = text.brain_search(self.host, "pat", "zinc marmot lantern")
+        self.assertIn("zinc marmot lantern", [p["text"] for p in got["passages"]])
+
+    def test_time_words_are_dated_by_the_gateway_before_the_search(self):
+        for asked, means in (("plan for this quarter", "Q1 2027"), ("what is due Today", "2027-03-10"),
+                             ("this week and this month", "2027-W10, from 2027-03-08; March 2027, 2027-03"),
+                             ("current year goals", "2027")):  # fmt: skip
+            self.assertEqual(text._dated(self.host, asked), f"{asked} ({means})")
+        self.assertEqual(text._dated(self.host, "plan for the kite"), "plan for the kite")
+        seen, embed = [], self.host.embed
+        self.host.embed = lambda value, query: seen.append((value, query)) or embed(value, query)
+        text.brain_search(self.host, "pat", "kite plan this quarter")
+        self.assertIn(("kite plan this quarter (Q1 2027)", True), seen)
 
     def test_one_search_over_ten_thousand_passages_stays_under_three_seconds(self):
         rand = random.Random(7)

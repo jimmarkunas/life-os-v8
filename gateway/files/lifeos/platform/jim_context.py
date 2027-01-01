@@ -974,6 +974,7 @@ def run(op, args, state):
         listed_tickets.extend((jira_owed.get("own_work") or {}).get("items") or [])
         dated = {"Todoist": got["todoist"], "Followup threads": got["followup"], "Jira": got.get("jira_owed")}
         late, down = _briefing_input(late, dated, today)
+        # Both this pack and daily_briefing enter graph_proactive's shared brain.text record resolver.
         got["signals"] = signals(client, today, projects=listed_tickets, late=late, down=down)
         timing["signals"] = round(time.monotonic() - started, 2)
     if op == "daily_briefing":

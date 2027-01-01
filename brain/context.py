@@ -10,14 +10,15 @@ import datetime
 import json
 import re
 
-from brain.contract import FIELDS
+from brain.contract import FIELDS, OWNERS
 
 
-CONTEXT_VERSION = 1
+CONTEXT_VERSION = 2
 EVIDENCE_FIELDS = frozenset((
-    "claim", "source", "revision", "date", "basis", "owner", "conflicts", "missing", "why_it_matters",
+    "claim", "source", "revision", "date", "basis", "owner", "conflicts", "missing", "why_it_matters", "superseded_by",
 ))
 CONFLICT_FIELDS = frozenset(("field", "value", "source", "date"))
+SUPERSEDED_FIELDS = frozenset(("ref", "date"))
 _UNKNOWN = "unknown"
 
 
@@ -56,18 +57,27 @@ def _conflicts(value):
 
 def _evidence(item):
     if not isinstance(item, dict) or set(item) != EVIDENCE_FIELDS:
-        raise ValueError("evidence must have exactly the version 1 evidence fields")
+        raise ValueError("evidence must have exactly the version 2 evidence fields")
     for field in ("claim", "source", "revision", "owner", "why_it_matters"):
         _text(item[field], field)
     _date(item["date"], "date")
-    if item["basis"] not in ("confirmed", "inferred", _UNKNOWN):
-        raise ValueError("basis must be confirmed, inferred, or 'unknown'")
+    if item["basis"] not in ("confirmed", "inferred", "superseded", "unverified", _UNKNOWN):
+        raise ValueError("basis must be confirmed, inferred, superseded, unverified, or 'unknown'")
     if item["basis"] == "confirmed" and any(item[field] == _UNKNOWN for field in ("claim", "source", "revision", "date")):
         raise ValueError("confirmed evidence needs a known claim, source, revision, and date")
     if not isinstance(item["missing"], list) or any(not isinstance(x, str) or not x for x in item["missing"]):
         raise ValueError("missing must be a list of non-empty strings")
     result = deepcopy(item)
     result["conflicts"] = _conflicts(item["conflicts"])
+    if item["superseded_by"] is not None:
+        if not isinstance(item["superseded_by"], dict) or set(item["superseded_by"]) != SUPERSEDED_FIELDS:
+            raise ValueError("superseded_by must be null or have ref and date")
+        _text(item["superseded_by"]["ref"], "superseded_by.ref")
+        _date(item["superseded_by"]["date"], "superseded_by.date")
+        if item["basis"] != "superseded":
+            raise ValueError("superseded_by requires superseded basis")
+    elif item["basis"] == "superseded":
+        raise ValueError("superseded evidence must name its replacement")
     return result
 
 
@@ -84,6 +94,7 @@ def unknown_evidence(what):
         "conflicts": [],
         "missing": [f"evidence for {what}"],
         "why_it_matters": _UNKNOWN,
+        "superseded_by": None,
     }
 
 
@@ -126,7 +137,8 @@ def _claim(claim, source, revision, basis, owner, why, conflicts=(), missing=())
     """One item of the envelope. What has no source, revision or date is never `confirmed`, whatever the row says."""
     item = {"claim": _known(claim), "source": _known(source), "revision": _known(revision), "date": _on(revision), "basis": basis,
             "owner": _known(owner), "why_it_matters": why, "missing": list(missing),
-            "conflicts": [{**c, "value": _short(c["value"]), "source": _known(c["source"]), "date": _on(c["date"])} for c in conflicts]}  # fmt: skip
+            "conflicts": [{**c, "value": _short(c["value"]), "source": _known(c["source"]), "date": _on(c["date"])} for c in conflicts],
+            "superseded_by": None}  # fmt: skip
     gaps = [f for f in ("source", "revision", "date") if item[f] == _UNKNOWN]
     return item | {"basis": _UNKNOWN if gaps and basis == "confirmed" else basis, "missing": item["missing"] + gaps}
 
@@ -145,7 +157,7 @@ def _of_rows(rows):
             start, via = before
             ends = (start, row) if via["dir"] == "out" else (row, start)
             links.append(_claim(f"{_name(ends[0])} {via['link']} {_name(ends[1])}", via["source"], via["seen_on"],
-                                "confirmed" if via["basis"] == "confirmed" else "inferred", row.get("ws"), "a link that was asked for"))  # fmt: skip
+                                "confirmed" if via["basis"] == "confirmed" else "inferred", via.get("source"), "a link that was asked for"))  # fmt: skip
         todo += [(via["record"], (row, via)) for via in row.get("via", ())]
         if row.get("id") in seen:
             continue
@@ -157,7 +169,10 @@ def _of_rows(rows):
         if any(g.get("basis") != "confirmed" for g in row.get("groups") or ()):  # bridges
             unsure.append("a source that states the links to its groups: at least one is only inferred")
         missing += unsure
-        records.append(_claim(_name(row), row.get("source"), row.get("source_version"), "inferred" if guess or unsure else "confirmed", row.get("ws"),
+        owners = OWNERS.get(row.get("kind"), ())
+        owner = next((row.get("source") for prefix in owners if str(row.get("source", "")).startswith(prefix)), _UNKNOWN)
+        basis = "inferred" if guess or unsure else ("confirmed" if owner != _UNKNOWN else "unverified")
+        records.append(_claim(_name(row), row.get("source"), row.get("source_version"), basis, owner,
                               "a record that was asked for" if before is None else "at the end of a link", held, missing))  # fmt: skip
         for c in held:
             now = {"value": _short(row.get(c["field"], _UNKNOWN)), "source": _known(row.get("source")), "date": _on(row.get("source_version"))}
@@ -171,8 +186,19 @@ def _of_passage(p):
     stored = p.get("source") == "memory"
     head = " — ".join(x for x in (p.get("title"), p.get("heading")) if x)
     missing = ["the original behind this memory"] * stored + ["the rest of this section"] * bool(p.get("more"))
-    return _claim(head or p.get("ref"), p.get("ref") or p.get("source"), p.get("edited"), _UNKNOWN if stored else "confirmed", p.get("ws"),
-                  f"near the question in meaning: {p['score']}" if "score" in p else "the original that was opened", (), missing)  # fmt: skip
+    item = _claim(head or p.get("ref"), p.get("ref") or p.get("source"), p.get("edited"),
+                  p.get("basis", _UNKNOWN if stored else "unverified"), p.get("owner", _UNKNOWN),
+                  p.get("why_it_matters") or (f"near the question in meaning: {p['score']}" if "score" in p else "the original that was opened"),
+                  p.get("conflicts", ()), p.get("missing", missing))
+    item["superseded_by"] = p.get("superseded_by")
+    claims = [item]
+    for resolved in p.get("record_claims", ()):
+        claim = _claim(f"{resolved.get('kind') or 'record'} {resolved.get('record')}: {resolved.get('field')} = {resolved.get('value')}",
+                       resolved.get("source"), resolved.get("date"), resolved.get("basis", _UNKNOWN),
+                       resolved.get("owner"), "a value about this record in the passage")
+        claim["superseded_by"] = resolved.get("superseded_by")
+        claims.append(claim)
+    return claims
 
 
 def _some(items):
@@ -186,7 +212,7 @@ def account(op, given, shown, ref="", failed=(), room=60_000):
     beyond, differ = answer.pop("beyond", []), answer.pop("differ", [])
     slots = {"current_goals": [unknown_evidence("current goals: brain_read goals")], "saturn": [unknown_evidence("Saturn: brain_read saturn")]}
     if op == "brain_read":
-        claims = [_of_passage(shown)]
+        claims = _of_passage(shown)
         failed = [*failed, *(c["ref"] for c in shown.get("children", ()) if c.get("status") == "")]  # a sub-task Jira did not give
         beyond = [{"part": n} for n in range(1, shown["parts"] + 1) if n != shown["part"]]
         slot = {"goals": "current_goals", "saturn": "saturn"}.get(str(ref).strip())
@@ -200,13 +226,22 @@ def account(op, given, shown, ref="", failed=(), room=60_000):
         if op == "brain_find":
             claims, differ = _of_rows(shown["rows"])
         else:
-            claims = [_of_passage(p) for p in shown["passages"]]
+            claims = [claim for p in shown["passages"] for claim in _of_passage(p)]
         known = claims
     check = {
         "found_but_left_out": _some(beyond),
         "sources_disagree": _some(differ),
         "inferred_not_confirmed": _some([c["claim"] for c in known if c["basis"] == "inferred"]),
         "could_not_read": _some([*shown.get("could_not_read", ()), *failed]),
+        "superseded": ({"count": len(history), "first": history[:NAMED]} if (history := [
+            {"ref": _short(h.get("ref") or _UNKNOWN), "date": _on(h.get("date")),
+             "superseded_by": h.get("superseded_by") or {"ref": _UNKNOWN, "date": _UNKNOWN}}
+            for h in given.get("superseded_history", ())
+        ] or [
+            {"ref": _short(p.get("ref") or _UNKNOWN), "date": _on(p.get("edited")),
+             "superseded_by": p.get("superseded_by") or {"ref": _UNKNOWN, "date": _UNKNOWN}}
+            for p in given.get("passages", ()) if p.get("basis") == "superseded"
+        ]) else None),
     }
     answer["check"] = {k: v for k, v in check.items() if v}
     size, kept = len(json.dumps(answer | {"context": context([], **slots)})), []

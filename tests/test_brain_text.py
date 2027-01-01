@@ -1032,71 +1032,48 @@ class Text(unittest.TestCase):
         self.assertNotEqual(other_ticket.get("basis"), "superseded")
         self.assertEqual(other_workspace["basis"], "unverified")
 
-    def test_record_wording_table_reads_dates_status_and_exact_names_without_lookalikes(self):
+    def test_only_a_plain_line_about_one_record_is_superseded_everything_else_is_at_most_older(self):
         from types import SimpleNamespace
 
-        table = [
-            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 | due: 2027-05-25", "notion", "superseded"),
-            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "Kite trip (move Tuesday May 25 2027: SYN-7)", "notion", "superseded"),
-            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 is due May 25, 2027", "notion", "superseded"),
-            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 due 25 May 2027", "notion", "superseded"),
-            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 deadline 5/25/2027", "notion", "superseded"),
-            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 has deadline 5/25/2027", "notion", "superseded"),
-            ("Task", "SYN-7", "Kite trip", {"due": "2027-12-01", "status": "In Progress"}, "SYN-7 due Nov 1-8 2027", "notion", "superseded"),
-            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 due Nov 1-8 2027", "notion", "clean"),
-            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 is To Do", "notion", "superseded"),
-            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 done", "notion", "superseded"),
-            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "Status of SYN-7: To Do", "notion", "superseded"),
-            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 due May 25 (2027)", "notion", "superseded"),
-            ("Goal", "launch-plan", "Launch plan", {"status": "Active", "quarter": "Q2"}, "Launch plan status: Paused", "notion", "superseded"),
-            ("Goal", "launch-plan", "Launch plan", {"status": "Active", "quarter": "Q2"}, "Launch plan was Paused", "notion", "superseded"),
-            ("Goal", "launch-plan", "Launch plan", {"status": "Active", "quarter": "Q2"}, "Personal/Goal:launch-plan; Status: Paused", "notion", "superseded"),
-            ("Decision", "rollout", "Approve rollout", {"status": "Approved", "decided": "2027-12-15"}, "Approve rollout status: Rejected", "notion", "superseded"),
-            ("Decision", "rollout", "Approve rollout", {"status": "Approved", "decided": "2027-12-15"}, "Decision: Approve rollout; status Proposed", "notion", "superseded"),
-            ("Decision", "rollout", "Approve rollout", {"status": "Approved", "decided": "2027-12-15"}, "Approve rollout decided May 25, 2027", "notion", "superseded"),
-            ("Company", "acme-kites", "Acme Kites", {"markets": ["West"]}, "Acme Kites markets: East", "notion", "match-only"),
-            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 | due: 2027-05-25", "memory", "superseded"),
-            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "Done"}, "SYN-7 is In Progress", "memory", "superseded"),
-            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 | due: 2027-05-25", "notion", "superseded"),
-            # Sixteen look-alikes: none can mark the held record as superseded.
-            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-70 due May 25, 2027", "notion", "clean"),
-            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 starts 2027-05-25", "notion", "clean"),
-            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 created May 25, 2027", "notion", "clean"),
-            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 moved May 25, 2027", "notion", "clean"),
-            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 was finished on June 3, 2027", "notion", "clean"),
-            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 shipped June 3, 2027", "notion", "clean"),
-            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "When SYN-7 is done we celebrate", "notion", "clean"),
-            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 should be done next week", "notion", "clean"),
-            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "Done"}, "SYN-7 is not Done", "notion", "clean"),
-            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 is possibly finished", "notion", "clean"),
-            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 due May 25", "notion", "clean"),
-            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 meeting on May 25, 2027", "notion", "clean"),
-            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-8 due May 25, 2027", "notion", "clean"),
-            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 due May 25, 2027", "notion-other-workspace", "clean"),
-            ("Company", "acme-kites", "Acme Kites", {"markets": ["West"]}, "Acme Kite markets: East", "notion", "clean"),
-            ("Decision", "rollout", "Approve rollout", {"status": "Approved", "decided": "2027-12-15"}, "Approve rollout decided May 25", "notion", "clean"),
-        ]
-        for n, (kind, key, name, fields, wording, origin, expected) in enumerate(table):
-            record = {"id": f"Personal/{kind}:{key}", "ws": "Personal", "kind": kind, "key": key, "name": name,
-                      "source": "notion:synthetic" if kind == "Decision" else "jira:synthetic" if kind in ("Task", "Goal") else "manual:synthetic",
-                      "source_version": "2027-12-30", **fields}
-            ws = "Bytalos" if origin == "notion-other-workspace" else "Personal"
-            memory = origin == "memory"
-            passage = text._passage(f"memory:synthetic-{n}" if memory else f"notion:{n:032x}", "memory" if memory else "notion",
-                                    ws, "Synthetic note", "", (wording, False), "2027-12-21", 0.8)
-            if expected == "clean" and kind == "Company" and "Acme Kite markets" in wording:
-                with mock.patch.object(text.graph, "_graph", return_value=SimpleNamespace(records={record["id"]: record})):
-                    self.assertFalse(text._matches_record(passage, record), wording)
-                continue
-            with mock.patch.object(text.graph, "_graph", return_value=SimpleNamespace(records={record["id"]: record})):
-                text._truth(self.host, "pat", [passage], {"Personal", "Bytalos"}, time.monotonic() + 1)
-            if expected == "superseded":
-                self.assertEqual(passage.get("basis"), "superseded", wording)
-            elif expected == "match-only":
-                self.assertTrue(text._matches_record(passage, record), wording)
-                self.assertEqual(text._field_values(passage, record).get("markets"), "East")
-            else:
-                self.assertNotEqual(passage.get("basis"), "superseded", wording)
+        rows = [("Task", "SYN-7", "Kite trip", "In Progress", "2027-11-08"), ("Task", "SYN-8", "Kite repair", "To Do", "2027-12-01"),
+                ("Task", "SYN-9", "Budget", "To Do", ""), ("Goal", "G-1", "Done right", "Active", "")]
+        records = {f"Personal/{kind}:{key}": {"id": f"Personal/{kind}:{key}", "ws": "Personal", "kind": kind, "key": key, "name": name,
+                                              "source": "jira:synthetic", "source_version": "2027-12-30", "status": status,
+                                              **({"due": due} if due else {})} for kind, key, name, status, due in rows}
+        table = {
+            # "B": superseded. "A": only older than the record. "": no record is tied to it.
+            "B": ["SYN-7 | due: 2027-05-25", "Kite trip (move Tuesday May 25 2027: SYN-7)", "SYN-7 is due May 25, 2027",
+                  "SYN-7 deadline 5/25/2027", "SYN-7 is To Do", "SYN-7: Done.", "Status of SYN-7: To Do",
+                  "SYN-7 due Nov 1-7 2027"],
+            "A": ["SYN-7 done", "SYN-7 was finished on June 3, 2027", "When SYN-7 is done we celebrate", "SYN-7 is not Done",
+                  "SYN-7 is possibly Done", "SYN-7: status Done?", "SYN-7 starts May 25, 2027", "SYN-7 moved May 25, 2027",
+                  "SYN-7 meeting on May 25, 2027", "SYN-7 due May 25", "SYN-7 due May 25 (2027)", "SYN-7 due Nov 1-9 2027",
+                  "SYN-7 created 2027-12-01, due Jan 7", "SYN-7 | Due: Jan 7 (planning 2027)", "G-1 Done right is the motto",
+                  "SYN-7 kite plan\nVenue booking\nStatus: Done", "SYN-7 due May 25, 2027; SYN-8 due Oct 1, 2027",
+                  "Kite trip and Kite repair SYN-7 due May 25, 2027", "SYN-7 and SYN-70 due May 25, 2027"],
+            "": ["SYN-70 due May 25, 2027", "syn-7 is To Do", "The budget is Done and approved by finance.",
+                 "Kite trip due May 25, 2027"],
+        }
+        with mock.patch.object(text.graph, "_graph", return_value=SimpleNamespace(records=records)):
+            for level, wordings in table.items():
+                for wording in wordings:
+                    passage = text._passage(f"notion:{GUIDE}", "notion", "Personal", "Synthetic note", "", (wording, False),
+                                            "2027-12-21", 0.8)
+                    text._truth(self.host, "pat", [passage], {"Personal"}, time.monotonic() + 1)
+                    got = (passage["basis"], bool(passage["record_claims"]), "older_than" in passage)
+                    self.assertEqual(got, {"B": ("superseded", True, True), "A": ("unverified", False, True),
+                                           "": ("unverified", False, False)}[level], wording)
+            # the value is marked and named by its line; the passage around it stays where it is
+            mixed = text._passage(f"notion:{MAP}", "notion", "Personal", "Synthetic note", "",
+                                  ("SYN-7 status: To Do\nBring sunscreen", False), "2027-12-21", 0.8)
+            newer = text._passage(f"notion:{MAP}", "notion", "Personal", "Synthetic note", "",
+                                  ("SYN-7 status: To Do", False), "2027-12-31", 0.8)
+            current, _, _ = text._truth(self.host, "pat", [mixed, newer], {"Personal"}, time.monotonic() + 1)
+        self.assertEqual((mixed["basis"], [c["line"] for c in mixed["record_claims"]]), ("unverified", ["SYN-7 status: To Do"]))
+        self.assertEqual((newer["basis"], newer["record_claims"], "older_than" in newer), ("unverified", [], False))
+        self.assertEqual(mixed["older_than"], {"ref": "jira:SYN-7", "date": "2027-12-30"})
+        self.assertIn("status: In Progress", current[0]["text"])
+        self.assertEqual([p["ref"] for p in text._turns([mixed], current, 2)], ["jira:SYN-7", f"notion:{MAP}"])
 
     def test_one_long_passage_keeps_each_records_history_separate(self):
         from types import SimpleNamespace
@@ -1113,40 +1090,6 @@ class Text(unittest.TestCase):
             text._truth(self.host, "pat", [passage], {"Personal"}, time.monotonic() + 1)
         self.assertEqual([claim["record_ref"] for claim in passage["record_claims"]], ["jira:SYN-7", "jira:SYN-8"])
         self.assertNotEqual(passage["basis"], "superseded")
-
-    def test_two_records_on_one_line_keep_their_own_values(self):
-        from types import SimpleNamespace
-
-        records = {}
-        for key, date in (("SYN-7", "2027-11-08"), ("SYN-8", "2027-12-01")):
-            records[f"Personal/Task:{key}"] = {"id": f"Personal/Task:{key}", "ws": "Personal", "kind": "Task", "key": key,
-                                                  "name": f"Trip {key}", "source": "jira:synthetic", "source_version": "2027-12-30",
-                                                  "due": date, "status": "In Progress"}
-        passage = text._passage("notion:synthetic-line", "notion", "Personal", "Trip dates", "", (
-            "SYN-7 due May 25, 2027; SYN-8 due Oct 1, 2027", False), "2027-12-21", 0.9)
-        with mock.patch.object(text.graph, "_graph", return_value=SimpleNamespace(records=records)):
-            text._truth(self.host, "pat", [passage], {"Personal"}, time.monotonic() + 1)
-        self.assertEqual([(claim["record_ref"], claim["value"]) for claim in passage["record_claims"]],
-                         [("jira:SYN-7", "2027-05-25"), ("jira:SYN-8", "2027-10-01")])
-
-    def test_non_ticket_titles_and_ids_are_scoped_or_left_ambiguous(self):
-        from types import SimpleNamespace
-
-        records = {}
-        for ident, name, date in (("alpha", "Kite alpha", "2027-11-08"), ("beta", "Kite beta", "2027-12-01")):
-            row = {"id": f"Personal/Task:{ident}", "ws": "Personal", "kind": "Task", "key": ident, "name": name,
-                   "source": "jira:synthetic", "source_version": "2027-12-30", "due": date, "status": "In Progress"}
-            records[row["id"]] = row
-        clear = text._passage("notion:synthetic-title-id", "notion", "Personal", "Synthetic plans", "", (
-            "Kite alpha due May 25, 2027; Personal/Task:beta due Oct 1, 2027", False), "2027-12-21", 0.9)
-        unclear = text._passage("notion:synthetic-ambiguous", "notion", "Personal", "Synthetic plans", "", (
-            "Kite alpha and Personal/Task:beta due May 25, 2027", False), "2027-12-21", 0.9)
-        with mock.patch.object(text.graph, "_graph", return_value=SimpleNamespace(records=records)):
-            text._truth(self.host, "pat", [clear], {"Personal"}, time.monotonic() + 1)
-            text._truth(self.host, "pat", [unclear], {"Personal"}, time.monotonic() + 1)
-        self.assertEqual([(claim["record_ref"], claim["value"]) for claim in clear["record_claims"]],
-                         [("jira:alpha", "2027-05-25"), ("jira:beta", "2027-10-01")])
-        self.assertEqual(unclear["record_claims"], [])
 
     def test_newer_replacement_memory_is_shown_as_a_conflict_with_the_owner(self):
         from types import SimpleNamespace

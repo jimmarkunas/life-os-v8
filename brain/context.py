@@ -193,7 +193,7 @@ def _of_passage(p):
     item["superseded_by"] = p.get("superseded_by")
     claims = [item]
     for resolved in p.get("record_claims", ()):
-        claim = _claim(f"{resolved.get('kind') or 'record'} {resolved.get('record')}: {resolved.get('field')} = {resolved.get('value')}",
+        claim = _claim(f"{resolved.get('kind') or 'record'} {resolved.get('record')}: {resolved.get('field')} = {resolved.get('value')}, in the line: {_short(resolved.get('line') or _UNKNOWN)}",
                        resolved.get("source"), resolved.get("date"), resolved.get("basis", _UNKNOWN),
                        resolved.get("owner"), "a value about this record in the passage")
         claim["superseded_by"] = resolved.get("superseded_by")

@@ -1205,6 +1205,9 @@ def restore(saved_path: str, client, state_path: str) -> dict:
             plan = _read_saved(saved_path)
             _hold(state_path, plan["page_id"])  # first: a restore that stops half way is not changed again either
             entry = _journal(state_path)
+            if entry.get("page") == plan["page_id"]:  # a killed run of the old version: its journal knows subpages the copy does not yet
+                for key in ("made", "headings"):
+                    plan[key] = sorted({*plan.get(key, []), *(entry.get(key) or [])})
             back = _undo(client, plan)
             if back and entry.get("page") == plan["page_id"]:
                 os.remove(state_path + ".journal")

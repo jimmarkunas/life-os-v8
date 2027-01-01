@@ -3,6 +3,7 @@
   python3 gateway/release.py build <commit> <out.tgz>    # one whole release at a commit of life-os-v8
   python3 gateway/release.py verify <commit> <dir>       # an installed release against that commit, file by file
   python3 gateway/release.py brain <commit> <dir>        # only vendor/brain, for the four-hour refresh
+  python3 gateway/release.py activate <release-dir> <current-link> [service]  # root-only checked Oracle switch
 
 A release is made of three parts. V8's own files, taken from the commit: brain/*.py as vendor/brain/, and every file below
 gateway/files/, which replaces the frozen file of the same path. The rest is the last life-os-v7 version, which never changes
@@ -10,20 +11,20 @@ again: base.txt names its commit and the sha256 of each file, and nothing else i
 to V8, write it below gateway/files/ and take its line out of base.txt. Last, the packages of packages.txt: each is one wheel
 from PyPI, held to its sha256 and unpacked below vendor/.
 
-The rows of the files in GRANTS (switched on with Jim's yes, or revoked until he gives it) are added to the two access files of every release, so that no release drops them."""
+The rows of the files in GRANTS (switched on with Jim's yes, or revoked until he gives it) are added to the two access files of every release, so that no release drops them. Building is always allowed; activation requires a root-owned real-data run record for protected commits."""
 
 import ast
 import datetime
 import hashlib
 import io
 import json
+import os
 import pathlib
 import re
+import stat
 import subprocess
 import sys
 import tarfile
-import os
-import stat
 import urllib.request
 import zipfile
 
@@ -34,8 +35,10 @@ PACKAGES = "gateway/packages.txt"
 GRANTS = ("gateway/goals_save.grants.json", "gateway/app_chats.grants.json", "gateway/dcc_briefing.grants.json", "gateway/test_brain.grants.json", "gateway/real_brain.grants.json")
 ACCESS = {"lifeos/platform/mcp_access.json": ("tool_purpose", "grants"), "lifeos/platform/capability_catalog.json": ("principals", "capabilities")}
 REAL_DATA_DIR = pathlib.Path("/var/lib/lifeos-buzz-mcp/real-data-records")
-REAL_DATA_KEYS = {"schema", "commit", "runner_sha256", "source_reads", "questions", "finished_at"}
+RELEASE_META = ".lifeos-release.json"
+REAL_DATA_KEYS = {"schema", "commit", "folder_sha256", "started_by_sha256", "source_reads", "questions", "started_at", "finished_at"}
 SOURCE_READS = {"index", "graph", "memories"}
+PROTECTED_PREFIXES = ("brain/", "gateway/files/", "gateway/packages.txt", "gateway/base.txt", "gateway/release.py", "tools/real_run/")
 _PATH = re.compile(r"(?!.*\.\.)[A-Za-z0-9_][A-Za-z0-9_./-]*")
 
 
@@ -50,30 +53,69 @@ def protected_paths(commit):
         changed = git("ls-tree", "-r", "--name-only", commit).decode().splitlines()
     else:
         changed = git("diff", "--name-only", "--no-renames", parents[1], commit).decode().splitlines()
-    return sorted(path for path in changed if path.startswith(("brain/", "gateway/files/", "gateway/packages.txt", "gateway/base.txt")))
+    return sorted(path for path in changed if path.startswith(PROTECTED_PREFIXES))
 
 
-def rollback_from(current, target):
-    """A target is a rollback only when it is an ancestor of the currently active commit."""
+def bytes_hash(files, metadata):
+    """Stable hash over release paths, bytes and manifest fields, omitting only the hash itself."""
+    digest = hashlib.sha256()
+    for name, data in sorted(files.items()):
+        if name == RELEASE_META:
+            continue
+        path = name.encode("utf-8")
+        digest.update(len(path).to_bytes(4, "big"))
+        digest.update(path)
+        digest.update(len(data).to_bytes(8, "big"))
+        digest.update(data)
+    manifest_data = {key: value for key, value in metadata.items() if key != "folder_sha256"}
+    encoded = json.dumps(manifest_data, sort_keys=True, separators=(",", ":")).encode()
+    digest.update(b"\0manifest\0")
+    digest.update(len(encoded).to_bytes(8, "big"))
+    digest.update(encoded)
+    return digest.hexdigest()
+
+
+def identity_hash(identity):
+    canonical = re.sub(r"[^a-z0-9]", "", identity.casefold())
+    if not canonical:
+        raise SystemExit("release_identity_invalid")
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def folder_hash(directory):
+    root = pathlib.Path(directory)
     try:
-        subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", target, current], check=True, capture_output=True)
-        return True
-    except subprocess.CalledProcessError:
-        return False
+        metadata = json.loads((root / RELEASE_META).read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        raise SystemExit("release_manifest_unreadable")
+    files = {}
+    for path in root.rglob("*"):
+        if path.is_symlink():
+            raise SystemExit("release_folder_untrusted")
+        if path.is_dir():
+            continue
+        if not path.is_file():
+            raise SystemExit("release_folder_untrusted")
+        files[path.relative_to(root).as_posix()] = path.read_bytes()
+    return bytes_hash(files, metadata)
 
 
-def valid_real_data_record(commit, author, record):
-    """Strict version-1 contract. Records contain no question text or personal names."""
+def valid_real_data_record(manifest, record):
+    """Strict run record contract. No question text or personal names are accepted."""
     if not isinstance(record, dict) or set(record) != REAL_DATA_KEYS:
         return False
-    if type(record["schema"]) is not int or record["schema"] != 1 or record["commit"] != commit:
+    if type(record["schema"]) is not int or record["schema"] != 2:
         return False
-    runner = record["runner_sha256"]
-    author_id = hashlib.sha256(author.encode("utf-8")).hexdigest()
-    if not isinstance(runner, str) or not re.fullmatch(r"[0-9a-f]{64}", runner) or runner == author_id:
+    if record["commit"] != manifest.get("commit") or record["folder_sha256"] != manifest.get("folder_sha256"):
+        return False
+    starter = record["started_by_sha256"]
+    if not isinstance(starter, str) or not re.fullmatch(r"[0-9a-f]{64}", starter) or starter == manifest.get("author_sha256"):
         return False
     reads = record["source_reads"]
-    if not isinstance(reads, dict) or set(reads) != SOURCE_READS or any(value != "READ" for value in reads.values()):
+    if (not isinstance(reads, dict) or set(reads) != SOURCE_READS or
+            any(not isinstance(value, dict) or set(value) != {"reads", "rows"} or
+                type(value["reads"]) is not int or value["reads"] < 1 or
+                type(value["rows"]) is not int or value["rows"] < 0 for value in reads.values())):
         return False
     questions = record["questions"]
     if (not isinstance(questions, list) or not questions or
@@ -81,20 +123,42 @@ def valid_real_data_record(commit, author, record):
                 type(row["number"]) is not int or row["number"] < 1 or row["result"] != "PASS" for row in questions) or
             [row["number"] for row in questions] != list(range(1, len(questions) + 1))):
         return False
-    finished = record["finished_at"]
-    if not isinstance(finished, str) or re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", finished) is None:
+    return all(valid_time(record[key]) for key in ("started_at", "finished_at"))
+
+
+def valid_time(value):
+    if not isinstance(value, str) or re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", value) is None:
         return False
     try:
-        datetime.datetime.strptime(finished, "%Y-%m-%dT%H:%M:%SZ")
+        datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+        return True
     except ValueError:
         return False
-    return True
 
 
-def require_real_data(commit, record_dir=REAL_DATA_DIR):
-    """Fail closed: only the root-owned, non-writable, exact-commit run record is accepted."""
-    author = git("show", "-s", "--format=%ae", commit).decode().strip()
-    path = pathlib.Path(record_dir) / f"{commit}.json"
+def manifest(directory):
+    path = pathlib.Path(directory) / RELEASE_META
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise SystemExit("release_manifest_untrusted")
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        raise SystemExit("release_manifest_unreadable")
+    expected = {"schema", "commit", "author_sha256", "folder_sha256", "requires_real_data"}
+    if (not isinstance(data, dict) or set(data) != expected or type(data.get("schema")) is not int or data["schema"] != 1 or
+            not isinstance(data.get("commit"), str) or re.fullmatch(r"[0-9a-f]{40}", data["commit"]) is None or
+            not isinstance(data.get("author_sha256"), str) or re.fullmatch(r"[0-9a-f]{64}", data["author_sha256"]) is None or
+            not isinstance(data.get("folder_sha256"), str) or re.fullmatch(r"[0-9a-f]{64}", data["folder_sha256"]) is None or
+            type(data.get("requires_real_data")) is not bool):
+        raise SystemExit("release_manifest_invalid")
+    if folder_hash(directory) != data["folder_sha256"]:
+        raise SystemExit("release_folder_hash_mismatch")
+    return data
+
+
+def require_real_data(manifest_data, record_dir=REAL_DATA_DIR):
+    """Fail closed at Oracle switch: root-owned exact-commit and exact-folder run record."""
+    path = pathlib.Path(record_dir) / f"{manifest_data['commit']}.json"
     try:
         directory = pathlib.Path(record_dir).lstat()
         if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != 0 or directory.st_mode & 0o022:
@@ -107,18 +171,18 @@ def require_real_data(commit, record_dir=REAL_DATA_DIR):
         raise SystemExit("real_data_record_missing")
     except (OSError, UnicodeError, json.JSONDecodeError):
         raise SystemExit("real_data_record_unreadable")
-    if not valid_real_data_record(commit, author, record):
+    if not valid_real_data_record(manifest_data, record):
         raise SystemExit("real_data_record_invalid")
 
 
-def guard_commit(commit, current=None):
-    """The build and Oracle activation gate; rollbacks and grants-only commits are exempt."""
-    paths = protected_paths(commit)
-    if not paths:
+def guard_switch(manifest_data, directory, link, record_dir=REAL_DATA_DIR):
+    """Check a protected release just before switching; the recorded previous folder is the only rollback bypass."""
+    if not manifest_data["requires_real_data"]:
         return
-    if current and rollback_from(current, commit):
+    previous = pathlib.Path(str(link) + ".previous")
+    if previous.is_symlink() and previous.resolve() == pathlib.Path(directory).resolve():
         return
-    require_real_data(commit)
+    require_real_data(manifest_data, record_dir)
 
 
 def base(text):
@@ -213,7 +277,6 @@ def granted(commit, whole):
 
 def release(commit, opener=urllib.request.urlopen, current=None):
     """{release path: bytes} of the whole gateway at this commit."""
-    guard_commit(commit, current=current)
     mine = own(commit)
     if "vendor/brain/server.py" not in mine:
         raise SystemExit("brain_missing")
@@ -223,11 +286,20 @@ def release(commit, opener=urllib.request.urlopen, current=None):
         whole = {**packages(git("show", f"{commit}:{PACKAGES}").decode(), opener), **whole}
     if unmet(whole):
         raise SystemExit("brain_import_missing " + " ".join(unmet(whole)))
-    return granted(commit, whole) if ACCESS.keys() <= whole.keys() else whole
+    whole = granted(commit, whole) if ACCESS.keys() <= whole.keys() else whole
+    author = git("show", "-s", "--format=%an", commit).decode().strip()
+    metadata = {
+        "schema": 1,
+        "commit": commit,
+        "author_sha256": identity_hash(author),
+        "requires_real_data": bool(protected_paths(commit)),
+    }
+    metadata["folder_sha256"] = bytes_hash(whole, metadata)
+    whole[RELEASE_META] = (json.dumps(metadata, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    return whole
 
 
 def build(commit, out):
-    guard_commit(commit)
     with tarfile.open(out, "w:gz") as tar:
         for path, data in sorted(release(commit).items()):
             info = tarfile.TarInfo(path)
@@ -237,9 +309,9 @@ def build(commit, out):
     return 0
 
 
-def verify(commit, directory, want=None, current=None):
+def verify(commit, directory, want=None):
     """0 when the directory holds exactly this release, else 1 with each difference named."""
-    root, want = pathlib.Path(directory), want or release(commit, current=current)
+    root, want = pathlib.Path(directory), want or release(commit)
     found = {p.relative_to(root).as_posix(): p for p in root.rglob("*") if p.is_symlink() or not p.is_dir()}
     # Verify before the first start: Python's own __pycache__ comes later, and there it counts as extra.
     have = {name: b"" if p.is_symlink() else p.read_bytes() for name, p in found.items()}
@@ -252,7 +324,6 @@ def verify(commit, directory, want=None, current=None):
 
 
 def brain(commit, directory):
-    guard_commit(commit)
     for path, data in own(commit).items():
         if path.startswith("vendor/brain/"):
             target = pathlib.Path(directory) / path
@@ -261,41 +332,58 @@ def brain(commit, directory):
     return 0
 
 
-def activate(commit, directory, current_link):
-    """Verify, gate, atomically switch the Oracle current link, then restart the service."""
+def activate(directory, current_link, service="lifeos-buzz-mcp"):
+    """Root-only checked switch for a gateway or refresh release folder."""
+    if os.geteuid() != 0:
+        raise SystemExit("activation_requires_root")
     root = pathlib.Path(directory).resolve()
     link = pathlib.Path(current_link)
-    if root.name != commit or not root.is_dir() or not link.is_symlink():
+    if not root.is_dir() or not link.is_symlink() or service not in {"lifeos-buzz-mcp", "lifeos-graph-refresh.service"}:
         raise SystemExit("activation_target_invalid")
     old = link.resolve()
-    current = old.name
-    if not re.fullmatch(r"[0-9a-f]{40}", current):
-        raise SystemExit("active_release_unknown")
-    guard_commit(commit, current=current)
-    if verify(commit, root, current=current):
-        raise SystemExit("activation_release_invalid")
+    data = manifest(root)
+    if root.name != data["commit"]:
+        raise SystemExit("activation_commit_mismatch")
+    previous = pathlib.Path(str(link) + ".previous")
+    if previous.exists() and not previous.is_symlink():
+        raise SystemExit("activation_previous_invalid")
+    had_previous = previous.is_symlink()
+    old_previous = previous.resolve() if had_previous else None
+    if data["requires_real_data"]:
+        guard_switch(data, root, link)
     temp = link.with_name(f".{link.name}.{os.getpid()}.next")
+    old_temp = previous.with_name(f".{previous.name}.{os.getpid()}.next")
     try:
         temp.symlink_to(os.path.relpath(root, link.parent))
+        old_temp.symlink_to(os.path.relpath(old, previous.parent))
+        os.replace(old_temp, previous)
         os.replace(temp, link)
-        subprocess.run(["systemctl", "restart", "lifeos-buzz-mcp"], check=True)
+        subprocess.run(["systemctl", "restart", service], check=True)
     except (OSError, subprocess.CalledProcessError):
         if temp.is_symlink():
             temp.unlink()
+        if old_temp.is_symlink():
+            old_temp.unlink()
         rollback = link.with_name(f".{link.name}.{os.getpid()}.rollback")
         rollback.symlink_to(os.path.relpath(old, link.parent))
         os.replace(rollback, link)
-        subprocess.run(["systemctl", "restart", "lifeos-buzz-mcp"], check=False)
+        if had_previous:
+            restore_previous = previous.with_name(f".{previous.name}.{os.getpid()}.rollback")
+            restore_previous.symlink_to(os.path.relpath(old_previous, previous.parent))
+            os.replace(restore_previous, previous)
+        elif previous.is_symlink():
+            previous.unlink()
+        subprocess.run(["systemctl", "restart", service], check=False)
         raise SystemExit("activation_failed_rolled_back")
 
 
 if __name__ == "__main__":
     if len(sys.argv) < 2 or sys.argv[1] not in ("build", "verify", "brain", "activate"):
         raise SystemExit(__doc__)
-    if len(sys.argv) != (5 if sys.argv[1] == "activate" else 4):
+    if len(sys.argv) not in ((4, 5) if sys.argv[1] == "activate" else (4,)):
         raise SystemExit(__doc__)
-    full = git("rev-parse", "--verify", f"{sys.argv[2]}^{{commit}}").decode().strip()
     if sys.argv[1] == "activate":
-        activate(full, sys.argv[3], sys.argv[4])
+        activate(sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) == 5 else "lifeos-buzz-mcp")
     else:
+        full = git("rev-parse", "--verify", f"{sys.argv[2]}^{{commit}}").decode().strip()
         sys.exit({"build": build, "verify": verify, "brain": brain}[sys.argv[1]](full, sys.argv[3]))

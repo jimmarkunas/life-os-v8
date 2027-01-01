@@ -24,11 +24,14 @@ class Release(unittest.TestCase):
         self.tree = {"brain/server.py": b"brain", "gateway/files/lifeos/two.py": b"new two", "gateway/base.txt": self.text.encode()}
         self.web = {"lifeos/one.py": b"one", "deploy/buzz-mcp/run": b"run"}
         self.enterContext(mock.patch.object(r, "git", self.git))
-        self.guard_patch = mock.patch.object(r, "guard_commit")
-        self.guard_patch.start()
-        self.addCleanup(self.guard_patch.stop)
 
     def git(self, verb, *args):
+        if verb == "show" and args[0] == "-s":
+            return b"synthetic-author"
+        if verb == "rev-list":
+            return f"{OLD} {('b' * 40)}".encode()
+        if verb == "diff":
+            return b""
         return "\n".join(n for n in self.tree if n != "gateway/base.txt").encode() if verb == "ls-tree" else self.tree[args[0].split(":")[1]]
 
     def open(self, url, timeout):
@@ -36,7 +39,24 @@ class Release(unittest.TestCase):
 
     def test_v8_files_win_and_the_rest_is_the_frozen_version(self):
         got = r.release("c", self.open)
-        self.assertEqual(got, {"lifeos/one.py": b"one", "bin/run": b"run", "lifeos/two.py": b"new two", "vendor/brain/server.py": b"brain"})
+        self.assertEqual({k: v for k, v in got.items() if k != r.RELEASE_META},
+                         {"lifeos/one.py": b"one", "bin/run": b"run", "lifeos/two.py": b"new two", "vendor/brain/server.py": b"brain"})
+        meta = json.loads(got[r.RELEASE_META])
+        self.assertEqual(meta["schema"], 1)
+        self.assertEqual(meta["folder_sha256"], r.bytes_hash({k: v for k, v in got.items() if k != r.RELEASE_META}, meta))
+
+    def test_release_manifest_binds_the_exact_folder_bytes(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory())) / OLD
+        folder.mkdir()
+        files = r.release(OLD, self.open)
+        for name, data in files.items():
+            path = folder / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        self.assertEqual(r.manifest(folder)["folder_sha256"], json.loads(files[r.RELEASE_META])["folder_sha256"])
+        (folder / "vendor/brain/server.py").write_bytes(b"changed after proof")
+        with self.assertRaisesRegex(SystemExit, "release_folder_hash_mismatch"):
+            r.manifest(folder)
 
     def test_a_changed_frozen_file_or_a_strange_line_stops_the_release(self):
         self.web["lifeos/one.py"] = b"other"
@@ -122,38 +142,45 @@ class Release(unittest.TestCase):
         self.assertIn("lifeos/buzz/mcp.py", files)
         self.assertFalse([p for p in files if p.startswith("vendor/brain/")])
 
-    def test_real_data_record_is_exact_commit_all_pass_and_has_all_real_reads(self):
-        runner = hashlib.sha256(b"runner-account").hexdigest()
-        author = "synthetic-author-id"
-        record = {"schema": 1, "commit": OLD, "runner_sha256": runner, "source_reads": {"index": "READ", "graph": "READ", "memories": "READ"},
-                  "questions": [{"number": 1, "result": "PASS"}, {"number": 2, "result": "PASS"}], "finished_at": "2026-12-31T23:59:59Z"}
-        self.assertTrue(r.valid_real_data_record(OLD, author, record))
+    def test_real_data_record_binds_commit_folder_reads_actor_and_all_pass_questions(self):
+        manifest = {"schema": 1, "commit": OLD, "author_sha256": hashlib.sha256(b"author").hexdigest(),
+                    "folder_sha256": hashlib.sha256(b"release folder").hexdigest(), "requires_real_data": True}
+        record = {"schema": 2, "commit": OLD, "folder_sha256": manifest["folder_sha256"],
+                  "started_by_sha256": hashlib.sha256(b"runner").hexdigest(),
+                  "source_reads": {name: {"reads": 1, "rows": 2} for name in r.SOURCE_READS},
+                  "questions": [{"number": 1, "result": "PASS"}, {"number": 2, "result": "PASS"}],
+                  "started_at": "2026-12-31T23:59:58Z", "finished_at": "2026-12-31T23:59:59Z"}
+        self.assertTrue(r.valid_real_data_record(manifest, record))
         variants = []
         variants.append({**record, "commit": "b" * 40})
-        variants.append({**record, "runner_sha256": hashlib.sha256(author.encode()).hexdigest()})
-        variants.append({**record, "source_reads": {**record["source_reads"], "graph": "NOT_READ"}})
+        variants.append({**record, "folder_sha256": "b" * 64})
+        variants.append({**record, "started_by_sha256": manifest["author_sha256"]})
+        variants.append({**record, "source_reads": {**record["source_reads"], "graph": {"reads": 0, "rows": 0}}})
         variants.append({**record, "questions": [{"number": 1, "result": "PASS"}, {"number": 2, "result": "FAIL"}]})
         variants.append({**record, "questions": [{"number": 1, "result": "PASS"}, {"number": 3, "result": "PASS"}]})
         variants.append({**record, "question_text": "must not be recorded"})
         variants.append({**record, "schema": True})
         variants.append({**record, "finished_at": "2026-13-31T23:59:59Z"})
-        self.assertTrue(all(not r.valid_real_data_record(OLD, author, bad) for bad in variants))
+        self.assertTrue(all(not r.valid_real_data_record(manifest, bad) for bad in variants))
 
-    def test_guard_requires_record_for_brain_and_gateway_changes_but_not_grants_only(self):
-        self.guard_patch.stop()
-        with mock.patch.object(r, "protected_paths", return_value=["brain/server.py"]), mock.patch.object(r, "require_real_data", side_effect=SystemExit("real_data_record_missing")) as need:
+    def test_switch_requires_record_for_protected_folder_but_not_grants_or_previous_release(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        link = folder / "current"
+        data = {"requires_real_data": True}
+        with mock.patch.object(r, "require_real_data", side_effect=SystemExit("real_data_record_missing")) as need:
             with self.assertRaisesRegex(SystemExit, "real_data_record_missing"):
-                r.guard_commit(OLD)
-            need.assert_called_once_with(OLD)
-        with mock.patch.object(r, "protected_paths", return_value=[]), mock.patch.object(r, "require_real_data") as need:
-            r.guard_commit(OLD)
+                r.guard_switch(data, folder, link)
+            need.assert_called_once_with(data, r.REAL_DATA_DIR)
+        with mock.patch.object(r, "require_real_data") as need:
+            r.guard_switch({"requires_real_data": False}, folder, link)
             need.assert_not_called()
-
-    def test_rollback_is_only_the_ancestor_direction(self):
-        with mock.patch.object(r.subprocess, "run", return_value=None) as run:
-            self.assertTrue(r.rollback_from("new", "old"))
-            args = run.call_args.args[0]
-            self.assertEqual(args[-4:], ["merge-base", "--is-ancestor", "old", "new"])
+        old = folder / "old"
+        old.mkdir()
+        previous = Path(str(link) + ".previous")
+        previous.symlink_to(old)
+        with mock.patch.object(r, "require_real_data") as need:
+            r.guard_switch(data, old, link)
+            need.assert_not_called()
 
     def test_release_entrypoints_call_the_gate(self):
         import ast
@@ -161,9 +188,27 @@ class Release(unittest.TestCase):
         tree = ast.parse(source)
         calls = {}
         for node in tree.body:
-            if isinstance(node, ast.FunctionDef) and node.name in {"release", "build", "brain", "activate"}:
-                calls[node.name] = any(isinstance(item, ast.Call) and isinstance(item.func, ast.Name) and item.func.id == "guard_commit" for item in ast.walk(node))
-        self.assertEqual(calls, {"release": True, "build": True, "brain": True, "activate": True})
+            if isinstance(node, ast.FunctionDef) and node.name in {"release", "build", "brain", "activate", "guard_switch"}:
+                names = {item.func.id for item in ast.walk(node) if isinstance(item, ast.Call) and isinstance(item.func, ast.Name)}
+                calls[node.name] = names
+        self.assertNotIn("guard_switch", calls["release"])
+        self.assertNotIn("guard_switch", calls["build"])
+        self.assertNotIn("guard_switch", calls["brain"])
+        self.assertIn("guard_switch", calls["activate"])
+        self.assertIn("gateway/release.py", r.PROTECTED_PREFIXES)
+        self.assertIn("tools/real_run/", r.PROTECTED_PREFIXES)
+
+    def test_release_lock_and_real_runner_changes_require_a_switch_record(self):
+        def fake_git(*args):
+            if args[0] == "rev-list":
+                return f"{OLD} {('b' * 40)}".encode()
+            return b"gateway/release.py\ntools/real_run/ask.py\ndocs/readme.md\n"
+        with mock.patch.object(r, "git", side_effect=fake_git):
+            self.assertEqual(r.protected_paths(OLD), ["gateway/release.py", "tools/real_run/ask.py"])
+
+    def test_switch_only_names_the_gateway_and_refresh_services(self):
+        source = (r.ROOT / "gateway/release.py").read_text()
+        self.assertIn('"lifeos-buzz-mcp", "lifeos-graph-refresh.service"', source)
 
     def test_activation_refuses_before_switch_when_the_gate_fails(self):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -172,8 +217,11 @@ class Release(unittest.TestCase):
         target.mkdir()
         link = folder / "current"
         link.symlink_to(old)
-        with mock.patch.object(r, "guard_commit", side_effect=SystemExit("real_data_record_missing")), mock.patch.object(r.subprocess, "run") as run:
+        meta = {"schema": 1, "commit": "b" * 40, "author_sha256": "a" * 64, "requires_real_data": True}
+        meta["folder_sha256"] = r.bytes_hash({}, meta)
+        (target / r.RELEASE_META).write_text(json.dumps(meta))
+        with mock.patch.object(r.os, "geteuid", return_value=0), mock.patch.object(r, "guard_switch", side_effect=SystemExit("real_data_record_missing")), mock.patch.object(r.subprocess, "run") as run:
             with self.assertRaisesRegex(SystemExit, "real_data_record_missing"):
-                r.activate("b" * 40, target, link)
+                r.activate(target, link)
         self.assertEqual(link.resolve(), old.resolve())
         run.assert_not_called()

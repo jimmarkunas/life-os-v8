@@ -1,22 +1,28 @@
 # Real-data release record
 
-`gateway/release.py build`, `brain`, and `activate` refuse a commit that changes `brain/`, `gateway/files/`, `gateway/packages.txt`, or `gateway/base.txt` unless `/var/lib/lifeos-buzz-mcp/real-data-records/<full-commit>.json` is present and valid. A commit that changes only `gateway/*.grants.json` is outside that set. `activate` permits a target that is an ancestor of the active release as rollback.
+Building and verifying a folder are always allowed. Each release folder has `.lifeos-release.json`, binding the full commit, a hash of the commit author's canonical id, the protected-change bit, and a hash of the folder contents plus those metadata fields. The folder hash excludes only the `folder_sha256` field itself. Changing payload or metadata invalidates the recorded hash. A change to `brain/`, `gateway/files/`, `gateway/packages.txt`, `gateway/base.txt`, `gateway/release.py`, or `tools/real_run/` marks the folder protected; a grants-only change does not.
 
-The version 1 JSON object has exactly these fields and no others:
+Only root's Oracle switch checks `/var/lib/lifeos-buzz-mcp/real-data-records/<full-commit>.json`, immediately before atomically changing the current symlink. The record directory must already exist, be root-owned, and have mode 0700 or stricter; the real-run script refuses if it is not. The switch verifies the record's commit and folder hash against the folder manifest, all source read counts, sequential question numbers with only `PASS`, and start/end UTC times. It exempts only the current symlink's recorded previous folder for rollback. The gateway and refresh use the same checked switch with their respective current link/service.
+
+The record has exactly this shape; the source objects hold successful read counts and returned row counts, never text. Question numbers contain no question wording or ids. `started_by_sha256` is the hash of the canonical account id that started the root run, and must differ from the commit author's canonical id hash.
 
 ```json
 {
-  "schema": 1,
+  "schema": 2,
   "commit": "<40 lowercase hex characters>",
-  "runner_sha256": "<SHA-256 of the runner's canonical account id>",
-  "source_reads": {"index": "READ", "graph": "READ", "memories": "READ"},
+  "folder_sha256": "<64 lowercase hex characters>",
+  "started_by_sha256": "<64 lowercase hex characters>",
+  "source_reads": {
+    "index": {"reads": 1, "rows": 0},
+    "graph": {"reads": 1, "rows": 0},
+    "memories": {"reads": 1, "rows": 0}
+  },
   "questions": [{"number": 1, "result": "PASS"}],
+  "started_at": "<UTC timestamp ending in Z>",
   "finished_at": "<UTC timestamp ending in Z>"
 }
 ```
 
-Question numbers are positive, contiguous, and in order. Every result must be `PASS`; a failed, omitted or unreadable question is not recorded as a pass. The record contains no question text, source text, names or private data. `runner_sha256` is the SHA-256 of the runner's canonical account id and must differ from the SHA-256 of the commit author's email. The runner must write it from its own completed run, only after it has read the real index, graph and memories. The record directory and file must be root-owned, regular, and not group or world writable. Missing, malformed, wrong-commit, failed or unreadable records refuse the release. There is no skip switch.
+`tools/real_run/run.sh` runs as root against the built, unswitched folder. It copies the live index into the private run area, where `ask.py` reads and counts its passage rows; `ask.py` also wraps the live Aura and Honcho read methods to count successful reads and rows. The optional graph-withheld mode is removed. After the run exits, `run.sh` writes one root-owned, mode-0600 record with `O_EXCL`; the private copy and full answers are then removed. Failed checks are recorded as `FAIL` and the switch refuses. A duplicate run for the same commit refuses rather than overwrite its record.
 
-No trusted real-data runner or record writer exists yet. Therefore the defined contract is currently fail-closed: no record can honestly be produced by the system today, and code-changing builds and activations remain blocked. A future runner must write this exact record after its real reads; manually creating JSON does not establish that the run happened. The present directory ownership check is a filesystem boundary, not cryptographic attestation. Root on Oracle can edit the record or switch the symlink by hand, and an administrator can alter this code or CI. Those remain explicit ways around the normal tool path.
-
-The same release module contains the guard calls for every normal build, refresh and activation entry point. CI runs focused tests for the record contract, rollback direction, grant-only exception and guard presence in each entry point.
+Root/admin can still create or alter records, switch a symlink without this command, or alter code/CI. The filesystem boundary keeps ordinary agent logins from writing the record folder; it is not a cryptographic attestation against root. The release and run scripts fail closed when the folder, manifest, run summary, or sources are missing or unreadable.

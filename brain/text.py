@@ -27,7 +27,7 @@ import struct
 import threading
 import time
 import types
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 
@@ -1155,6 +1155,44 @@ def _asked(question, record):
     return bool(keys & set(_TICKET_MENTION.findall(question.upper())) or len(name) >= 2 and name <= _said(question))
 
 
+_NAME_ENDS = re.compile(r"\s+[—–-]\s+|:\s|\s\(|;\s")  # what follows in a title says what to do, not what it is called
+_OF_A_TASK = re.compile(r"(?i)\b(?:status|due|deadline|done|finished|completed?|open|closed|progress|owner|owns?|yet|stands?|how far|where (?:are|is|am)|"
+                        r"when (?:is|are|do|does|did|will)|(?:did|have|has) (?:i|we))\b")  # fmt: skip
+_STATE_WORDS = _said("status due deadline done finish finished complete completed open closed stand progress own owner task ticket project yet now still thing get got")
+FEW = 50  # a word tells tickets apart when no more than one title in so many holds it
+
+
+def _meant(question, records):
+    """-> the ids of the tickets a question means: by number, or by name, when it holds every word of a title's name part, and
+    not only two common ones. When it asks for a status, date or owner, the name part may also lack its first word ("Draft
+    the …"), and with no such title the nearest is meant: the one that shares most of what the question is about, a word
+    that tells tickets apart among it. Titles alone decide, so the ticket need not be among the passages found."""
+    numbers = set(_TICKET_MENTION.findall(question.upper()))
+    if numbered := {r["id"] for r in records if r.get("ticket") in numbers}:
+        return numbered
+    titles = {r["id"]: str(r.get("name") or "") for r in records if r.get("ticket")}
+    asked, whole = _said(question), {i: _said(t) for i, t in titles.items()}
+    held = Counter(w for words in whole.values() for w in words)
+    few = max(1, len(titles) // FEW)
+    tells = lambda words: any(held[w] <= few for w in words)
+    parts = {i: _NAME_ENDS.split(t, maxsplit=1)[0] for i, t in titles.items()}
+    names = {i: _said(t) for i, t in parts.items()}
+    named = {i for i, name in names.items() if 2 <= len(name) and name <= asked and (len(name) > 2 or tells(name) or name == whole[i])}
+    if named or not _OF_A_TASK.search(question):
+        return named
+    if named := {i for i, t in parts.items() if len(name := _said(re.sub(r"^\W*\w+", "", t))) >= 2 and name <= asked}:
+        return named
+    weight = lambda words: sum(math.log((len(titles) + 1) / max(1, held[w])) for w in words)
+    about, near = asked - _STATE_WORDS, {}
+    for i, words in whole.items():
+        shared = about & words
+        if tells(shared) and weight(shared) >= weight(about) / 2:
+            own = weight(shared & names[i]) / (weight(names[i]) or 1)
+            if len(shared) > 1 or own >= 0.5:
+                near[i] = (round(weight(shared), 6), round(own, 6))
+    return {i for i, much in near.items() if much == max(near.values())}
+
+
 def _newer_first(every):
     """Of two pages of one workspace that answer about equally well, the one edited later goes first. It says nothing of what
     either holds: each passage carries its own date."""
@@ -1303,9 +1341,9 @@ def brain_search(host, caller, question, workspace=None, limit=None):
         finally:
             _stage(host, None)
     held = _allowed(host, caller, workspace)  # again before the answer leaves
-    current, owner_failed, truth_differ = _truth(host, caller, own + rest, held, began + END)
+    current, owner_failed, truth_differ = _truth(host, caller, own + rest, held, began + END, question=question)
     every = _turns([p for p in own if p["ws"] in held], [p for p in [*rest, *current] if p["ws"] in held], n,
-                   {p["ref"] for p in current if _asked(question, p)})
+                   {p["ref"] for p in current if p.pop("asked", False) or _asked(question, p)})
     current_rows = [p for p in every if p.get("basis") != "superseded"]
     history = [p for p in every if p.get("basis") == "superseded"]
     found = [*current_rows[:n], *history[:max(0, n - min(n, len(current_rows)))]]
@@ -1550,7 +1588,7 @@ def _replacement_rows(host, ws, owner):
         return []
 
 
-def _truth(host, caller, passages, allowed, until, records=None):
+def _truth(host, caller, passages, allowed, until, records=None, question=""):
     """Resolve exact same-workspace record references against one held, merged graph read before final ranking."""
     candidates = list(passages)
     if not candidates:
@@ -1590,6 +1628,8 @@ def _truth(host, caller, passages, allowed, until, records=None):
     for p in candidates:
         for record in matched[id(p)]:
             by_record.setdefault(record["id"], (record, []))[1].append(p)
+    meant, last = _meant(question, records), sorted(candidates, key=lambda p: -p["score"])[:LIMIT][-1:]  # a ticket no passage led to stands after one that was found
+    by_record.update({r["id"]: (r, []) for r in records if r["id"] in meant and r["id"] not in by_record})
 
     current, differ, failed, older, newer = [], [], [], {}, set()  # newer: the owner's text against its record
     resolved = {id(p): [] for p in passages}
@@ -1597,8 +1637,9 @@ def _truth(host, caller, passages, allowed, until, records=None):
         record_owner = _record_owner(record)
         owner_ref, owner_day = _record_ref(record), str(record.get("source_version") or "")[:10]
         owner_day = owner_day if re.fullmatch(r"\d{4}-\d{2}-\d{2}", owner_day) else ""
-        owner_item = _owner_passage(record, related) if record_owner else None
+        owner_item = _owner_passage(record, related or last) if record_owner else None
         if owner_item:
+            owner_item["asked"] = record["id"] in meant
             current.append(owner_item)
         unknown_owner = not owner_item or not owner_day
         if unknown_owner:

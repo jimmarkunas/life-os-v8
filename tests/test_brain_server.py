@@ -1,4 +1,6 @@
+import contextlib
 import importlib.util
+import io
 import json
 import pathlib
 import sqlite3
@@ -46,6 +48,24 @@ class Server(unittest.TestCase):
                 release_warm.set()
                 state["stop"].set()
             self.assertTrue(index_started.wait(1))
+
+    def test_an_answer_the_gateway_would_refuse_as_a_secret_arrives_with_that_text_hidden(self):  # SO-02 defect 3
+        word = "tok" + "en"  # built here: no line of this file looks like a secret
+        passages = [{"ref": "jira:SYN-1", "title": f"client_{word}={'q' * 12}", "text": f"Reset the {word}:\nafterwards tell Bo"},
+                    {"ref": "jira:SYN-2", "title": "Paint the shed", "text": f"The {word}: see below"}]
+        gate = server._GATE  # the gateway searches its reply, which holds the answer as JSON
+        self.assertTrue(gate.search(repr(json.dumps(passages))))
+        said = io.StringIO()
+        with mock.patch.object(server, "_run", return_value={"status": "ok", "passages": passages}), mock.patch.object(server, "_log"), \
+                contextlib.redirect_stderr(said):
+            got = server.run("brain_search", {"_client": "claude"}, {})
+        lines = [json.loads(line) for line in said.getvalue().splitlines()]
+        self.assertEqual({(line["part"], line["ref"]) for line in lines}, {(f"label:{word}", "jira:SYN-1")})
+        self.assertNotIn("qqqq", said.getvalue())  # never what matched
+        self.assertFalse(gate.search(repr(json.dumps(got))))
+        self.assertEqual([p["ref"] for p in got["passages"]], ["jira:SYN-1", "jira:SYN-2"])
+        self.assertIn("[hidden]", got["passages"][0]["text"])
+        self.assertEqual(got["passages"][1], passages[1])  # what the check allows stays as it is
 
     def test_gateway_notion_clients_are_thread_local_and_share_attempt_pacing(self):
         path = pathlib.Path(__file__).parents[1] / "gateway/files/lifeos/platform/brain_host.py"

@@ -138,6 +138,17 @@ def rule(host, ref, rules):  # load.py's rule, as made up here
     return {"KITE-9": "TGP", "KITE-1": "Bytalos", "KITE-3": "Bytalos", "KITE-4": "Bytalos"} if ref.startswith("jira:") else {}
 
 
+def _tickets(due, then=None):
+    """Jira's answer to `key in (...)` for the tickets of `due`; any other request goes to `then`."""
+    def jira(path, params):
+        jql = params.get("jql", "")
+        if jql.startswith("key in"):
+            return {"issues": [{"key": k, "fields": {"duedate": d}} for k, d in due.items() if k in jql]}
+        return then(path, params) if then else {"issues": [], "isLast": True}
+
+    return jira
+
+
 class Text(unittest.TestCase):
     def setUp(self):
         self.host = Host(tempfile.mkdtemp())
@@ -262,6 +273,143 @@ class Text(unittest.TestCase):
             text.index(self.host)
         with sqlite3.connect(f"{self.host.folder}/text.sqlite") as db:
             self.assertEqual(db.execute(titles).fetchall(), [("KITE-1 Fly the kite [status: Done, done]",)])
+
+    def test_every_passage_of_a_ticket_says_when_it_is_due(self):  # SO-02 defect 1
+        read = self.host.jira
+
+        def dated(path, params):
+            got = read(path, params)
+            for issue in got.get("issues", ()):
+                if issue["key"] == "KITE-1":
+                    issue["fields"]["duedate"] = "2027-04-05"
+            return got
+
+        with mock.patch.object(self.host, "jira", dated), mock.patch("brain.sources.SOURCES_MARK", MARK), \
+             mock.patch.object(load, "workspaces", rule, create=True):
+            text.index(self.host)
+        found = text.brain_search(self.host, "bea", "when is fly the kite due")["passages"]
+        self.assertIn("due: 2027-04-05", next(p["title"] for p in found if p["ref"] == "jira:KITE-1"))
+
+    def test_a_done_card_named_by_the_question_is_given_and_a_guess_is_never_confirmed(self):  # SO-02 defect 2
+        held = _held({"x": {"ws": "Bytalos", "kind": "Task", "key": "SYN-1", "name": "Paint the harbour shed",
+                            "source": "jira:synthetic", "source_version": "2027-12-30", "status": "To Do"}})
+        with sqlite3.connect(f"{self.host.folder}/text.sqlite") as db:
+            db.execute("INSERT INTO doc (ref, ws, title, edited) VALUES ('jira:SYN-2', 'Bytalos', "
+                       "'SYN-2 Varnish the harbour oars [status: Done, due: 2027-02-01, done]', '2027-02-02')")
+        def top(question, caller="bea"):
+            with mock.patch.object(text.graph, "_graph", return_value=held), mock.patch.object(self.host, "jira", _tickets(
+                    {"SYN-1": None, "SYN-2": "2027-02-01"}, self.host.jira)):
+                return [p for p in text.brain_search(self.host, caller, question)["passages"] if p.get("owner_current")]
+
+        first = top("Is varnish the harbour oars done?")[0]
+        self.assertEqual((first["ref"], first["basis"]), ("jira:SYN-2", "confirmed"))
+        self.assertIn("status: Done\ndue: 2027-02-01", first["text"])
+        self.assertEqual([(p["ref"], p["basis"]) for p in top("What is the status of the harbour shed?")], [("jira:SYN-1", "inferred")])
+        self.assertEqual(top("What is the status of SYN-7, the harbour shed?"), [])  # no other ticket stands in for it
+        self.assertEqual([p["ref"] for p in top("What is the status of the Q1-2027 harbour shed?")], ["jira:SYN-1"])  # no ticket number
+        self.assertEqual(top("Is varnish the harbour oars done?", "pat"), [])  # pat holds no Bytalos
+
+    def test_many_searches_at_once_take_turns_and_each_is_whole(self):  # SO-02 defect 4
+        slow = threading.Lock()
+
+        def memory(caller, question):  # one slow store that all searches share
+            with slow:
+                time.sleep(0.05)
+            return []
+
+        self.host.memory = memory
+        with mock.patch.object(text, "END", 1.2), mock.patch.object(text, "TURN", 1.0), ThreadPoolExecutor(32) as pool:
+            found = list(pool.map(lambda n: text.brain_search(self.host, "pat", f"kite {n}"), range(32)))
+        self.assertEqual([got["could_not_read"] for got in found], [[]] * 32)
+        with mock.patch.object(text, "_SEARCHING", threading.BoundedSemaphore(1)) as one, mock.patch.object(text, "WAIT", 0.01):
+            one.acquire()
+            with self.assertRaises(Refused):  # said, not answered empty
+                text.brain_search(self.host, "pat", "kite")
+
+    def test_every_ticket_item_has_its_due_date_as_a_field_confirmed_only_by_jira_now(self):
+        row = lambda: {**text._passage("jira:SYN-1", "jira", "Bytalos", "SYN-1 Shed [status: To Do, due: 2027-04-05]", "", ("x", False),
+                                       "2027-03-03", 0.5), "basis": "confirmed"}
+        def checked(jira):
+            item = row()
+            with mock.patch.object(self.host, "jira", jira):
+                text._current(self.host, [item], time.monotonic() + 2)
+            return item["due"], item["due_basis"], item["basis"]
+
+        self.assertEqual(checked(_tickets({"SYN-1": "2027-04-05"})), ("2027-04-05", "confirmed", "confirmed"))
+        self.assertEqual(checked(_tickets({"SYN-1": "2027-04-09"})), ("2027-04-09", "confirmed", "unverified"))  # the held text is old
+        self.assertEqual(checked(_tickets({})), ("2027-04-05", "inferred", "inferred"))  # the read gave nothing
+        got = text.brain_read(self.host, "bea", "jira:KITE-1")
+        self.assertEqual((got["due"], got["due_basis"]), (None, "confirmed"))
+
+    def test_a_ticket_asked_by_number_is_read_when_nothing_holds_it_and_one_of_two_alike_is_not_confirmed(self):
+        twin = lambda n: {"ws": "Bytalos", "kind": "Task", "key": f"KITE-{n}", "name": "Paint the harbour shed",
+                          "source": "jira:synthetic", "source_version": "2027-12-30", "status": "To Do", "due": "2027-05-01"}
+        old = {"summary": "Varnish the oars", "updated": "2025-01-02", "duedate": "2025-02-01", "status": {"name": "Done"},
+               "issuetype": {"name": "Task"}, "parent": {"key": "KITE-1"}}
+        epic = {"summary": "Oars", "issuetype": {"name": "Epic"}}
+
+        def jira(path, params):
+            if path.endswith("/issue/KITE-50"):
+                return {"fields": old}
+            if path.endswith("/issue/KITE-1"):
+                return {"fields": epic}
+            return _tickets({"KITE-50": "2025-02-01", "KITE-61": "2027-05-01", "KITE-62": "2027-05-01"})(path, params)
+
+        def top(question, caller="bea"):
+            with mock.patch.object(text.graph, "_graph", return_value=_held({"a": twin(61), "b": twin(62)})), \
+                 mock.patch.object(self.host, "jira", jira), mock.patch("brain.sources.SOURCES_MARK", MARK):
+                return [(p["ref"], p["basis"], p.get("due")) for p in text.brain_search(self.host, caller, question)["passages"]
+                        if p.get("owner_current")]
+
+        self.assertEqual(top("When was KITE-50 due?"), [])  # its epic names no product of his: TGP, which bea does not hold
+        self.host.grants["bea"].add("TGP")
+        self.assertEqual(top("When was KITE-50 due?"), [("jira:KITE-50", "confirmed", "2025-02-01")])
+        self.assertEqual(sorted(top("When is paint the harbour shed due?")),
+                         [("jira:KITE-61", "inferred", "2027-05-01"), ("jira:KITE-62", "inferred", "2027-05-01")])
+
+    def test_a_source_that_hangs_never_has_more_threads_than_its_workers_and_the_queue_has_a_limit(self):
+        release, started = threading.Event(), []
+        with mock.patch.object(text, "WORKERS", 3), mock.patch.object(text, "_WORKERS", {}):
+            try:
+                for _ in range(10):
+                    with self.assertRaises(TimeoutError):
+                        text._by(time.monotonic() + 0.02, lambda: started.append(release.wait(5)), "slow")
+                self.assertEqual(sum(t.is_alive() and "run" in t.name for t in threading.enumerate()), 3)
+            finally:
+                release.set()
+        with mock.patch.object(text, "QUEUE", 0), self.assertRaises(Refused):
+            text.brain_search(self.host, "pat", "kite")
+
+    def test_every_provider_has_its_own_time_limit_inside_the_whole_budget(self):
+        for source in ("tickets", "pages", "memory", "graph", "notion"):
+            self.assertLess(text.LIMITS[source], text.END, source)
+        release = threading.Event()
+        try:
+            with mock.patch.object(text, "LIMITS", {"memory": 0.05}), mock.patch.object(text, "_WORKERS", {}):
+                began = time.monotonic()
+                with self.assertRaises(TimeoutError):
+                    text._by(began + 5, lambda: release.wait(5), "memory")  # the whole budget has seconds left
+                self.assertLess(time.monotonic() - began, 1)
+                self.assertEqual(text._by(time.monotonic() + 5, lambda: "read", "graph"), "read")  # another source is not held back
+        finally:
+            release.set()
+
+    def test_a_notion_claim_is_confirmed_only_by_its_own_page_at_its_current_revision(self):
+        own, other = "c" * 32, "d" * 32
+        page = lambda ident, edited: text._passage(f"notion:{ident}", "notion", "Personal", "Oar rule", "",
+                                                   ("Varnish the oars in spring", False), edited, 0.9)
+        rule_ = {"ws": "Personal", "kind": "Rule", "key": "R", "name": "Varnish the oars in spring", "source": f"notion:{own}",
+                 "source_version": "2027-03-01"}
+        held = SimpleNamespace(records={own: {**rule_, "id": f"Personal/Rule:{own}", "key": own}})
+        mine, copy = page(own, "2027-03-01"), page(other, "2027-03-02")
+        with mock.patch.object(text.graph, "_graph", return_value=held):
+            text._truth(self.host, "pat", [mine, copy], {"Personal"}, time.monotonic() + 1)
+        self.assertEqual((mine["basis"], copy["basis"]), ("confirmed", "inferred"))
+        text._current(self.host, [mine], time.monotonic() + 2)  # Notion says the page was last edited 2027-03-01
+        self.assertEqual(mine["basis"], "confirmed")
+        older = {**page(own, "2027-02-01"), "basis": "confirmed"}
+        text._current(self.host, [older], time.monotonic() + 2)
+        self.assertEqual(older["basis"], "inferred")
 
     def test_jfm_text_and_load_rows_keep_text_search_with_one_index_read(self):
         self.host.list([*self.host.cells,
@@ -1035,7 +1183,7 @@ class Text(unittest.TestCase):
         with mock.patch.object(text.graph, "_graph", return_value=held), mock.patch.object(text, "_v8", side_effect=lambda *a: [] if a[-1] else [dict(p) for p in pages]):
             shown = text.brain_search(self.host, "pat", "What is the status of Oar Varnish?")["passages"]
             other = text.brain_search(self.host, "pat", "How is the kite folded?")["passages"]
-        self.assertEqual((shown[0]["ref"], shown[0]["basis"], shown[0]["heading"]), ("jira:SYN-0", "confirmed", "Current owner record"))  # no passage led to it
+        self.assertEqual((shown[0]["ref"], shown[0]["basis"], shown[0]["heading"]), ("jira:SYN-0", "inferred", "Current owner record"))  # no passage led to it, and the name is not whole
         self.assertNotIn("asked", shown[0])
         self.assertFalse([p for p in [*shown[1:], *other] if p.get("owner_current")])
 

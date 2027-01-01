@@ -62,6 +62,14 @@ def of_refresh(uses, done, failed, labels, tops):
     return out
 
 
+def by_source(done, failed, held):
+    """-> the same by the name the rows of a source carry, to be written beside of_refresh()'s: a source whose rows are kept
+    from an earlier load (`failed`, or `held` of load.load) is stale in every answer that shows one (graph.py)."""
+    old = {*failed, *held}
+    return {f"source:{s}": ("unavailable", failed.get(s, "NOT_TRIED").lower()) if s in old else ("readable", None)
+            for s in {*done, *old}}  # fmt: skip
+
+
 def write(found, folder, now=None):
     """Leaves the refresh's result where the gateway finds it. Only a run of the service has a `folder`."""
     now = now or datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -81,6 +89,41 @@ def _result(path):
         return {k: v for k, v in rows.items() if isinstance(v, dict)}
     except (OSError, ValueError, AttributeError):
         return {}
+
+
+def held(path=None):
+    """The last result of the refresh, read once by who asks."""
+    return _result(path or RESULT)
+
+
+def loaded(found, source):
+    """Whether the refresh has loaded this source well at least once. `source`: the name its rows carry."""
+    return bool(_time((found.get(mark(f"source:{source}")) or {}).get("good")))
+
+
+def recorded(found, source):
+    """Whether the result says anything, good or damaged, of this source."""
+    return mark(f"source:{source}") in found
+
+
+def named(sources):
+    """"2 sources: a, b": how many, and the first three by name, so that one line says it however many they are."""
+    first = ", ".join(sorted(sources)[:3]) + (", ..." if len(sources) > 3 else "")
+    return f"{len(sources)} source{'s' * (len(sources) != 1)}: {first}"
+
+
+def stale(found, sources, now=None):
+    """-> {source: day of its last good load, or None} of those `sources` whose rows cannot be taken as fresh: their last load
+    did not work, or the last result is old. None: the result says nothing usable of that source, so its state is unknown."""
+    now, out = now or datetime.now(timezone.utc), {}
+    for source in sources:
+        entry = found.get(mark(f"source:{source}"))
+        said = _shown(entry, now)
+        if entry is None or said.get("reason") in ("result_is_damaged", "no_result_yet"):
+            out[source] = None
+        elif said["state"] not in GOOD:
+            out[source] = said["last_good_read"][:10]
+    return out
 
 
 def _time(value):

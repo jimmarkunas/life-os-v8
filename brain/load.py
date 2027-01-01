@@ -825,6 +825,7 @@ def refresh(readers, career, login=None, day=None, v7=None):
         labels = {ref: people.SOURCE if use == "people" else _label(ref) for ref, use in uses.items()} | labels
         found = states.of_refresh(uses, done, failed, labels, tops)
         counts["states"] = dict(Counter(state for state, _ in found.values()))
+        found |= states.by_source(done, failed, counts["load"]["held"])
         if folder := os.environ.get("STATE_DIRECTORY", "").split(":")[0]:
             try:
                 states.write(found, folder)

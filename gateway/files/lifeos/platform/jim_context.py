@@ -852,10 +852,22 @@ def _briefing_input(late, parts, today):
     down = {name: part["source"] for name, part in parts.items() if part and part.get("status") != "ok"}
     links = [link for name, link in (("Todoist", "todoist"), ("Jira", "/browse/")) if name in down]
     points = lambda row: any(link in str(ref).lower() for link in links for ref in row["item"].get("source_refs") or ())
-    waits = {"promise": points, "ticket": lambda row: "Followup threads" in down}
+    old = (parts.get("Jira") or {}).get("status") == "stale"  # a ticket kept from an earlier read raises nothing
+    waits = {"promise": points, "ticket": lambda row: old or "Followup threads" in down}
     rows = [{**row, "waits": waits.get(row["kind"], lambda row: False)(row)} for row in late]
     seen = {name: part.get("freshness_ct") or part.get("fetched_ct") for name, part in parts.items() if part}
     return graph_proactive.late_signals(rows, seen, today), list(down.values())
+
+
+def _last_good(state, name, read, limit, now):
+    """-> (rows, when they were read, "ok" or "stale"); when a read fails, the rows of the last one that worked in this
+    process, with its time. None when none worked yet."""
+    kept = state.setdefault("last_good", {})
+    try:
+        kept[name] = read(limit), _ct(now)
+    except Exception:  # noqa: BLE001
+        return (*kept[name], "stale") if name in kept else None
+    return (*kept[name], "ok")
 
 
 def _jira_owed(state, now):
@@ -866,10 +878,10 @@ def _jira_owed(state, now):
     read = state.get("jira_owed")
     if read is None:
         return _unknown(source)
-    try:
-        rows = read(JIRA_OWED_READ)
-    except Exception:  # noqa: BLE001
+    got = _last_good(state, "jira_owed", read, JIRA_OWED_READ, now)
+    if got is None:
         return _unknown(source)
+    rows, fetched, status = got
     dated = [row for row in rows if row.get("due") and row["key"].partition("-")[0] in OWED_PROJECTS]
     items = [
         {
@@ -886,9 +898,9 @@ def _jira_owed(state, now):
         if not _held_back(row.get("summary"))
     ]
     return {
-        "status": "ok",
+        "status": status,
         "source": source,
-        "fetched_ct": _ct(now),
+        "fetched_ct": fetched,
         "truncated": len(items) > JIRA_OWED_SHOWN or len(rows) >= JIRA_OWED_READ,
         "left_out": len(dated) - len(items) + max(0, len(items) - JIRA_OWED_SHOWN),
         "own_work": {
@@ -904,14 +916,14 @@ def _projects(state, now):
     read = state.get("jira")
     if read is None:
         return _unknown(source)
-    try:
-        rows = read(LIMIT + 2)
-    except Exception:  # noqa: BLE001
+    got = _last_good(state, "jira", read, LIMIT + 2, now)
+    if got is None:
         return _unknown(source)
+    rows, fetched, status = got
     return {
-        "status": "ok",
+        "status": status,
         "source": source,
-        "fetched_ct": _ct(now),
+        "fetched_ct": fetched,
         "projects": [
             {k: row.get(k) for k in ("key", "summary", "status", "due", "updated", "status_changed")}
             for row in rows[: LIMIT + 2]
@@ -992,6 +1004,7 @@ def wire(environ, state, sources):
 
         brain = brain_host.STATE.get("host")
     state.update(sources)
+    state["last_good"] = {}  # run() copies the state; this dict is shared by every call
     state["zone"] = CT
     state["commitments_on"] = followup_threads.switched_on(environ)
     honcho = memory_honcho.client_from_env(environ)

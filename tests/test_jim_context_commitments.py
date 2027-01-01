@@ -26,6 +26,9 @@ def load():
         "_with_overdue_signal",
         "_briefing_input",
         "wire",
+        "_last_good",
+        "_jira_owed",
+        "_projects",
     }
     values = {"LABELS", "DIRECTIONS", "LISTS", "NOTE", "_NAME", "_OWES", "_STEP_OWNER", "_NOBODY", "PARTY_NOTE"}
     body = [
@@ -52,6 +55,8 @@ def load():
         "LIMIT": 3,
         "OWED_LIMIT": 15,
         "JIRA_OWED_SHOWN": 30,
+        "JIRA_OWED_READ": 100,
+        "OWED_PROJECTS": ("JFM",),
         "MERGED_OWED_SHOWN": 100,
         "TITLE_CHARS": 120,
         "graph_proactive": SimpleNamespace(late_signals=lambda rows, seen, today: rows,
@@ -287,6 +292,20 @@ class CommitmentView(unittest.TestCase):
         self.assertEqual(([row["thread_id"] for row in rows if not row["waits"]], named), (["b"], ["Todoist (labels)"]))
         ticket = {"kind": "ticket", "item": {}}
         self.assertTrue(JIM._briefing_input([ticket], {"Followup threads": down}, TODAY)[0][0]["waits"])
+
+    def test_a_failed_read_keeps_the_last_good_rows_as_stale(self):
+        def down(_limit):
+            raise OSError("not read")
+
+        row = {"key": "JFM-1", "summary": "Fly the kite", "due": "2026-12-01"}
+        state = {"jira": lambda _limit: [row], "jira_owed": lambda _limit: [row], "last_good": {}}
+        JIM._projects(state, "first"), JIM._jira_owed(state, "first")
+        state.update(jira=down, jira_owed=down)
+        projects, owed = JIM._projects(state, "later"), JIM._jira_owed(state, "later")
+        self.assertEqual([(p["status"], p["fetched_ct"]) for p in (projects, owed)], [("stale", "first")] * 2)
+        self.assertEqual((projects["projects"][0]["key"], owed["own_work"]["count"]), ("JFM-1", 1))
+        self.assertTrue(JIM._briefing_input([{"kind": "ticket", "item": {}}], {"Jira": owed}, TODAY)[1])
+        self.assertEqual(JIM._projects({"jira": down}, "later")["status"], "unknown")  # nothing was ever read
 
 
 if __name__ == "__main__":

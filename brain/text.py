@@ -711,7 +711,7 @@ def _tickets(host, project, every=False):
     recent = "" if every else " AND (statusCategory != Done OR updated >= -90d)"
     jql = f"project = {project}{recent} ORDER BY updated DESC"
     for _ in range(PAGES):
-        params = {"jql": jql, "maxResults": 100, "fields": "summary,description,comment,updated"}
+        params = {"jql": jql, "maxResults": 100, "fields": "summary,description,comment,status,updated"}
         got = host.jira("/rest/api/3/search/jql", {**params, **({"nextPageToken": token} if token else {})})
         found += got.get("issues", [])
         token = got.get("nextPageToken")
@@ -741,10 +741,15 @@ def _source(host, db, row, listed, parents, rules):
     for issue in _tickets(host, project, spaces is None):
         key, f = issue["key"], issue.get("fields", {})
         ref, ws = f"jira:{key}", row["ws"] if spaces is None else spaces.get(key)
-        if ws and not _fresh(db, ref, f.get("updated", ""), row["ref"], ws):
+        # every passage carries the title: a finished ticket must never read as open
+        status = f.get("status") or {}
+        done = ", done" if (status.get("statusCategory") or {}).get("key") == "done" else ""
+        title = f"{key} {f.get('summary', '')} [status: {status.get('name') or 'unknown'}{done}]"
+        held_title = db.execute("SELECT title FROM doc WHERE ref = ?", (ref,)).fetchone()
+        if ws and (held_title != (_hide(title),) or not _fresh(db, ref, f.get("updated", ""), row["ref"], ws)):
             notes = [f"{c.get('created', '')[:10]}: {_adf(c.get('body'))}" for c in (f.get("comment") or {}).get("comments", [])]
             body = [("", _adf(f.get("description")) or f.get("summary", ""))] + ([("Comments", "\n".join(notes))] if notes else [])
-            _put(host, db, row["ref"], ws, ref, f"{key} {f.get('summary', '')}", f.get("updated", ""), body)
+            _put(host, db, row["ref"], ws, ref, title, f.get("updated", ""), body)
         held |= {ref} if ws else set()
     return held
 

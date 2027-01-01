@@ -4,7 +4,7 @@ import sys
 import tempfile
 import unittest
 
-from scripts.impact import FIRST_MAX, TESTS_MAX, impact
+from scripts.impact import impact
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -18,7 +18,7 @@ def build(files):
 
 
 class ImpactTests(unittest.TestCase):
-    def test_users_tests_and_limits(self):
+    def test_lists_every_candidate_and_its_evidence_without_a_hidden_tail(self):
         files = {
             "pkg/__init__.py": "",
             "pkg/core.py": "X = 1\n",
@@ -34,15 +34,17 @@ class ImpactTests(unittest.TestCase):
             files[f"tests/test_u{n}.py"] = "from pkg import core\n"
         files["tests/test_far.py"] = "from pkg import user1\n"
         out = impact(build(files), ["pkg/core.py"])
-        listed = [f for f, _ in out["first"]]
-        self.assertEqual(len(listed), FIRST_MAX)
-        self.assertEqual(out["first_left"], 14 + 1 - FIRST_MAX)  # 14 users and the workflow
-        self.assertEqual(listed[0], ".github/workflows/ci.yml")  # what runs it comes before a plain user
+        listed = dict(out["first"])
+        self.assertEqual(set(listed), {".github/workflows/ci.yml", *(f"pkg/user{n}.py" for n in range(14))})
+        self.assertEqual(out["first_left"], 0)
+        self.assertEqual(listed[".github/workflows/ci.yml"], "runs or ships core.py")
         self.assertNotIn("docs/map.json", listed)  # a registry that names it is not a user
         self.assertNotIn(".worktrees/copy/pkg/shadow.py", listed)  # a copied checkout is not this repository
-        self.assertEqual(len(out["tests"]), TESTS_MAX)
-        self.assertEqual(out["tests_left"], 9 + 1 - TESTS_MAX)
-        self.assertTrue(all("directly" in why for _, why in out["tests"]))
+        self.assertEqual({f for f, _ in out["tests"]}, {*(f"tests/test_u{n}.py" for n in range(9)), "tests/test_far.py"})
+        self.assertEqual(out["tests_left"], 0)
+        reasons = dict(out["tests"])
+        self.assertTrue(all("directly" in reasons[f"tests/test_u{n}.py"] for n in range(9)))
+        self.assertIn("which uses a changed file", reasons["tests/test_far.py"])
 
     def test_two_files_and_the_test_of_both_come_first(self):
         files = {"a.py": "", "b.py": "import a\n", "c.py": "import a\n", "tests/test_both.py": "import a\nimport b\n"}

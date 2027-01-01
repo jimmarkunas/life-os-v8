@@ -1,13 +1,12 @@
-"""What a change to a file touches, in two short lists. Reads only; standard library only.
+"""What a change to a file touches, in two complete lists. Reads only; standard library only.
 
   python3 scripts/impact.py <repository folder> <file> [<file> ...]
 
 Change or check now: the files that import it, the files that run or ship it (workflows, deploy files, release lists; also
 by a stage name, `python -m runner stage`), the JSON lists that hold an operation it defines, and the module its functions are
-handed to. For a workflow: what it runs, the config.txt beside that, and the JSON lists that hold it. At most 10, files named together on the command line
-first. Tests to run: at most 5, tests that import it directly first. Each line gives its reason; each list says how many more
-were left out. A registry or a document is never named because it mentions a Python file, and a test is never named for a long
-chain of imports before the near ones. A link that leads out of the folder is not read."""
+handed to. For a workflow: what it runs, the config.txt beside that, and the JSON lists that hold it. Every candidate and test
+is listed with its reason; none is hidden behind a count. A registry or a document is never named because it mentions a Python
+file, and a test is never named for a long chain of imports before the near ones. A link that leads out of the folder is not read."""
 
 import argparse
 import ast
@@ -15,7 +14,6 @@ import pathlib
 import re
 import sys
 
-FIRST_MAX, TESTS_MAX = 10, 5
 NOT_SEEN = "files found only by a pattern at run time (glob), names built at run time, stages started from inside Python"
 SKIP = {".git", ".claude", ".worktrees", "node_modules", "venv", ".venv", "__pycache__", "site-packages", "build", "dist", ".tox"}
 SHIP_DIRS = (".github/", "deploy/", "gateway/")  # where a file is run or shipped from
@@ -211,7 +209,7 @@ class Repo:
 
 
 def impact(root, targets):
-    """-> {first: [(file, reason)], tests: [(file, reason)], first_left, tests_left}."""
+    """-> {first: [(file, reason)], tests: [(file, reason)], first_left: 0, tests_left: 0}."""
     repo = Repo(pathlib.Path(root).resolve())
     targets = [t for t in dict.fromkeys(targets)]
     missing = [t for t in targets if t not in set(repo.files)]
@@ -271,10 +269,10 @@ def impact(root, targets):
                 tests[f] = ((1, 1, -len(via)), "imports " + via[0].rsplit("/", 1)[-1] + ", which uses a changed file")
     ordered = sorted(tests.items(), key=lambda kv: (kv[1][0], kv[0]))
     return {
-        "first": [(f, v[1]) for f, v in shown[:FIRST_MAX]],
-        "first_left": max(0, len(shown) - FIRST_MAX),
-        "tests": [(f, v[1]) for f, v in ordered[:TESTS_MAX]],
-        "tests_left": max(0, len(ordered) - TESTS_MAX),
+        "first": [(f, v[1]) for f, v in shown],
+        "first_left": 0,
+        "tests": [(f, v[1]) for f, v in ordered],
+        "tests_left": 0,
     }
 
 

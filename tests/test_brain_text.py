@@ -880,7 +880,7 @@ class Text(unittest.TestCase):
         self.assertNotIn(f"notion:{LIST}", [p["ref"] for p in got])
         self.assertNotIn("Made-up list", str(got))
 
-    def test_his_listed_documents_keep_their_share_when_other_pages_score_higher(self):
+    def test_his_nearest_listed_document_keeps_its_place_when_other_pages_score_higher(self):
         with sqlite3.connect(self.host.sections()) as db:
             for n in range(100, 130):
                 line = f"how to fly a kite note {n}"
@@ -890,7 +890,7 @@ class Text(unittest.TestCase):
                 db.execute("INSERT INTO words (rowid, title, heading, text) VALUES (?, 'Posting', ?, ?)", (n, str(n), line))
         got = text.brain_search(self.host, "pat", "how to fly a kite", limit=6)["passages"]
         self.assertEqual(len(got), 6)
-        self.assertGreaterEqual(sum(f"notion:{GUIDE}" == p["ref"] or f"notion:{KID}" == p["ref"] or p["title"] == "Kite day" for p in got), 2)
+        self.assertGreaterEqual(sum(f"notion:{GUIDE}" == p["ref"] or f"notion:{KID}" == p["ref"] or p["title"] == "Kite day" for p in got), 1)
 
     def test_search_holds_back_a_v7_page_that_names_tgp(self):
         page = "c" * 32
@@ -965,6 +965,19 @@ class Text(unittest.TestCase):
         far = text._turns(own, [passage("c", 0.87), passage("d", 0.86), mem(0.1)], 3)
         self.assertNotIn("memory:q", [p["ref"] for p in far[:3]])
         self.assertEqual([p["ref"] for p in text._turns(own, [], 8)], ["a", "b", "a", "a"])  # room left: further sections
+
+    def test_a_listed_document_far_from_the_question_takes_no_place_from_a_page_that_answers(self):
+        row = lambda ref, score, source="notion", **more: {"ref": ref, "source": source, "score": score, **more}
+        rest = [row(f"page{n}", 0.75 - n / 100) for n in range(4)]
+        refs = lambda own, n: [p["ref"] for p in text._turns(own, rest, n)[:n]]
+        self.assertEqual(refs([row("near", 0.71), row("far", 0.6), row("further", 0.59)], 5), ["page0", "near", "page1", "page2", "page3"])
+        self.assertIn("equal", refs([row("near", 0.74), row("equal", 0.7)], 4))  # about as near as the last one: it keeps its turn
+        self.assertEqual(refs([row("one", 0.5), row("two", 0.49)], 4)[:2], ["page0", "one"])  # the nearest is always there
+        self.assertEqual(refs([row("one", 0.5), row("two", 0.49)], 7)[1:4:2], ["one", "two"])  # room left: in turn
+        rest.append(row("memory:q", 0.7, "memory"))  # a memory about as near as the last one is there too
+        self.assertEqual(refs([row("near", 0.74), row("far", 0.5)], 4)[-1], "memory:q")
+        gone = row("near", 0.5, basis="superseded")
+        self.assertIn(gone, text._turns([row("near", 0.71), gone], rest, 4))  # a replaced version is still told
 
     def test_old_values_take_no_place_and_a_record_keeps_its_own(self):
         row = lambda ref, score, source="jira", **more: {"ref": ref, "source": source, "score": score, **more}

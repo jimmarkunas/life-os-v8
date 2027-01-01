@@ -231,6 +231,18 @@ class LoadTest(unittest.TestCase):
         with self.assertRaises(Refused):
             sources.read(Readers(table=[["Ref"]]))
 
+    def test_malformed_rich_text_refuses_the_source_list(self):
+        class MalformedRichText(Readers):
+            def notion(self, path, body=None):
+                data = super().notion(path, body)
+                if path.startswith("blocks/t"):
+                    data["results"][0]["table_row"]["cells"][0] = [text("Ref")[0], None]
+                return data
+
+        with self.assertRaises(Refused) as ctx:
+            sources.read(MalformedRichText())
+        self.assertEqual(ctx.exception.reason, "SOURCE_UNAVAILABLE")
+
     def test_rows(self):
         recs, links = self.rows()
         by = lambda kind: [r for r in recs.values() if r["kind"] == kind]

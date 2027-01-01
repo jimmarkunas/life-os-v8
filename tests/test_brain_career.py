@@ -159,6 +159,31 @@ class CareerTest(unittest.TestCase):
         )  # unreadable, and cut off by the depth limit
         self.assertFalse([c for c in self.readers.calls if "txt" in c or "bz" in c or "xyz/" in c])
 
+    def test_a_malformed_database_page_fails_the_source(self):
+        class MalformedDatabase:
+            def __init__(self):
+                self.calls = []
+
+            def today(self):
+                return "2027-01-01"
+
+            def notion(self, path, body=None):
+                self.calls.append((path, body))
+                if body and body.get("start_cursor"):
+                    return {"results": [{"id": "page-2", "properties": {
+                        "Name": {"type": "title", "title": [{"plain_text": "Later row"}]},
+                        "Tag": {"type": "select", "select": {"name": "Skill"}},
+                    }}], "has_more": False}
+                return {"has_more": True, "next_cursor": "next"}
+
+        readers = MalformedDatabase()
+        with mock.patch.object(career.load, "_kind", return_value="skills"):
+            skills, jobs, failed = career._databases(readers, listing("notiondb:skills"))
+
+        self.assertEqual((skills, jobs), ([], []))
+        self.assertEqual(failed, [career.load.CAREER["skills"]])
+        self.assertEqual(len(readers.calls), 1)
+
     def test_facts_come_only_from_tables_never_from_prose(self):
         self.assertEqual(
             self.names("Skill"), ["C++", "Go", "Kubernetes", "Python", "Rust", "Welding"]

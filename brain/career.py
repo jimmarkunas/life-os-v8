@@ -21,7 +21,7 @@ import hashlib
 import re
 from urllib.parse import urlsplit
 
-from brain import load
+from brain import load, reading
 from brain.contract import DRIVE_ROWS
 
 WS, SOURCE_KINDS, MAX_DOCS, MAX_DEPTH, MAX_TEXT = "Personal", ("notion", "drive"), 200, 3, 300
@@ -92,36 +92,19 @@ def _list(value):
     return [p for p in parts if p.strip("-–—− ") and len(p) <= 60 and len(p.split()) <= 6]
 
 
-def _plain(rich):
-    return "".join(str(t.get("plain_text") or "") for t in rich or [] if isinstance(t, dict))
-
-
 _PREFIX = {"heading_1": "# ", "heading_2": "## ", "heading_3": "### ", "bulleted_list_item": "- ", "numbered_list_item": "- ", "to_do": "- "}  # fmt: skip
-
-
-def _children(readers, block_id):
-    """All blocks below one block, a page at a time: more said to follow without a cursor, or over 50 pages, raises."""
-    after, out = "", []
-    for _ in range(50):
-        page = readers.notion(f"blocks/{block_id}/children?page_size=100" + (f"&start_cursor={after}" if after else ""))
-        out += page.get("results") or []
-        after = page.get("next_cursor")
-        if not page.get("has_more"):
-            return out
-        if not after:
-            raise ValueError("PAGING")
-    raise ValueError("too many blocks")
 
 
 def _blocks(readers, block_id, out, depth=0):
     """Notion blocks of one page -> out: {"lines": [text], "tables": [...], "children": [child page ids]}."""
-    for b in _children(readers, block_id):
+    for b in reading.children(readers, block_id, max_pages=50, require_cursor=True, limit_error="too many blocks"):
         kind = b.get("type")
-        text = _plain((b.get(kind) or {}).get("rich_text"))
+        text = reading.plain_text((b.get(kind) or {}).get("rich_text"))
         if kind == "child_page":
             out["children"].append(b["id"])
         elif kind == "table":
-            rows = [[_plain(c) for c in r["table_row"]["cells"]] for r in _children(readers, b["id"])]
+            rows = [[reading.plain_text(c) for c in r["table_row"]["cells"]]
+                    for r in reading.children(readers, b["id"], max_pages=50, require_cursor=True, limit_error="too many blocks")]
             out["tables"] += (
                 [{"rows": [dict(zip(rows[0], r, strict=False)) for r in rows[1:]]}] if len(rows) > 1 else []
             )
@@ -138,14 +121,14 @@ def _read_notion(readers, ident):
     props = [p for p in (meta.get("properties") or {}).values() if isinstance(p, dict) and p.get("type") == "title"]
     out = {"lines": [], "tables": [], "children": []}
     _blocks(readers, ident, out)
-    return {"title": _plain(props[0].get("title")) if props else "", "edited": meta.get("last_edited_time"),
+    return {"title": reading.plain_text(props[0].get("title")) if props else "", "edited": meta.get("last_edited_time"),
             "text": "\n".join(out["lines"]), "tables": out["tables"], "children": out["children"]}  # fmt: skip
 
 
 def _read_drive(readers, ident):
     """A sheet's header is the first of its first 10 rows with two or more known column names. A tab without one gives its
     rows as text, so the file is still Evidence; that is not a failure."""
-    doc = readers.drive(ident)
+    doc = reading.drive_read(readers, ident)
     lines, tabs = [], {}
     for line in str(doc.get("text") or "").splitlines():
         if m := re.match(DRIVE_ROWS, line):
@@ -289,7 +272,9 @@ def _databases(readers, table):
         seen.add(kind)
         try:
             found = []
-            for page in load._pages(readers, ref.split(":", 1)[1]):
+            for page in reading.database_rows(
+                readers, ref.split(":", 1)[1], max_pages=100, require_cursor=True, limit_error="too many rows", strict=True
+            ):
                 cells = {n: load._prop(p) for n, p in page["properties"].items()}
                 day = str(page.get("last_edited_time") or readers.today())[:10]
                 if kind == "skills":

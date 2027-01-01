@@ -31,7 +31,7 @@ from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 
-from brain import graph, load, sources, states
+from brain import graph, load, reading, sources, states
 from brain.contract import FIELDS, OWNERS, WORKSPACES, Refused
 
 V7_WS = "Personal"  # V7's section file has no workspace column; what V8 does not own there is what V7 gives Personal
@@ -212,7 +212,7 @@ def _norm(ref):
 
 
 def _rich(body):
-    return "".join(x.get("plain_text", "") for x in (body or {}).get("rich_text", []))
+    return reading.plain_text((body or {}).get("rich_text", []))
 
 
 def _title(page):
@@ -429,21 +429,8 @@ def _meaning(host, text, query, until):
     return ask.vector
 
 
-# ---------------------------------------------------------------------------------------------- Notion reading
-def _pages(host, path, body=None):
-    """Every result of a Notion listing (GET with a cursor) or query (POST)."""
-    cursor = None
-    for _ in range(PAGES):
-        more = f"&start_cursor={cursor}" if cursor and body is None else ""
-        got = host.notion(path + more, None if body is None else {**body, **({"start_cursor": cursor} if cursor else {})})
-        yield from got.get("results", [])
-        if not got.get("has_more") or not got.get("next_cursor"):
-            return
-        cursor = got["next_cursor"]
-
-
 def _blocks(host, ident):
-    return _pages(host, f"blocks/{ident}/children?page_size=100")
+    return reading.children(host, ident, max_pages=PAGES, require_cursor=False, limit_error=None)
 
 
 def _manifest(block):
@@ -720,17 +707,10 @@ def _spaces(host, row, rules):
 
 def _tickets(host, project, every=False):
     """Every open ticket of a project and every one changed in 90 days, or simply `every` one, a page at a time."""
-    found, token = [], None
     recent = "" if every else " AND (statusCategory != Done OR updated >= -90d)"
     jql = f"project = {project}{recent} ORDER BY updated DESC"
-    for _ in range(PAGES):
-        params = {"jql": jql, "maxResults": 100, "fields": "summary,description,comment,status,duedate,updated"}
-        got = host.jira("/rest/api/3/search/jql", {**params, **({"nextPageToken": token} if token else {})})
-        found += got.get("issues", [])
-        token = got.get("nextPageToken")
-        if got.get("isLast", not token) or not token:
-            return found
-    raise ValueError("too many tickets")
+    params = {"jql": jql, "maxResults": 100, "fields": "summary,description,comment,status,duedate,updated"}
+    return reading.jira_search(host, params, max_pages=PAGES, require_cursor=False, limit_error="too many tickets")
 
 
 def _source(host, db, row, listed, parents, rules):
@@ -738,7 +718,7 @@ def _source(host, db, row, listed, parents, rules):
     if kind == "notion":
         return _tree(host, db, row, ident, listed, parents, 0)
     if kind == "drive":
-        got, ref = host.drive(ident), row["ref"]
+        got, ref = reading.drive_read(host, ident), row["ref"]
         if not _fresh(db, ref, got.get("edited", ""), ref, row["ws"]):
             _put(host, db, ref, row["ws"], ref, got.get("title", ""), got.get("edited", ""), _file_text(got.get("text", "")))
         return {ref}
@@ -747,7 +727,7 @@ def _source(host, db, row, listed, parents, rules):
         raise Refused("UNKNOWN_REF")
     spaces, held = _spaces(host, row, rules), set()
     if kind == "notiondb":  # a row whose workspace load.py does not give is left out
-        for p in _pages(host, f"data_sources/{ident}/query", {"page_size": 100}):
+        for p in reading.database_rows(host, ident, max_pages=PAGES, require_cursor=False, limit_error=None):
             ws = row["ws"] if spaces is None else spaces.get(p["id"].replace("-", ""))
             held |= _tree(host, db, row, p["id"], listed, parents, DEPTH, p, ws, False) if ws else set()
         return held
@@ -2021,7 +2001,7 @@ def _jira(host, key):
     kids, dated, children = [s["key"] for s in f.get("subtasks", [])], {}, []
     if kids:
         params = {"jql": f"key in ({','.join(kids)})", "maxResults": 100, "fields": "summary,status,duedate"}
-        dated = {i["key"]: i.get("fields", {}) for i in host.jira("/rest/api/3/search/jql", params).get("issues", [])}
+        dated = {i["key"]: i.get("fields", {}) for i in reading.jira_search(host, params, max_pages=1, limit_error=None)}
     if p := f.get("parent"):
         children.append({"ref": f"jira:{p['key']}", "title": p.get("fields", {}).get("summary", ""), "status": "parent"})
     for k in sorted(kids, key=lambda k: (not dated.get(k, {}).get("duedate"), dated.get(k, {}).get("duedate") or "", k)):
@@ -2147,10 +2127,8 @@ def _recent(host, allowed):
     try:
         params = {"jql": f"project in ({','.join(projects)}) AND updated >= -{RECENT}d ORDER BY updated DESC",
                   "maxResults": 100, "fields": "summary,status,duedate,statuscategorychangedate", "expand": "changelog"}  # fmt: skip
-        token = None
-        for _ in range(PAGES if projects else 0):
-            got = host.jira("/rest/api/3/search/jql", {**params, **({"nextPageToken": token} if token else {})})
-            for issue in got.get("issues", []):
+        for issues in reading.jira_pages(host, params, max_pages=PAGES if projects else 0, limit_error=None):
+            for issue in issues:
                 f, key = issue.get("fields", {}), issue["key"]
                 title, ref = f.get("summary", ""), f"jira:{key}"
                 done = str(f.get("statuscategorychangedate") or "")[:10]
@@ -2162,9 +2140,6 @@ def _recent(host, allowed):
                     when, x = max(moves, key=lambda m: m[0])
                     said = f"due date changed, {x.get('from') or 'none'} to {x.get('to') or 'none'}: {key} {{}}"
                     found.append((when[:10], ref, title, said))
-            token = got.get("nextPageToken")
-            if got.get("isLast", not token) or not token:
-                break
     except Exception:  # noqa: BLE001
         notes.append("Tickets could not be read.")
     lines, spaces, live, new = [], set(), {}, []  # new: rows for `judged`
@@ -2249,7 +2224,7 @@ def _original(host, caller, kind, ident, allowed, meta, known=""):
         return {"source": "notion", "title": _title(page), "edited": page.get("last_edited_time", ""), "text": text,
                 "children": children, "spaces": spaces, "whole": not any(map(_manifest, top))}  # fmt: skip
     if kind == "drive":
-        got = host.drive(ident)
+        got = reading.drive_read(host, ident)
         return {"source": "drive", "title": got.get("title", ""), "edited": got.get("edited", ""), "text": "" if meta else got.get("text", "")}
     if kind == "jira":
         return _jira(host, ident)

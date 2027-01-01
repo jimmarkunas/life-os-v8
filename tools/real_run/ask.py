@@ -1,10 +1,17 @@
-"""Ask numbered questions of one private, unswitched release folder. It does not know the expected words: lock.py judges, outside this process."""
+"""Ask numbered questions of one private, unswitched release folder. This process has no login, no network and no expected words: reader.py reads for
+it and counts, lock.py judges. What it writes is only what the release answered."""
 
+import email.message
+import io
 import json
 import os
 import re
+import socket
 import sys
 import time
+import urllib.error
+import urllib.request
+import urllib.response
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -17,6 +24,31 @@ def plain(name):
     if str(name).startswith(("memory:", "history:")):
         return str(name).split(":")[0] + ":"
     return name if name is None or re.fullmatch(r"[A-Za-z0-9_:/.-]{1,80}|[a-z ]{1,30}", str(name)) else "?"
+
+
+def through(path):
+    """urlopen, by way of reader.py."""
+    def urlopen(request, data=None, timeout=20, **_):
+        if isinstance(request, str):
+            request = urllib.request.Request(request, data)
+        body = request.data or b""
+        asked = {"method": request.get_method(), "url": request.full_url, "headers": dict(request.header_items()), "timeout": timeout, "size": len(body)}
+        with socket.socket(socket.AF_UNIX) as line:
+            line.settimeout(timeout + 5)
+            line.connect(path)
+            line.sendall(json.dumps(asked).encode() + b"\n" + body)
+            with line.makefile("rb") as reply:
+                said = json.loads(reply.readline() or b'{"code": 0, "headers": {}, "size": 0}')
+                got = reply.read(said["size"])
+        headers = email.message.Message()
+        for name, value in said["headers"].items():
+            headers[name] = value
+        if not said["code"]:
+            raise urllib.error.URLError("unreachable")
+        if said["code"] >= 400:
+            raise urllib.error.HTTPError(request.full_url, said["code"], "", headers, io.BytesIO(got))
+        return urllib.response.addinfourl(io.BytesIO(got), headers, request.full_url, said["code"])
+    return urlopen
 
 
 def one(call, q):
@@ -41,28 +73,15 @@ def ask(call, questions):
     return together + [one(call, q) for q in questions]
 
 
-def main(out):
+def main(line, questions, out):
+    urllib.request.urlopen = through(line)  # before the release is loaded: its clients take it as their default
     from lifeos.platform import brain_host
 
-    host, rows = brain_host.Host, {"graph": 0, "memories": 0}
-
-    def counted(name, source):
-        real = getattr(host, name)
-
-        def read(*args, **kwargs):
-            result = real(*args, **kwargs)
-            rows[source] += len(result) if isinstance(result, list) else 0
-            return result
-        setattr(host, name, read)
-
-    for name, source in (("aura", "graph"), ("memories", "memories"), ("memory", "memories")):
-        counted(name, source)
-    held = Path(os.environ["CREDENTIALS_DIRECTORY"])
-    environ = dict(os.environ) | {file.name.upper(): file.read_text().strip() for file in held.iterdir() if file.name != "questions"}
+    host = brain_host.Host
     own = host.scope
     host.scope = lambda self, caller: own(self, caller) - WITHHELD
     host.after_index = lambda self: None  # the quarterly goals job never runs here
-    brain_host.wire(environ)
+    brain_host.wire(dict(os.environ))
     state, deadline = brain_host.STATE, time.monotonic() + 400
     if state.get("server") is None or not state["warm"].wait(400):
         raise SystemExit("the brain did not start")
@@ -76,12 +95,12 @@ def main(out):
     if not scope or WITHHELD & set(scope):
         raise SystemExit("scope_wrong")
     print(json.dumps({"caller": CALLER, "workspaces": scope}))
-    answers = ask(lambda op, args: brain_host.run(op, args, state), json.loads((held / "questions").read_text()))
+    answers = ask(lambda op, args: brain_host.run(op, args, state), json.loads(Path(questions).read_text()))
     with open(os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
-        json.dump({"answers": answers, "rows": rows}, file, ensure_ascii=False)
+        json.dump(answers, file, ensure_ascii=False)
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(*sys.argv[1:4])
     sys.stdout.flush()
     os._exit(0)  # the index thread is left where it is; its copy is deleted by the outer run

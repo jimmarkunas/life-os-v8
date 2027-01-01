@@ -1914,7 +1914,7 @@ STAGES = {
             "Edge Gateway or the refresh and ask nobody to: the connector starts a routine release itself. Any other production release needs Jim's own "
             "yes. Put what happened on the ticket.",
     "release": "Release exactly commit {revision} (pull request {pr}, reviewed and merged) to {places}. Now: {live}. This is a routine release under "
-               "Jim's standing approval in AGENTS.md; use skills/buzz-release. Check its conditions yourself first. It covers no change of permissions, "
+               "Jim's standing approval in AGENTS.md; use skills/buzz-release, and switch only with its lock.py. Check its conditions yourself first. It covers no change of permissions, "
                "credentials, the Mac connector or V7, and no data load by hand. If a condition fails, another release is under way, or this commit is "
                "already live there, switch nothing. Put the way back on the ticket before you switch. This was planned from the revision named here in "
                "brackets: in the same command as each switch, and just before it, read again what runs there, and switch nothing if it is another one. Read the health back after it; if that is not good, "

@@ -6,30 +6,35 @@ set -euo pipefail
 umask 077
 code=$(realpath "$1"); questions=$(realpath "$2"); here=$(dirname "$(realpath "$0")")
 run=/run/d01-run
-live=/var/lib/lifeos-buzz-mcp/brain/text.sqlite
-allow='NEO4J_AURA_FREE_URI|NEO4J_AURA_FREE_USERNAME|NEO4J_AURA_FREE_PASSWORD|NOTION_READONLY_TOKEN|JIRA_BASE_URL|JIRA_EMAIL|JIRA_API_TOKEN|GOOGLE_READ_CLIENT_ID|GOOGLE_READ_CLIENT_SECRET|GOOGLE_READ_PERSONAL_GMAIL_REFRESH|GOOGLE_READ_BYTALOS_GMAIL_REFRESH|GOOGLE_READ_PERSONAL_DRIVE_REFRESH|GOOGLE_READ_BYTALOS_DRIVE_REFRESH|GOOGLE_RW_PERSONAL_REFRESH|GOOGLE_RW_BYTALOS_REFRESH|HONCHO_URL|HONCHO_MEMORY_TOKEN|BRAIN_SOURCES_PAGE|TZ'
+live=/var/lib/lifeos-buzz-mcp   # read only: the text index and the Notion sections file are copied
+allow='NEO4J_AURA_FREE_URI|NEO4J_AURA_FREE_USERNAME|NEO4J_AURA_FREE_PASSWORD|NOTION_READONLY_TOKEN|JIRA_BASE_URL|JIRA_EMAIL|JIRA_API_TOKEN|GOOGLE_READ_CLIENT_ID|GOOGLE_READ_CLIENT_SECRET|GOOGLE_READ_PERSONAL_DRIVE_REFRESH|GOOGLE_READ_BYTALOS_DRIVE_REFRESH|GOOGLE_RW_PERSONAL_REFRESH|GOOGLE_RW_BYTALOS_REFRESH|HONCHO_URL|HONCHO_MEMORY_TOKEN|BRAIN_SOURCES_PAGE|TZ'
 
 [ ! -e "$run" ] || { echo "refused: $run exists"; exit 1; }
 clean() {
   systemctl stop d01-run.service 2>/dev/null || true
+  systemctl stop d01-run-sweep.timer 2>/dev/null || true
   rm -rf "$run"
   if [ -e "$run" ]; then echo "COPY NOT DELETED: $run"; else echo "copy and answers deleted: $run is gone"; fi
 }
 trap clean EXIT
 trap 'exit 130' INT TERM HUP
+# if this script is killed outright, no trap runs: the sweep deletes the folder after the unit's own time limit
+systemd-run --unit=d01-run-sweep --on-active=900 --collect --quiet /bin/rm -rf "$run"
 
 install -d -m 0711 "$run"
 install -d -m 0700 -o buzz-mcp -g buzz-mcp "$run/state" "$run/state/brain" "$run/out"
 install -m 0644 "$here/ask.py" "$run/ask.py"
 grep -E "^($allow)=" /etc/lifeos-buzz-mcp/config.env > "$run/env" || true
-python3 -I - "$live" "$run/state/brain/text.sqlite" <<'EOF'
+for file in brain/text.sqlite notion-search.db; do
+  python3 -I - "$live/$file" "$run/state/$file" <<'EOF'
 import sqlite3, sys
 a = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
 b = sqlite3.connect(sys.argv[2])
 a.backup(b)
 b.close()
 EOF
-chown buzz-mcp:buzz-mcp "$run/state/brain/text.sqlite"
+  chown buzz-mcp:buzz-mcp "$run/state/$file"
+done
 
 credentials=()
 while IFS= read -r line; do

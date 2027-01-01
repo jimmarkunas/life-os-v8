@@ -64,6 +64,7 @@ def main(out):
     environ = dict(os.environ) | {f.name.upper(): f.read_text().strip() for f in held.iterdir() if f.name != "questions"}
     own = brain_host.Host.scope
     brain_host.Host.scope = lambda self, caller: own(self, caller) - WITHHELD
+    brain_host.Host.after_index = lambda self: None  # the goals job never runs here
     brain_host.wire(environ)
     state = brain_host.STATE
     if state.get("server") is None:

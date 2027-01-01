@@ -1,6 +1,7 @@
 """The real-data lock, on made-up release folders: what lets a switch through and what stops it."""
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -11,11 +12,12 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.request
 from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
-from brain import contract
+from brain import contract, made_up, server, sources
 
 HERE = Path(__file__).resolve().parents[1] / "tools" / "real_run"
 
@@ -178,12 +180,67 @@ class Place(unittest.TestCase):
             self.assertRegex(done.stderr, r"^refused: \S*/tools/real_run can be changed by others than root")
 
 
+class Ask(unittest.TestCase):
+    def test_the_brain_as_the_gateway_starts_it_answers_a_run(self):
+        """ask.main() on the real brain_host.wire, brain.server.wire and index over made-up texts: only the sources are not real."""
+        top = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        tools = [{"name": name, "summary": "", "parameters": {k: {"type": kind, "required": needed} for k, (kind, needed) in asked.items()}}
+                 for name, (_, asked) in contract.TOOLS.items()]
+        names = ("", ".platform", ".platform.clock", ".platform.gate", ".platform.graph", ".platform.notion", ".platform.notion.notion_adapter")
+        v7 = {f"lifeos{name}": mock.MagicMock() for name in names}
+        spec = importlib.util.spec_from_file_location("made_up_run_host", HERE.parents[1] / "gateway/files/lifeos/platform/brain_host.py")
+        gateway = v7["lifeos.platform"].brain_host = importlib.util.module_from_spec(spec)
+        self.enterContext(mock.patch.dict(sys.modules, v7))
+        with mock.patch.object(Path, "read_text", return_value=json.dumps({"operations": tools})):
+            spec.loader.exec_module(gateway)
+
+        goals = []
+
+        class Host(made_up.Host):
+            def __init__(self, environ, statements, refused):
+                super().__init__(str(top))
+
+            def scope(self, caller):
+                return frozenset({"Personal", "TGP"})
+
+            def after_index(self):
+                goals.append(1)
+
+        gateway.Host = Host
+        self.enterContext(mock.patch.dict(server.STATE, clear=True))
+
+        def stop():  # the index thread reads that state to its end
+            server.STATE["stop"].set()
+            for thread in threading.enumerate():
+                if thread.name == "brain-index":
+                    thread.join(20)
+        self.addCleanup(stop)
+        self.enterContext(mock.patch.object(sources, "SOURCES_MARK", hashlib.sha256(made_up.LIST.encode()).hexdigest()[:16]))
+        self.enterContext(mock.patch.object(urllib.request, "urlopen"))  # main() replaces it
+        asked = {"brain_map": {}, "brain_find": {"query": '{"kind": "Task"}'}, "brain_search": {"question": "the made-up kite is blue"},
+                 "brain_read": {"ref": f"drive:{made_up.OLD}"}, "wrong": {}}
+        (top / "q").write_text(json.dumps([{"id": tool, "tool": tool, "args": args} for tool, args in asked.items()]))
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            load("ask").main("no socket", top / "q", top / "a")
+        stop()
+        self.assertEqual(goals, [])
+        answers = json.loads((top / "a").read_text())
+        self.assertEqual([one["id"] for one in answers], [*asked] * 2)
+        for one in answers:
+            with self.subTest(one["id"]):
+                self.assertEqual(one["answer"].get("status"), None if one["id"] == "wrong" else "ok")
+        self.assertIn("Mend the made-up kite", json.dumps(answers[1]))
+        lines = [json.loads(line) for line in said.getvalue().splitlines()]
+        self.assertEqual(lines[:2], [{"index_pass": "ok"}, {"caller": "claude", "workspaces": ["Personal"]}])
+        self.assertEqual({line["status"] for line in lines[2:] if line["id"] == "wrong"}, {"NOT_ALLOWED"})
+
+
 class Reader(unittest.TestCase):
     """A run with a made-up release that wants to write and lies about its counts."""
     ENV = {name: f"real-{name}" for name in reader.GIVEN} | {"NEO4J_AURA_FREE_URI": "neo4j+s://abc.databases.neo4j.io", "JIRA_BASE_URL": "https://jira.example",
                                                             "HONCHO_URL": "http://127.0.0.1:8000"}
     RELEASE = """
-import json, os, threading, urllib.error, urllib.request
+import json, os, threading, types, urllib.error, urllib.request
 STATE = {}
 class Host:
     def scope(self, caller): return frozenset({"Personal", "TGP"})
@@ -194,8 +251,9 @@ def call(method, url, body=None, opener=urllib.request.urlopen):
     except urllib.error.HTTPError as error:
         return error.code
 def wire(environ):
-    STATE.update(server=1, host=Host(), warm=threading.Event(), index={"status": "ok"})
-    STATE["warm"].set()
+    server = types.SimpleNamespace(STATE={"warm": threading.Event(), "index": {"status": "ok"}})
+    STATE.update(server=server, host=Host())
+    server.STATE["warm"].set()
 def run(op, args, state):
     graph = "https://graph.databases.neo4j.io/db/graph/query/v2"
     got = call("POST", graph, {"statement": "MATCH (m:WsLoad) WHERE m.ns IN $ns RETURN m.ns AS ns, m.load AS load"})

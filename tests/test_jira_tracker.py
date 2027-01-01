@@ -27,8 +27,22 @@ class TrackerTests(unittest.TestCase):
         rows = build_rows([issue("LOS8-11"), issue("LOS8-3", "Done")])
         self.assertEqual(rows[0], list(HEADERS))
         self.assertEqual([row[0] for row in rows[1:]], ["LOS8-3", "LOS8-11"])
-        self.assertEqual(rows[1][1:], ["Done", "Owner", "", "jira:LOS8-3#comment/12"])
+        self.assertEqual(rows[1][1:], ["DONE", "Owner", "", "jira:LOS8-3#comment/12"])
         self.assertNotIn("private", repr(rows))
+
+    def test_status_is_always_one_of_the_standard_words_and_an_unknown_one_stops_the_run(self):
+        said = {"To Do": "PLANNED", "Backlog": "PLANNED", "Selected for Development": "READY", "In Progress": "IN PROGRESS",
+                "In Review": "IN REVIEW", "Done": "DONE", "your step": "YOUR STEP", "BLOCKED": "BLOCKED"}
+        for jira, word in said.items():
+            self.assertEqual(build_rows([issue("LOS8-3", jira)])[1][1], word, jira)
+        for unknown in ("Cancelled", "Won't Do", "Testing"):
+            with self.assertRaisesRegex(TrackerInputError, "unknown_jira_status"):
+                build_rows([issue("LOS8-3", unknown)])
+
+    def test_done_without_any_proof_comment_is_not_written_as_done(self):
+        row = issue("LOS8-3", "Done")
+        row["fields"]["comment"] = {"comments": []}
+        self.assertEqual(build_rows([row])[1][1], "VERIFYING")
 
     def test_dependencies_are_directional_and_stable(self):
         row = issue("LOS8-8")

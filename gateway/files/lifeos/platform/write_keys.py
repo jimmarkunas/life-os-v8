@@ -46,7 +46,7 @@ def look_task(module, op, args, state, client):
     """-> (what the target reads, before, after, why there is nothing to do, met(later reading) -> the write is in)."""
     given = {k: v for k, v in args.items() if k not in ("_client", "source")}
     guard = state.get("guard")
-    if guard is not None and client not in sys.modules["lifeos.platform.todoist_guard"].CLIENTS:
+    if guard is not None and module.LOGINS.get(client, client) not in sys.modules["lifeos.platform.todoist_guard"].CLIENTS:
         raise module.GovernedError("verb_not_allowed")
     if not state.get("writes_enabled"):
         raise module.GovernedError("writes_disabled")

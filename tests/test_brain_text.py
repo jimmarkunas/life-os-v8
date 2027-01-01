@@ -1,6 +1,7 @@
 """brain/text.py against a made-up host: scope first and last, whole sections, out and secret text never held, V8 owns
 what the list names, table rows by their properties, a workspace per ticket from load.py, sub-tasks."""
 
+import datetime
 import hashlib
 import json
 import os
@@ -13,7 +14,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
-from brain import load, server, text
+from brain import load, server, states, text
 from brain.contract import SOURCES_TITLE, Refused
 
 LIST, TABLE, GUIDE, OLD, KID, BELOW, DB, ROW, MAP = (str(n) * 32 for n in range(1, 10))
@@ -896,6 +897,30 @@ class Text(unittest.TestCase):
         self.host.embed = lambda value, query: seen.append((value, query)) or embed(value, query)
         text.brain_search(self.host, "pat", "kite plan this quarter")
         self.assertIn(("kite plan this quarter (Q1 2027)", True), seen)
+
+    def test_passages_kept_from_an_earlier_read_say_so(self):
+        self.host.list([[*r[:3], "load"] if r[0] == "jira:project KITE" else r for r in self.host.cells])
+        result = f"{self.host.folder}/{os.path.basename(states.RESULT)}"
+        self.host.memory = lambda caller, question: []
+
+        def said():
+            with mock.patch.object(states, "RESULT", result):
+                got = text.brain_search(self.host, "bea", "Pack the kite", limit=20)
+            self.assertIn("jira:KITE-3", [p["ref"] for p in got["passages"]])
+            return got["could_not_read"]
+
+        def index():
+            with mock.patch("brain.sources.SOURCES_MARK", MARK), mock.patch.object(load, "workspaces", rule, create=True):
+                text.index(self.host)
+
+        index()
+        self.assertEqual(said(), ["refresh state unknown for 1 source: jira:KITE"])  # the refresh has left no result
+        states.write({"source:jira:KITE": ("readable", None)}, self.host.folder)
+        self.assertEqual(said(), [])
+        self.host.jira = mock.Mock(side_effect=OSError("jira"))
+        index()  # the refresh is well, the index pass is not: the ticket text is the one held before
+        today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+        self.assertEqual(said(), [f"jira:KITE rows are stale: the last good load was {today}"])
 
     def test_one_search_over_ten_thousand_passages_stays_under_three_seconds(self):
         rand = random.Random(7)

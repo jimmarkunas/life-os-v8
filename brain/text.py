@@ -816,7 +816,8 @@ def index(host):
 
 def _keep_states(db, rows, blocked, lost, failed, broke):
     """How the read of each row of the list ended, for states.py: `failed` by row number, `broke` those whose read stopped,
-    `lost` the pages whose place in Notion is not known. Rows that the refresh loads have no state here."""
+    `lost` the pages whose place in Notion is not known. What brain_map shows of a row that the refresh loads is the refresh's
+    state; the one kept here says how this pass read its text, for _kept_from_before."""
     now, good = _now(), dict(db.execute("SELECT ref, good FROM row"))
     holds = {src for (src,) in db.execute("SELECT DISTINCT doc.src FROM doc JOIN passage ON passage.ref = doc.ref")}
     out = []
@@ -824,7 +825,7 @@ def _keep_states(db, rows, blocked, lost, failed, broke):
         ref = row["ref"]
         if row["use"] == "out":
             state = "excluded", "marked_out"
-        elif row["use"] != "text":
+        elif row["use"] not in ("text", "load"):
             state = None, None
         elif ref in lost:
             state = "unavailable", "place_unknown"
@@ -859,6 +860,29 @@ def failed_rows(host, caller, index):
 
 
 # ---------------------------------------------------------------------------------------------- brain_search
+def _kept_from_before(host, found):
+    """What to say of the sources of the shown passages, as graph.py says it of rows: one dated line for each whose text is
+    kept from an earlier read, and one line for all whose state is unknown. The index pass says how it read a source; of one
+    the refresh loads, the refresh's state counts too."""
+    refs = [p["ref"] for p in found if p["source"] != "memory"]
+    with _own(host) as db:
+        rows = db.execute(f"SELECT DISTINCT r.ref, r.use, r.state, r.at, r.good FROM doc d JOIN row r ON r.ref = d.src "
+                          f"WHERE d.ref IN ({','.join('?' * len(refs))})", refs).fetchall()  # fmt: skip
+    now, refreshed, stale = datetime.datetime.now(datetime.timezone.utc), states.held(), {}
+    for ref, use, state, at, good in rows:
+        name = load._label(ref)
+        if use == "load":
+            stale |= states.stale(refreshed, [name], now)
+        said = states._shown({"state": state, "at": at, "good": good}, now) if state else {"state": "readable"}
+        if said["state"] == "unknown":
+            stale[name] = None
+        elif said["state"] == "unavailable":
+            stale[name] = said["last_good_read"][:10] if good else None
+    unknown = [name for name, day in stale.items() if not day]
+    return [f"{name} rows are stale: the last good load was {day}" for name, day in sorted(stale.items()) if day] + (
+        [f"refresh state unknown for {states.named(unknown)}"] if unknown else [])
+
+
 def _v7(host, query, allowed, n):
     held = _held(host)
     with _v7db(host) as db:
@@ -1122,6 +1146,10 @@ def brain_search(host, caller, question, workspace=None, limit=None):
         failed.append("checked records")
     finally:
         _stage(host, None)
+    try:
+        failed.extend(_kept_from_before(host, found))
+    except Exception:  # noqa: BLE001
+        failed.append("source states")
     status = "partial" if failed else ("ok" if found else "empty")
     return {"status": status, "passages": found, "could_not_read": failed, "as_of": _now(), "beyond": beyond, "differ": _differ(found, every)}
 

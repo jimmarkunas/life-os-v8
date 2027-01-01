@@ -17,7 +17,7 @@ from brain.contract import AREA_V7
 
 SOURCE, MAX_BYTES = "linkedin:export", 8_000_000
 COLUMNS = ("first name", "last name", "company", "position", "connected on")
-_CLOSED = re.compile(r"https?:|www\.|\.com/|\bTGP\b", re.IGNORECASE)
+_CLOSED = re.compile(r"https?:|www\.|\.com/", re.IGNORECASE)
 
 
 def _file(readers, ident):

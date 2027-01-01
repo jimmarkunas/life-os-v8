@@ -83,6 +83,10 @@ DELIVERED = "LOS8-"  # tickets whose answered tasks go on by themselves; their p
 VERDICT = re.compile(r"\[verdict ([0-9]+) ([0-9a-f]{12}) (clean|problems|held|not live)\]")
 LINE = re.compile(r"(?:[-*] )?\[line ([0-9]+) (PASS|FAIL|NOT RUN)\] (\S.*)")  # the proof chat's word on one line of the ticket's Done when list, with its receipt
 NO_LIST = {"no_heading": "it has no heading Done when", "two_headings": "it has more than one heading Done when", "no_list": "no list stands under its heading Done when"}
+NOT_PROVEN = {  # the Edge Gateway's reasons (approval_event.py); any other answer, or none, is as unreadable
+    "no_event": "it names no signed approval message that can be found", "not_his_key": "its approval message is not signed with Jim's approval key",
+    "not_exact": "its approval message does not say exactly yes and the ticket", "other_ticket": "its approval message is about another ticket",
+    "withdrawn": "a later message of Jim's takes it back"}
 BUILT = re.compile(r"\[built ([0-9]+) ([0-9a-f]{12})[0-9a-f]*\]")
 CLOSED = re.compile(r"\[ticket ([A-Z][A-Z0-9]{1,9}-[0-9]{1,6}) ([A-Za-z][A-Za-z ]{1,30})\]")
 NEXT = re.compile(r"\[next (" + DELIVERED + r"[0-9]{1,6})\]")
@@ -1347,10 +1351,23 @@ def under(parent):
     return str(said.get("code")), ""
 
 
-def not_ready(key, agent, proving=False):
+def approved(key, seen, remarks):
+    """Why this record does not show a signed approval of Jim's, or "". While the server has no key of his to check with, that is only a remark."""
+    proof = seen.get("approval_verified")
+    proof = proof if isinstance(proof, dict) else {}
+    if proof.get("proven") is True:
+        return ""
+    if proof.get("reason") == "no_key_set":
+        remarks.append(f"the approval of {key} is not proven to be Jim's: no approval key is set yet")
+        return ""
+    return f"the approval of {key} is not proven to be Jim's: {NOT_PROVEN.get(str(proof.get('reason')), 'the Edge Gateway could not check it')}"
+
+
+def not_ready(key, agent, proving=False, remarks=None):
     """Why no work may start on this ticket now, or "". Released, nothing open that blocks it, and through the Edge Gateway's own ticket check,
     which looks for a line with Jim's quoted approval. All read again before every automatic stage, the first one too: a line that was taken out does
-    not count. Nothing here proves that Jim wrote the line, or that the ticket's text is still the one he approved: agents write Jira with his account."""
+    not count. The line itself proves nothing: agents write Jira with his account. So a ticket that has not begun (`remarks`, a list for what its starter
+    should say) also needs his signed approval; one that runs is not stopped for it. That the text is still the one he approved is not proven."""
     if not key.startswith(DELIVERED):
         return f"{key} is not a {DELIVERED[:-1]} ticket"
     seen, why = ticket_now(key)
@@ -1379,7 +1396,7 @@ def not_ready(key, agent, proving=False):
     code, why = under(key)
     if code != "ticket_one_owner":
         return f"nothing shows that the approval of {key} was looked at ({why or code})"
-    return ""
+    return "" if remarks is None else approved(key, seen, remarks)
 
 
 def running(pr, revision):
@@ -1663,13 +1680,14 @@ def finish(task, flow):
         done = started["state"] == "answered" or is_open(started)
         return settle(task, f"finished: {name} with {started['name'].upper()}" if done else f"stopped: {started['name'].upper()} did not finish {name}",
                       waits=done and started["state"] != "answered", then=name, tell="" if done else "stage")
-    if why := not_ready(key, flow["builder"]):
+    remarks = []
+    if why := not_ready(key, flow["builder"], remarks=remarks):
         return hold(task, f"{ticket} is Done; the next one did not start: {why}")
     why = f"{flow['builder'].upper()}'s chat is closed"
     for who in writer(flow):
         why, code = send(who, name, key, PREFACE + f"{ticket} is Done in Jira. Do {key} next, as its text and its approval say.")
         if not code:
-            return settle(task, f"finished: {name} with {who.upper()}", waits=True, then=name)
+            return settle(task, "; ".join([f"finished: {name} with {who.upper()}", *remarks]), waits=True, then=name)
     return settle(task, f"waiting: {why}", waits=True)
 
 

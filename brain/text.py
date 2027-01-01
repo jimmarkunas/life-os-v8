@@ -1235,22 +1235,30 @@ def _places(every, history, records, asked, n):
 
 def _turns(own, rest, n, asked=()):
     """His listed documents and everything else in turn, the closer of each two first. By score alone, the far larger body
-    of other pages (job postings, plans) reads like a question and pushes his documents out of the answer. Each document
-    has one place before any has a second, and the best memory is among the first `n` when it is as near as one of them."""
+    of other pages (job postings, plans) reads like a question and pushes his documents out of the answer. A listed document
+    that is clearly further than the first `n` has no turn, the nearest one excepted: it would only push out a page that
+    answers. Each document has one place before any has a second, and the best memory is among the first `n` when it is about
+    as near as one of them."""
     near = lambda p: (p.get("basis") == "superseded", -p["score"], not p.get("owner_current", False))
     records = [p for p in [*own, *rest] if p.get("owner_current")]
     own, rest = (sorted((p for p in lane if not p.get("owner_current")), key=near) for lane in (own, rest))
-    every = [p for pair in itertools.zip_longest(own, rest) for p in sorted((x for x in pair if x), key=near)]
+    document = lambda p: id(p) if p["source"] == "memory" else p["ref"]
+    nearest = {}
+    for p in (p for p in [*own, *rest] if p.get("basis") != "superseded"):
+        nearest[document(p)] = max(p["score"], nearest.get(document(p), p["score"]))
+    least = min(heapq.nlargest(n, nearest.values())) - NEAR if len(nearest) >= n else 0
+    far = [p for p in own[1:] if p.get("basis") != "superseded" and p["score"] < least]
+    own = [p for p in own if not any(p is x for x in far)]
+    every = [p for pair in itertools.zip_longest(own, rest) for p in sorted((x for x in pair if x), key=near)] + far
     history = [p for p in every if p.get("basis") == "superseded"]  # takes no document's place and no memory's
     seen, first, further = set(), [], []
     for p in (p for p in every if p.get("basis") != "superseded"):
-        document = id(p) if p["source"] == "memory" else p["ref"]
-        (further if document in seen else first).append(p)
-        seen.add(document)
+        (further if document(p) in seen else first).append(p)
+        seen.add(document(p))
     every = _places(_newer_first(first + further), history, records, set(asked), n)
     shown = every[:n]
     best = max((p for p in every if p["source"] == "memory"), key=lambda p: p["score"], default=None)
-    if best and len(shown) > 1 and best not in shown and best["score"] >= min(p["score"] for p in shown):
+    if best and len(shown) > 1 and best not in shown and best["score"] >= min(p["score"] for p in shown) - NEAR:
         every.remove(best)
         if every[n - 1].get("owner_current") and best.get("older_than", {}).get("ref") == every[n - 1]["ref"]:
             every.insert(n - 2, every.pop(n - 1))

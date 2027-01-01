@@ -978,11 +978,15 @@ class Text(unittest.TestCase):
             ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 | due: 2027-05-25", "memory", "superseded"),
             ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "Done"}, "SYN-7 is In Progress", "memory", "superseded"),
             ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 | due: 2027-05-25", "notion", "superseded"),
-            # Twelve look-alikes: none can mark the held record as superseded.
+            # Sixteen look-alikes: none can mark the held record as superseded.
             ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-70 due May 25, 2027", "notion", "clean"),
             ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 starts 2027-05-25", "notion", "clean"),
             ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 created May 25, 2027", "notion", "clean"),
             ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 moved May 25, 2027", "notion", "clean"),
+            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 was finished on June 3, 2027", "notion", "clean"),
+            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 shipped June 3, 2027", "notion", "clean"),
+            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "When SYN-7 is done we celebrate", "notion", "clean"),
+            ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 should be done next week", "notion", "clean"),
             ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "Done"}, "SYN-7 is not Done", "notion", "clean"),
             ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 is possibly finished", "notion", "clean"),
             ("Task", "SYN-7", "Kite trip", {"due": "2027-11-08", "status": "In Progress"}, "SYN-7 due May 25", "notion", "clean"),

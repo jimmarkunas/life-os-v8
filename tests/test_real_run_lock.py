@@ -36,7 +36,7 @@ class Lock(unittest.TestCase):
     def release(self, place, name, **changed):
         folder = self.top / place / "releases" / name
         for path, text in {"vendor/brain/text.py": "A = 1", "lifeos/platform/brain_host.py": "def f():\n    from lifeos.platform import reader",
-                           "lifeos/platform/reader.py": "B = 1", "lifeos/buzz/mail.py": "C = 1", **changed}.items():
+                           "lifeos/__init__.py": "", "lifeos/platform/reader.py": "B = 1", "lifeos/buzz/mail.py": "C = 1", **changed}.items():
             (folder / path).parent.mkdir(parents=True, exist_ok=True)
             (folder / path).write_text(text)
         return folder
@@ -60,7 +60,7 @@ class Lock(unittest.TestCase):
 
     def test_only_a_change_of_what_the_brain_uses_needs_a_run(self):
         self.switch(self.release("gateway", "mail", **{"lifeos/buzz/mail.py": "C = 2"}))
-        for name, path in (("brain", "vendor/brain/text.py"), ("reader", "lifeos/platform/reader.py")):
+        for name, path in (("brain", "vendor/brain/text.py"), ("package", "lifeos/__init__.py"), ("reader", "lifeos/platform/reader.py")):
             self.refused("no run on real data", self.switch, self.release("gateway", name, **{path: "X = 2"}))
 
     def test_a_good_last_run_of_exactly_this_folder_opens_it_and_the_way_back_stays_open(self):

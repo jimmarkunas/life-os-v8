@@ -71,6 +71,7 @@ def used(folder, sums):
         seen.add(name)
         if not name.endswith(".py"):
             continue
+        todo += [f"{folder_of}/__init__.py" for folder_of in Path(name).parents]  # Python runs these first
         texts.append((Path(folder) / name).read_text(encoding="utf-8"))
         for node in ast.walk(ast.parse(texts[-1])):
             stem = f"{node.module or ''}." if isinstance(node, ast.ImportFrom) else ""

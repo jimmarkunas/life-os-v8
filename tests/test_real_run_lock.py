@@ -72,9 +72,9 @@ class Lock(unittest.TestCase):
             (folder / path).write_text(text)
         return folder
 
-    def real_run(self, folder, text="blue", graph=5, ids=range(8), ends=True, **answer):
+    def real_run(self, folder, text="blue", graph=5, ids=range(8), ends=True, aside=False, **answer):
         with contextlib.redirect_stdout(io.StringIO()):
-            lock.prepare(self.run, folder)
+            lock.prepare(self.run, folder, aside)
             self.assertNotIn("blue", (self.run / "asked.json").read_text())
             (self.run / "seen" / "rows.json").write_text(json.dumps({"graph": graph, "memories": 2, "not_a_read": 0}))
             (self.run / "out" / "answers.json").write_text(json.dumps([
@@ -167,7 +167,7 @@ class Lock(unittest.TestCase):
         (self.home / "runs.jsonl").write_text((self.home / "runs.jsonl").read_text().replace('"by": "lifeos-real-run.service"', '"by": "a chat"'))
         self.refused("the server itself did not start", self.switch, new)
 
-    def test_the_server_runs_every_staged_folder_oldest_first_and_again_after_a_fail_or_an_old_pass(self):
+    def test_the_server_runs_only_the_newest_staged_release_and_again_after_a_fail_or_an_old_pass(self):
         def waits():
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 lock.staged()
@@ -178,22 +178,43 @@ class Lock(unittest.TestCase):
             return self.release("gateway", letter * 40, **{"vendor/brain/text.py": f"A = '{letter}'"})
         self.assertEqual(waits(), "")  # no release of a commit is there
         first, second = staged("a"), staged("b")
-        self.assertEqual(waits(), "a")
+        self.assertEqual(waits(), "b")
         with mock.patch.object(lock, "UNTIL", lock.date(2000, 1, 1)):  # Jim's yes has an end
             self.assertEqual(waits(), "")
-        self.real_run(first, text="grey")
-        self.assertEqual(waits(), "a")  # a FAIL is tried once more
-        self.real_run(first, text="grey")
-        self.assertEqual(waits(), "b")  # and not forever; the other folder is not forgotten
-        self.real_run(second)
-        self.assertEqual(waits(), "")
+        self.real_run(second, text="grey")
+        self.assertEqual(waits(), "b")  # a FAIL is tried once more
+        self.real_run(second, text="grey")
+        self.assertEqual(waits(), "")  # and not forever; the older folder takes no run in its place
         with mock.patch.object(lock, "now_utc", lambda later=lock.now_utc() + timedelta(hours=25): later):
-            self.assertEqual(waits(), "a")  # a day later the FAIL and the PASS count no more
-            self.real_run(first)
-            self.assertEqual(waits(), "b")
+            self.assertEqual(waits(), "b")  # a day later the FAIL counts no more
+            self.real_run(second)
+            self.assertEqual(waits(), "")
+        self.assertEqual(staged("c").name[:1], waits())  # a newer one is the candidate
         self.links["gateway"].unlink()
-        self.links["gateway"].symlink_to(Path("releases") / second.name)
+        self.links["gateway"].symlink_to(Path("releases") / ("c" * 40))
         self.assertEqual(waits(), "")  # what was staged before the live one is left alone
+        self.assertTrue(first.exists())
+
+    def test_a_failed_run_says_why_in_numbers_and_fixed_words_only(self):
+        new = self.release("gateway", "new", **{"vendor/brain/text.py": "A = 2"})
+        self.real_run(new, text="red secret", status="partial", rows=[], could_not_read=["memory", "jira:SECRET-1", "a secret note"])
+        found = lock.history()[-1]["why"][0]
+        self.assertEqual(sorted(found), ["alone", "at once"])
+        self.assertEqual(found["alone"], {"why": ["page", "words"], "status": "partial", "rows": 0, "page_missing": True, "words_missing": 1,
+                                          "forbidden_found": False, "unread": ["a jira ref", "memory", "other"]})
+        self.real_run(new, error="a secret sentence", status="secret words here")
+        self.assertEqual((lock.history()[-1]["why"][0]["at once"]["error"], lock.history()[-1]["why"][0]["at once"]["status"]), ("other", "other"))
+        self.assertNotRegex((self.home / "runs.jsonl").read_text(), "secret|SECRET|blue")
+
+    def test_a_run_of_the_live_folder_is_for_comparison_and_gives_no_verdict(self):
+        new = self.release("gateway", "new", **{"vendor/brain/text.py": "A = 2"})
+        self.real_run(new)
+        kept = (self.home / "runs.jsonl").read_text(), lock.VERDICTS.read_text()
+        self.real_run(self.old, text="grey", aside=True)
+        self.assertEqual(((self.home / "runs.jsonl").read_text(), lock.VERDICTS.read_text()), kept)
+        lines = [json.loads(line) for line in (self.home / "compare.jsonl").read_text().splitlines()]
+        self.assertEqual(lines[-1]["results"], ["FAIL"] * 8)
+        self.switch(new)
 
     def test_a_run_refuses_a_bad_set(self):
         for wrong, why in (({"page": "notion:b"}, "TGP"), ({"page": "notion:v7tgp"}, "TGP"), ({"page": "notion:c"}, "not in the index"), ({"expect": []}, "expected word"),
@@ -293,7 +314,7 @@ class Place(unittest.TestCase):
     def test_a_copy_that_others_than_root_can_change_is_no_lock(self):
         done = subprocess.run([sys.executable, "-I", "-B", HERE / "feature.py", "record", "x", "x"], capture_output=True, text=True, timeout=20)
         self.assertRegex(done.stderr, r"^refused: \S*/tools/real_run can be changed by others than root")
-        for job, rest in (("switch", 2), ("back", 2), ("confirm", 1), ("record", 2), ("prepare", 2)):
+        for job, rest in (("switch", 2), ("back", 2), ("confirm", 1), ("record", 2), ("prepare", 2), ("compare", 2)):
             done = subprocess.run([sys.executable, "-I", "-B", HERE / "lock.py", job, *["x"] * rest], capture_output=True, text=True, timeout=20)
             self.assertRegex(done.stderr, r"^refused: \S*/tools/real_run can be changed by others than root")
 

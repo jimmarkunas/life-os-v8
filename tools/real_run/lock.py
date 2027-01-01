@@ -1,7 +1,7 @@
 """The real-data lock: the one step on Oracle that switches the gateway or the refresh to another release folder. Run as root.
 
   lock.py check <folder that runs> <new folder> [gateway|refresh]   # only says what `switch` would decide
-  lock.py staged   # the oldest release folder that waits for a run, or nothing; run.sh asks it inside UNIT until none is left
+  lock.py staged   # the newest staged release folder, when it waits for a run, or nothing; run.sh asks it inside UNIT until it answers nothing
   lock.py verdict <folder>   # PASS, FAIL or NONE: what VERDICTS says of exactly this folder; anyone may ask, it changes nothing
   lock.py switch gateway|refresh <new folder>   # the whole step: decide, arm the way back, switch, restart, look at the health, undo when it is bad
   lock.py confirm <new folder>                  # the last step of a gateway release: still healthy, Hermes too, so the armed way back is called off
@@ -11,8 +11,10 @@ It compares two folders, never commits. When no file of brain/, and no file that
 last run of run.sh on the new folder must have passed within FRESH, and the history here must say so. For the refresh, which no run starts, the run
 of the gateway folder with the same brain counts; another changed file that its brain uses is refused. The folder that ran before is always let back.
 
-HOME belongs to root alone: questions.json is the agreed private set, runs.jsonl every run ever started and how it ended (only added to), before-*.json
-the way back. A question is {"id", "tool", "args", "expect": [words], "forbid": [words], "page": ref}; the page is where its answer stands, the answer
+HOME belongs to root alone: questions.json is the agreed private set, runs.jsonl every run ever started and how it ended (only added to), compare.jsonl
+the same for runs of the live folder, which nothing reads to decide, before-*.json
+the way back. Each end line says for every question and phase, in numbers and fixed words, why it failed.
+A question is {"id", "tool", "args", "expect": [words], "forbid": [words], "page": ref}; the page is where its answer stands, the answer
 must name it, and a TGP page is refused.
 VERDICTS is all of that which others may read: folder fingerprint, PASS or FAIL, and when the run ended. Only the lock writes it.
 A run is started by the server alone: UNIT, which a folder put into releases/ starts. It takes no name from anyone, and only a run inside it is
@@ -370,11 +372,12 @@ def in_unit():
 
 
 def staged():
-    """Print the oldest release folder that waits for a run: staged since the live one was, without a PASS that still counts, and with fewer than TRIES
-    runs begun on it within FRESH. Nothing else is printed, so nothing starts."""
+    """Print the newest release folder staged since the live one was, the current candidate, when it waits for a run: without a PASS that still counts,
+    and with fewer than TRIES runs begun on it within FRESH. Older folders get no run. Nothing else is printed, so nothing starts."""
     live = LINKS["gateway"].resolve()
     found = [path for path in live.parent.iterdir() if re.fullmatch(r"[0-9a-f]{40}", path.name) and path.is_dir() and not path.is_symlink()]
-    waiting = sorted((path for path in found if path != live and path.stat().st_ctime_ns >= live.stat().st_ctime_ns), key=lambda path: path.stat().st_ctime_ns)
+    waiting = sorted((path for path in found if path != live and path.stat().st_ctime_ns >= live.stat().st_ctime_ns), key=lambda path: path.stat().st_ctime_ns,
+                     reverse=True)
     if not waiting or now_utc().date() > UNTIL:  # the move into releases/ sets that time, so the releases before the live one are left alone
         return
     past, agreed = history(), hashlib.sha256(roots(HOME / "questions.json").read_bytes()).hexdigest()
@@ -387,10 +390,10 @@ def staged():
         recent = sum(now_utc() - datetime.fromisoformat(one["began"]) <= FRESH for one in runs)
         if recent < TRIES and (not runs or unproven(runs[-1], agreed)):
             print(path)
-            return
+        return  # the newest release alone: an older one never takes a run
 
 
-def prepare(run, code):
+def prepare(run, code, aside=False):
     """Before a run: look at the set and the index copy, give the run its questions without the answers, and write down that it began."""
     if not in_unit():
         refuse(f"only {UNIT} starts a run; put the release folder into releases/")
@@ -401,23 +404,87 @@ def prepare(run, code):
     began = now_utc().isoformat()
     record = {"run": f"{began} {os.getpid()}", "began": began, "folder": whole(sums), "brain": whole(brain(sums)), "lock": own(), "index": rows,
               "set": hashlib.sha256(text).hexdigest(), "count": len(asked), "by": UNIT}
-    tell(record["folder"], None)  # a run that began takes the place of the one before it
-    add(record)
+    if aside:  # run.sh asks so for the live folder: for comparison only, so no verdict and no history that a switch reads
+        record["aside"] = True
+        add(record, roots(HOME) / "compare.jsonl")
+    else:
+        tell(record["folder"], None)  # a run that began takes the place of the one before it
+        add(record)
     keep(f"{run}/record.json", record)
     keep(f"{run}/asked.json", [{key: q[key] for key in ("id", "tool", "args")} for q in asked])
 
 
-def right(question, one):
-    """A real answer, `ok` or `partial`, that names its source, holds every expected word and no forbidden one."""
+# What a run may say of a failed answer: numbers and these words. The release that answered wrote it, so nothing of its own text is kept.
+UNREAD = ("embedding", "memory", "v8 index", "notion sections", "v8 records", "checked records", "source states")
+MARKS = {"are stale": "stale rows", "refresh state unknown": "refresh state", "rows of the source list": "source list", "the last index pass": "index pass",
+         "a part of the graph": "graph", "the evidence of this answer": "evidence"}
+REFS = ("jira", "notion", "drive", "gmail", "calendar", "granola", "github", "memory", "history")
+
+
+def faults(question, one):
+    """Why this is no right answer: none for a real one, `ok` or `partial`, that names its source, holds every expected word and no forbidden one."""
+    if not isinstance(one, dict):
+        return ["no answer"]
     text = json.dumps(one, ensure_ascii=False).casefold()
-    return (isinstance(one, dict) and one.get("status") in ("ok", "partial") and "error" not in one and names(one, question["page"])
-            and all(w.casefold() in text for w in question["expect"]) and not any(w.casefold() in text for w in question.get("forbid", [])))
+    found = {"error": "error" in one, "status": one.get("status") not in ("ok", "partial"), "page": not names(one, question["page"]),
+             "words": any(w.casefold() not in text for w in question["expect"]), "forbidden": any(w.casefold() in text for w in question.get("forbid", []))}
+    return [why for why, yes in found.items() if yes]
+
+
+def right(question, one):
+    return not faults(question, one)
 
 
 def passed(question, answers):
     """Asked at once with the others and alone: right each time."""
     given = [one["answer"] for one in answers if one["id"] == question["id"]]
     return len(given) == 2 and all(right(question, one) for one in given)
+
+
+def token(value):
+    """A status or the name of an error, never a text."""
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z]{1,24}(_[A-Za-z]{1,16}){0,3}", value) else "other"
+
+
+def unread(name):
+    name = str(name)
+    scheme, colon, _ = name.partition(":")
+    marked = [word for mark, word in MARKS.items() if mark in name]
+    return name if name in UNREAD else marked[0] if marked else f"a {scheme} ref" if colon and scheme in REFS else "other"
+
+
+def diagnosis(question, given):
+    """What one phase of one question got, or None when it was not answered."""
+    if given is None:
+        return {"why": ["no answer"]}
+    one = given["answer"]
+    found = {"why": faults(question, one)}
+    if isinstance(given.get("seconds"), (int, float)):
+        found["seconds"] = round(float(given["seconds"]), 2)
+    if not isinstance(one, dict):
+        return found
+    if one.get("status") is not None:
+        found["status"] = token(one["status"])
+    if "error" in one:
+        found["error"] = token(one["error"])
+        found["reason"] = token(given.get("status"))
+    if isinstance(rows := one.get("rows", one.get("passages")), list):
+        found["rows"] = len(rows)
+    text = json.dumps(one, ensure_ascii=False).casefold()
+    found["page_missing"] = not names(one, question["page"])
+    found["words_missing"] = sum(w.casefold() not in text for w in question["expect"])
+    found["forbidden_found"] = "forbidden" in found["why"]
+    check = one.get("check")
+    lost = one.get("could_not_read") or (check.get("could_not_read") if isinstance(check, dict) else None) or []
+    lost = lost.get("first", []) if isinstance(lost, dict) else lost
+    found["unread"] = sorted({unread(name) for name in lost}) if isinstance(lost, list) else ["other"]
+    return found
+
+
+def phases(question, answers):
+    """-> the first answer, asked at once with the others, and the second, asked alone."""
+    given = [one for one in answers if one["id"] == question["id"]]
+    return {phase: diagnosis(question, given[n] if n < len(given) else None) for n, phase in enumerate(("at once", "alone"))}
 
 
 def record(run, code):
@@ -430,16 +497,26 @@ def record(run, code):
     text = roots(HOME / "questions.json").read_bytes()
     if kept["set"] != hashlib.sha256(text).hexdigest() or kept["folder"] != whole(files(code)):
         refuse("the questions or the folder changed during the run")
-    end = {"run": kept["run"], "results": ["PASS" if passed(q, answers) else "FAIL" for q in json.loads(text)],
+    asked = json.loads(text)
+    end = {"run": kept["run"], "results": ["PASS" if passed(q, answers) else "FAIL" for q in asked], "why": [phases(q, answers) for q in asked],
            "rows": {"index": kept["index"], **{name: seen[name] for name in ("graph", "memories")}}, "not_a_read": seen["not_a_read"],
            "ended": now_utc().isoformat()}
-    add(end)
-    why = unproven(kept | end, kept["set"])
-    tell(kept["folder"], {"result": "FAIL" if why else "PASS", "ended": end["ended"]})
-    print(json.dumps({key: end[key] for key in ("results", "rows", "not_a_read")} | {"proves": why or "yes"}))
+    aside = kept.get("aside")
+    add(end, roots(HOME) / "compare.jsonl" if aside else None)
+    for n, said in enumerate(end["why"], 1):
+        for phase, found in said.items():
+            print(json.dumps({"question": n, "phase": phase} | found))
+    if aside:
+        proves = "nothing: the live folder, for comparison only"
+    else:
+        why = unproven(kept | end, kept["set"])
+        tell(kept["folder"], {"result": "FAIL" if why else "PASS", "ended": end["ended"]})
+        proves = why or "yes"
+    print(json.dumps({key: end[key] for key in ("results", "rows", "not_a_read")} | {"proves": proves}))
 
 
-JOBS = {"switch": (switch, 2), "back": (back, 2), "confirm": (confirm, 1), "record": (record, 2), "prepare": (prepare, 2)}
+JOBS = {"switch": (switch, 2), "back": (back, 2), "confirm": (confirm, 1), "record": (record, 2), "prepare": (prepare, 2),
+        "compare": (lambda run, code: prepare(run, code, aside=True), 2)}
 if __name__ == "__main__":
     job, rest = (sys.argv[1:2] or [""])[0], sys.argv[2:]
     if job == "check" and len(rest) in (2, 3):

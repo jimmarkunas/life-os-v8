@@ -44,6 +44,7 @@ RECENT, PROVED = 7, 40  # days that brain_read "recent" covers; entries it reads
 # one model call; memory vectors held; passages read into one _Pile; passages held of each of the two indexes, about 1 KB each: 120 MB at most for both
 TURN, END, CALL, VECTORS, PART, ROWS = 8.0, 11.0, 4.0, 1000, 5000, 60000
 TOGETHER = 10  # memories that warm() asks for at once
+QUESTION_BATCH = 0.05  # give simultaneous callers one short turn to join the same embedding request
 SETTLED = 120  # seconds after its last edit from which a page's edit time, which Notion gives by the minute, tells every later edit
 # the questions that wait for the model; hash of a memory's text -> its vector
 _MODEL, _BUSY, _ASKING, _VECTORS = threading.Condition(), [False], [], OrderedDict()
@@ -342,7 +343,7 @@ class _Ask:
 
     def __init__(self, text, query):
         self.text, self.key = text, None if query else hashlib.sha256(text.encode()).digest()
-        self.began, self.done, self.vector, self.error = None, False, None, None
+        self.began, self.done, self.vector, self.error, self.batch_ready = None, False, None, None, False
 
 
 def _call(host, batch):
@@ -388,6 +389,10 @@ def _meanings(host, texts, query, until):
                 if not left or rest <= 0:
                     return asks
                 mine = [a for a in left if not a.began]
+                if query and len(mine) == 1 and not mine[0].batch_ready:
+                    mine[0].batch_ready = True
+                    _MODEL.wait(min(QUESTION_BATCH, rest))
+                    continue
                 if not mine or _BUSY[0] or not query and any(a.key is None for a in _ASKING):
                     _MODEL.wait(rest)
                     continue
@@ -930,6 +935,67 @@ def _v8(host, query, allowed, n, records):
     return found
 
 
+def _v7_words(host, question, allowed, n, until):
+    """The held V7 passages whose indexed words match when the model cannot return a question vector."""
+    terms = _word_terms(question)
+    if not terms:
+        return []
+    match = " OR ".join('"' + word.replace('"', '""') + '"' for word in terms)
+    held = _held(host)
+    with _v7db(host) as db:
+        db.set_progress_handler(lambda: 1 if time.monotonic() >= until else 0, 1000)
+        parents, _, marked = _v7_rows(host, db)
+        tgp_rows = db.execute("SELECT DISTINCT p.page FROM words w JOIN passage p ON p.id = w.rowid WHERE words MATCH 'tgp'").fetchall()
+        tgp = {row[0] for row in tgp_rows}
+        keep = lambda page: ("TGP" if page in tgp else V7_WS) in allowed and not _is_list(page) and _owner(parents, marked, page, held)[0] == "v7"
+        rows = db.execute("SELECT p.id, p.page, w.title, w.heading, w.text FROM words w JOIN passage p ON p.id = w.rowid WHERE words MATCH ? LIMIT ?", (match, ROWS)).fetchall()
+        found, seen = [], set()
+        for ident, page, title, heading, body in rows:
+            if (page, heading) in seen or not keep(page):
+                continue
+            seen.add((page, heading))
+            pieces = db.execute("SELECT p.id, w.text FROM passage p JOIN words w ON w.rowid = p.id WHERE p.page = ? AND w.heading = ? ORDER BY p.id", (page, heading)).fetchall()
+            at = next(k for k, (i, _) in enumerate(pieces) if i == ident)
+            edited = (db.execute("SELECT edited FROM page WHERE id = ?", (page,)).fetchone() or ("",))[0]
+            score = _word_score(body, terms) / len(terms)
+            if score:
+                found.append(_passage(f"notion:{page}", "notion", "TGP" if page in tgp else V7_WS, title, heading,
+                                      _window([text for _, text in pieces], at), edited, score))
+        db.set_progress_handler(None, 0)
+        return sorted(found, key=lambda p: -p["score"])[:n]
+
+
+def _v8_words(host, question, allowed, n, records, until):
+    """The held V8 passages whose words match, under the same deadline as the normal search."""
+    terms = _word_terms(question)
+    if not terms:
+        return []
+    clauses = " OR ".join("instr(lower(text), ?) > 0" for _ in terms)
+    with _state(host) as (db, stamp, fresh):
+        db.set_progress_handler(lambda: 1 if time.monotonic() >= until else 0, 1000)
+        try:
+            shut = _held_in(db, stamp, fresh).shut
+            rows = db.execute(f"SELECT id, ref, ws, title, heading, edited, section, part, text, "
+                              f"ref IN (SELECT ref FROM doc WHERE src LIKE 'jira:%' OR src LIKE 'notiondb:%') "
+                              f"FROM passage WHERE {clauses} LIMIT ?", (*terms, ROWS)).fetchall()
+            best, seen = {}, set()
+            for ident, ref, ws, title, heading, edited, section, part, body, is_record in rows:
+                if ws not in allowed or bool(is_record) != records or ref in shut or _is_list(ref.partition(":")[2]):
+                    continue
+                key = (ref, section)
+                if key in seen:
+                    continue
+                seen.add(key)
+                pieces = db.execute("SELECT part, text FROM passage WHERE ref = ? AND section = ? ORDER BY part", (ref, section)).fetchall()
+                at = next(k for k, (p, _) in enumerate(pieces) if p == part)
+                score = _word_score(body, terms) / len(terms)
+                if score:
+                    best[key] = _passage(ref, ref.partition(":")[0], ws, title, heading, _window([t for _, t in pieces], at), edited, score)
+            return sorted(best.values(), key=lambda p: -p["score"])[:n]
+        finally:
+            db.set_progress_handler(None, 0)
+
+
 def _by(until, read):
     """read(), or TimeoutError at `until`; a read that was given up ends by its client's own limit."""
     box = []
@@ -950,11 +1016,35 @@ def _by(until, read):
     return box[0][0]
 
 
+_WORD_SKIP = frozenset(("a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does", "for", "from", "how",
+                       "i", "in", "is", "it", "me", "my", "of", "on", "or", "our", "the", "this", "to", "was", "what",
+                       "when", "where", "which", "who", "why", "with", "you", "your"))
+
+
+def _word_terms(question):
+    words = list(dict.fromkeys(re.findall(r"[a-z0-9]+", str(question).casefold())))
+    useful = [word for word in words if len(word) > 2 and word not in _WORD_SKIP]
+    return (useful or words)[:12]
+
+
+def _word_score(text, terms):
+    words = set(re.findall(r"[a-z0-9]+", str(text).casefold()))
+    return sum(term in words for term in terms)
+
+
 def _memory(host, caller, question, query, allowed, n, until):
     """-> (passages, True when a memory is missing because the model did not answer). The memories are read live each time."""
-    score = _ranker(query)
     _stage(host, "memory list")
     held = [m for m in _by(until, lambda: host.memory(caller, question)) if sources.workspace(None, m["text"], default=V7_WS) in allowed]
+    if query is None:
+        terms = _word_terms(question)
+        _stage(host, "memory words")
+        found = [_passage(f"memory:{question}", "memory", sources.workspace(None, m["text"], default=V7_WS), m.get("source", ""), "",
+                          _window(_pieces(m["text"]) or [""], 0), m.get("day", ""), _word_score(m["text"], terms) / max(1, len(terms)))
+                 for m in held if _word_score(m["text"], terms)]
+        _stage(host, None)
+        return sorted(found, key=lambda p: -p["score"])[: min(n, 5)], False
+    score = _ranker(query)
     _stage(host, "memory vectors")
     asks = _meanings(host, [m["text"] for m in held], False, until)
     found = [
@@ -1119,7 +1209,8 @@ def brain_search(host, caller, question, workspace=None, limit=None):
     try:
         query = _meaning(host, _dated(host, question), True, began + TURN)
     except Exception:  # noqa: BLE001
-        return {"status": "partial", "passages": [], "could_not_read": ["embedding"], "as_of": _now()}
+        query = None
+        failed.append("embedding")
     finally:
         _stage(host, None)
 
@@ -1131,10 +1222,18 @@ def brain_search(host, caller, question, workspace=None, limit=None):
             failed.append("memory")
         return found
 
+    def v8_words(records):
+        return _by(began + END, lambda: _v8_words(host, question, allowed, n, records, began + END))
+
+    def notion():
+        if not {V7_WS, "TGP"} & allowed:
+            return []
+        return _by(began + END, lambda: _v7_words(host, question, allowed, n, began + END)) if query is None else _v7(host, query, allowed, n)
+
     reads = (
-        ("v8 index", own, lambda: _v8(host, query, allowed, n, False)),
-        ("notion sections", rest, lambda: _v7(host, query, allowed, n) if {V7_WS, "TGP"} & allowed else []),
-        ("v8 records", rest, lambda: _v8(host, query, allowed, n, True)),
+        ("v8 index", own, lambda: v8_words(False) if query is None else _v8(host, query, allowed, n, False)),
+        ("notion sections", rest, notion),
+        ("v8 records", rest, lambda: v8_words(True) if query is None else _v8(host, query, allowed, n, True)),
         ("memory", rest, memory),
     )
     for name, lane, read in reads:

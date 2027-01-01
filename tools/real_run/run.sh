@@ -1,6 +1,7 @@
 #!/bin/bash
 # One run of an unswitched gateway release on a private copy of the real index. Needs Jim's yes. Run as root:
-#   run.sh <release folder> <questions.json>
+#   run.sh <release folder> <questions.json> [no-graph]
+# no-graph: the graph login is withheld; a made-up address that answers nobody stands in, so the brain still starts.
 # Nothing of the live service is changed. The copy and the answers are deleted on every exit, and read back as gone.
 set -euo pipefail
 umask 077
@@ -8,6 +9,13 @@ code=$(realpath "$1"); questions=$(realpath "$2"); here=$(dirname "$(realpath "$
 run=/run/d01-run
 live=/var/lib/lifeos-buzz-mcp   # read only: the text index and the Notion sections file are copied
 allow='NEO4J_AURA_FREE_URI|NEO4J_AURA_FREE_USERNAME|NEO4J_AURA_FREE_PASSWORD|NOTION_READONLY_TOKEN|JIRA_BASE_URL|JIRA_EMAIL|JIRA_API_TOKEN|GOOGLE_READ_CLIENT_ID|GOOGLE_READ_CLIENT_SECRET|GOOGLE_READ_PERSONAL_DRIVE_REFRESH|GOOGLE_READ_BYTALOS_DRIVE_REFRESH|GOOGLE_RW_PERSONAL_REFRESH|GOOGLE_RW_BYTALOS_REFRESH|HONCHO_URL|HONCHO_MEMORY_TOKEN|BRAIN_SOURCES_PAGE|TZ'
+
+graph=${3:-}
+case $graph in
+  "") ;;
+  no-graph) allow=${allow//NEO4J_AURA_FREE_URI|NEO4J_AURA_FREE_USERNAME|NEO4J_AURA_FREE_PASSWORD|/} ;;
+  *) echo "refused: unknown third argument"; exit 1 ;;
+esac
 
 [ ! -e "$run" ] || { echo "refused: $run exists"; exit 1; }
 clean() {
@@ -36,6 +44,10 @@ b.close()
 EOF
   chown buzz-mcp:buzz-mcp "$run/state/$file"
 done
+if [ "$graph" = no-graph ]; then
+  printf '%s\n' NEO4J_AURA_FREE_URI=neo4j+s://withheld0.databases.neo4j.io NEO4J_AURA_FREE_USERNAME=withheld NEO4J_AURA_FREE_PASSWORD=withheld >>"$run/env"
+  echo "graph login withheld"
+fi
 
 credentials=()
 while IFS= read -r line; do

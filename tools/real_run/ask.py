@@ -13,6 +13,11 @@ WITHHELD = {"TGP"}  # claude's login holds TGP too; it is taken away here
 TOOLS = ("brain_map", "brain_find", "brain_search", "brain_read")
 
 
+def plain(name):
+    """A ref, a source name or a fixed word; anything else, a sentence too, is not shown."""
+    return name if name is None or re.fullmatch(r"[A-Za-z0-9_:/.-]{1,80}|[a-z ]{1,30}", str(name)) else "?"
+
+
 def one(call, q):
     started = time.monotonic()
     try:
@@ -30,10 +35,14 @@ def one(call, q):
         "results": len(rows) if isinstance(rows, list) else int("error" not in answer),
         "could_not_read": unread.get("count", 0) if isinstance(unread, dict) else len(unread),
     }
+    if unread:  # names of sources and refs only
+        line["unread"] = [plain(name) for name in (unread.get("first", []) if isinstance(unread, dict) else unread)][:10]
     for key, want in (("expect", True), ("forbid", False)):
         if q.get(key):
             held = sum((word.casefold() in text.casefold()) for word in q[key])
             line[key] = f"{held}/{len(q[key])} " + ("PASS" if held == (len(q[key]) if want else 0) else "FAIL")
+    if any(str(line.get(key, "")).endswith("FAIL") for key in ("expect", "forbid")) and isinstance(rows, list):
+        line["order"] = [[plain(r.get("ref") or r.get("id")), plain(r.get("basis")), plain((r.get("older_than") or {}).get("ref"))] for r in rows[:10]]
     return line, answer
 
 

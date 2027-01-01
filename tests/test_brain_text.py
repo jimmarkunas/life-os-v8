@@ -164,6 +164,47 @@ class Text(unittest.TestCase):
             text.index(self.host)
         self.assertFalse([c for c in self.host.calls if GUIDE in str(c) and "blocks" in str(c)])
 
+    def test_simultaneous_warm_searches_share_one_question_embedding_turn(self):
+        embed, batches = self.host.embed, []
+        self.host.memory = lambda caller, question: []
+
+        def together(questions):
+            batches.append(len(questions))
+            time.sleep(0.4)
+            return [embed(question, True) for question in questions]
+
+        self.host.embed_questions = together
+        # The prior index pass has completed, so this isolates simultaneous requests on a warm service.
+        with mock.patch.multiple(text, TURN=0.7, CALL=0.7), ThreadPoolExecutor(6) as pool:
+            found = list(pool.map(lambda n: text.brain_search(self.host, "pat", f"launch kite wind question {n}"), range(6)))
+        self.assertEqual(batches, [6])
+        self.assertTrue(all(got["status"] == "ok" and got["passages"] for got in found))
+
+    def test_question_embedding_timeout_keeps_word_matches_and_names_embedding(self):
+        embed, finished = self.host.embed, threading.Event()
+        self.host.memory = lambda caller, question: []
+
+        def late(questions):
+            time.sleep(0.12)
+            finished.set()
+            return [embed(question, True) for question in questions]
+
+        self.host.embed_questions = late
+        try:
+            with mock.patch.multiple(text, TURN=0.02, END=0.5):
+                got = text.brain_search(self.host, "pat", "launch kite wind")
+            self.assertEqual(got["status"], "partial")
+            self.assertIn("embedding", got["could_not_read"])
+            self.assertTrue(got["passages"])
+            self.assertIn("wind", str(got["passages"]).casefold())
+        finally:
+            finished.wait(1)
+        self.host.embed_questions = mock.Mock(side_effect=OSError("model unavailable"))
+        record = text.brain_search(self.host, "bea", "Fly the kite", limit=8)
+        self.assertEqual(record["status"], "partial")
+        self.assertIn("embedding", record["could_not_read"])
+        self.assertIn("Fly the kite", str(record["passages"]))
+
     def test_a_source_whose_workspaces_fail_is_named_and_not_guessed(self):
         with mock.patch("brain.sources.SOURCES_MARK", MARK), mock.patch.object(load, "workspaces", side_effect=ValueError):
             got = text.index(self.host)

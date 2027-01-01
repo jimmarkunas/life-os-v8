@@ -51,13 +51,14 @@ _SECRET = re.compile(
             r"-----BEGIN [A-Z ]*PRIVATE KEY",
             r"ATATT[A-Za-z0-9_=-]{20,}",
             r"eyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{10,}\.",
-            r"\b(?![0-9a-f]{40}\b)[A-Fa-f0-9]{40,}\b",  # a git commit ID (40, lower case) is not one
+            r"\b[A-Fa-f0-9]{40,}\b",
             r"(?i:bearer\s+[A-Za-z0-9._~+/=-]{20,})",
             r"(?i:(?:password|passwd|secret|token|api[_-]?key)\s*[:=]\s*\S{8,})",
         )
     )
 )
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_LABELED_COMMIT = re.compile(r"\b(?:commit(?:\s+id)?|revision|sha)\s*[:=#]\s*([0-9a-f]{40})\b", re.IGNORECASE)
 _SSN = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
 _NUMBER = re.compile(r"\b(?:\d[ -]?){13,19}\b")
 _ISSUER = re.compile(r"^(?:4|5[1-5]|2(?:2[2-9]|[3-6]\d|7[01]|720)|3[0-9]|6(?:011|5|4[4-9]|2)|35)")
@@ -87,7 +88,9 @@ def _text(value, limit, reason, required=False):
     text = str(value).strip()
     if len(text) > limit or any(ord(ch) < 32 and ch not in "\n\t" for ch in text):
         raise InboxError(f"{reason}_invalid")
-    if _SECRET.search(text):
+    # Keep clearly labeled, lower-case commit IDs usable while rejecting an unlabeled 40-hex token.
+    checked = _LABELED_COMMIT.sub("commit-id", text)
+    if _SECRET.search(checked):
         raise InboxError(f"{reason}_has_secret")
     if _personal(text):
         raise InboxError(f"{reason}_has_personal_data")

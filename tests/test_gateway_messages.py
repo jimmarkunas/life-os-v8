@@ -38,7 +38,7 @@ class Messages(unittest.TestCase):
         take = lambda text: inbox._text(text, 500, "details")
         card = "4" + "1" * 15  # a made-up test card number
         with mock.patch.dict(os.environ, {"LIFEOS_OWN_CONTACTS": f"me{AT}own.org"}):
-            for text in ("Merged as " + "a1" * 20, f"Write to Me{AT}own.org", "Record 1234567890123456"):
+            for text in ("Merged as commit: " + "a1" * 20, f"Write to Me{AT}own.org", "Record 1234567890123456"):
                 self.assertEqual(take(text), text)
             for text in ("A1" * 20, "a1" * 32, "token=" + "a1" * 20, f"Write to other{AT}own.org", "Card " + card, "000-00-0000"):
                 with self.assertRaises(Refused, msg=text):

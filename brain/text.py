@@ -992,7 +992,7 @@ def warm(host):
 def _turns(own, rest):
     """His listed documents and everything else in turn, the closer of each two first. By score alone, the far larger body
     of other pages (job postings, plans) reads like a question and pushes his documents out of the answer."""
-    near = lambda p: (p.get("basis") == "superseded", not p.get("owner_current", False), -p["score"])
+    near = lambda p: (p.get("basis") == "superseded", -p["score"], not p.get("owner_current", False))
     own, rest = sorted(own, key=near), sorted(rest, key=near)
     return [p for pair in itertools.zip_longest(own, rest) for p in sorted((x for x in pair if x), key=near)]
 

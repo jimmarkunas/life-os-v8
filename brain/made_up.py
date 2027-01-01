@@ -25,7 +25,7 @@ FILES = {
     PLAIN: ("Made-up kite notes, English", "\n".join(f"Line {n:04}: the made-up kite flies over the sea." for n in range(1, 601))),
     OLD: ("Made-up old note on a task", "KITE-1 status: To Do"),  # older than the task's owner record, which says Done
 }
-TASK = {"id": "Personal/Task:00000000000000aa", "kind": "Task", "ws": "Personal", "key": "KITE-1", "name": "Mend the made-up kite"}
+TASK = {"id": "Personal/Task:00000000000000aa", "kind": "Task", "ws": "Personal", "key": "00000000000000aa", "ticket": "KITE-1", "name": "Mend the made-up kite"}
 RECORDS = {  # area -> the same record: an old copy, and the one that now holds
     "gi4-real-v1": {**TASK, "status": "To Do", "source": "todoist:made-up", "source_version": "2026-01-05"},
     "v8-brain-v1": {**TASK, "status": "Done", "source": "jira:made-up", "source_version": "2026-03-09"},

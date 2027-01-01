@@ -1210,6 +1210,16 @@ class Text(unittest.TestCase):
         self.assertIn("status: In Progress", current[0]["text"])
         self.assertEqual([p["ref"] for p in text._turns([mixed], current, 2)], ["jira:SYN-7", f"notion:{MAP}"])
 
+    def test_the_tickets_own_newer_text_with_another_value_is_not_confirmed(self):
+        record = {"id": "Personal/Task:SYN-7", "ws": "Personal", "kind": "Task", "key": "SYN-7", "name": "Kite trip",
+                  "source": "jira:synthetic", "source_version": "2027-12-30", "status": "Done"}
+        for status, basis, rows in (("To Do", "unverified", 1), ("Done", "confirmed", 0)):
+            passage = text._passage("jira:SYN-7", "jira", "Personal", f"SYN-7 Kite trip [status: {status}]", "",
+                                    ("Bring the kite.", False), "2027-12-30", 0.8)
+            with mock.patch.object(text.graph, "_graph", return_value=_held({record["id"]: record})):
+                current, _, differ = text._truth(self.host, "pat", [passage], {"Personal"}, time.monotonic() + 1)
+            self.assertEqual((passage["basis"], len(differ), len(current[0]["conflicts"])), (basis, rows, rows), status)
+
     def test_the_owners_saying_it_replaces_a_date_marks_no_line_that_only_holds_that_date(self):
 
         record = {"id": "Personal/Task:SYN-7", "ws": "Personal", "kind": "Task", "key": "SYN-7", "name": "Kite trip",

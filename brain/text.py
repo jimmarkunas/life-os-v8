@@ -13,6 +13,7 @@ Still cut: images, files, embeds and equations; the rows of a table inside a pag
 nested deeper than NEST; a Jira table or media is flattened to its text."""
 
 import datetime
+import functools
 import hashlib
 import heapq
 import itertools
@@ -1437,8 +1438,13 @@ def _word(token):
     return rf"(?<![\w-]){re.escape(token)}(?![\w-])"
 
 
+@functools.lru_cache(maxsize=8192)  # more patterns than re's own cache holds: one of each record's tokens and title
+def _compiled(pattern):
+    return re.compile(pattern)
+
+
 def _on(record, text):
-    return any(token in text and re.search(_word(token), text) for token in _tokens(record))
+    return any(token in text and _compiled(_word(token)).search(text) for token in _tokens(record))
 
 
 def _name_pattern(record):
@@ -1456,16 +1462,24 @@ def _body(passage):
     return "\n".join(str(passage.get(k) or "") for k in ("title", "heading", "text"))
 
 
-def _keyed(passage, record):
-    """Tied by key or id: it stands in the passage, or the passage is the record's own source."""
-    ident = str(record.get("id") or "").rsplit(":", 1)[-1].replace("-", "").casefold()
+def _face(passage):
+    """-> what is matched against every record, made once: (the passage's ref, its text, that text folded, the page ids in it)."""
     body = _body(passage)
-    return (passage.get("ref") == _record_ref(record) or _on(record, body)
-            or ident in {x.replace("-", "").casefold() for x in _PAGE_ID.findall(body)})
+    return passage.get("ref"), body, body.casefold(), {x.replace("-", "").casefold() for x in _PAGE_ID.findall(body)}
 
 
-def _matches_record(passage, record):
-    return passage.get("ws") == record.get("ws") and (_keyed(passage, record) or _titled(record, _body(passage)))
+def _sought(record):
+    """-> what a passage is searched for, made once: (ref, page id, key and id tokens, first word and pattern of a long title)."""
+    words = str(record.get("name") or "").split()
+    return (_record_ref(record), str(record.get("id") or "").rsplit(":", 1)[-1].replace("-", "").casefold(), _tokens(record),
+            words[0].casefold() if len(words) >= 3 else None, _name_pattern(record))
+
+
+def _tied(seen, sought):
+    """Tied by key, id or ref: it stands in the passage, or the passage is the record's own source. Or by the full title."""
+    (ref, body, folded, pages), (own, ident, tokens, first, name) = seen, sought
+    return (ref == own or ident in pages or any(x in body and _compiled(_word(x)).search(body) for x in tokens),
+            bool(first is not None and first in folded and _compiled(name).search(body)))
 
 
 def _line_values(line, record, others=()):
@@ -1561,7 +1575,17 @@ def _truth(host, caller, passages, allowed, until, records=None):
             _stage(host, None)
     else:
         records = list(records)
-    matched = {id(p): [r for r in records if _matches_record(p, r)] for p in candidates}
+    sought, matched, keyed = {}, {}, set()  # sought: by workspace; keyed: (passage, record) tied by more than a title
+    for record in records:
+        sought.setdefault(record.get("ws"), []).append((record, _sought(record)))
+    for p in candidates:
+        seen, matched[id(p)] = _face(p), []
+        for record, what in sought.get(p.get("ws"), ()):
+            by_key, by_title = _tied(seen, what)
+            if by_key or by_title:
+                matched[id(p)].append(record)
+                if by_key:
+                    keyed.add((id(p), record["id"]))
     by_record = {}
     for p in candidates:
         for record in matched[id(p)]:
@@ -1602,7 +1626,7 @@ def _truth(host, caller, passages, allowed, until, records=None):
             if not unknown_owner and passage_day and passage_day < owner_day:
                 if owner_day > older.get(id(p), {}).get("date", ""):
                     older[id(p)] = {"ref": owner_ref, "date": owner_day}
-            if not _keyed(p, record):
+            if (id(p), record["id"]) not in keyed:
                 continue
             for line in _lines_of(p):
                 vals = _line_values(line, record, matched[id(p)])

@@ -187,6 +187,13 @@ class Server(unittest.TestCase):
         self.assertEqual(hooks[:2], [0, 14400])
         self.assertTrue(all(b - a >= 14400 for a, b in zip(hooks, hooks[1:])), hooks)
 
+    def test_warm_is_said_only_when_the_graph_is_held_too(self):
+        for broken, warm in ((OSError, False), (None, True)):
+            state = {"warm": threading.Event()}
+            with mock.patch.object(server.graph, "warm", side_effect=broken), mock.patch.object(server.text, "warm"):
+                server._warm(None, state)
+            self.assertEqual(state["warm"].is_set(), warm)
+
     def test_no_caller_and_a_broken_source_give_a_fixed_code_only(self):
         with self.assertRaisesRegex(Refused, "NOT_ALLOWED"):
             server.run("brain_map", {}, {"host": object()})

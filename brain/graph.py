@@ -208,6 +208,13 @@ def _graph(host, caller, scope):
         _READING.release()
 
 
+def warm(host, scope=frozenset(c.WORKSPACES)):
+    """Reads the graph into the held copy, so that no caller waits for it. Nothing of it is given to anyone: a call is
+    served from the copy only after its own caller's right was checked."""
+    with _READING:
+        _parts(host, None, scope, True)
+
+
 def _without_old_jfm(parts, loaded=False):
     """-> (the areas of one workspace, V7's first; the day of V7's copy of JFM where it is the one shown, else None).
     V7's copy stays as it was last loaded, and V8's load can hide only its own rows. So once V8 holds JFM, a goal, project
@@ -230,7 +237,7 @@ def _without_old_jfm(parts, loaded=False):
 
 def _parts(host, caller, scope, may_read):
     """The graph from the held parts; where one must be read and `may_read` is false: None."""
-    check = lambda: _scope(host, caller, scope)
+    check = (lambda: None) if caller is None else lambda: _scope(host, caller, scope)  # None: only warm()
     refreshed = states.held()
     loaded = states.loaded(refreshed, "jira:jfm")
     for _ in range(2):  # a load may start or end while we read; then read once more

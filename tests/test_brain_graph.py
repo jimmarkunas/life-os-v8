@@ -263,6 +263,16 @@ class Graph(unittest.TestCase):
         with graph._READING, mock.patch.object(graph, "WAIT", 0):
             self.assertEqual(self.refused(json.dumps({"kind": "Task"})).reason, "TIMEOUT")
 
+    def test_a_warmed_graph_is_served_without_a_read_and_only_to_a_caller_with_the_right(self):
+        host = Host(P, B)
+        graph.warm(host)
+        host.reads.clear()
+        with graph._READING, mock.patch.object(graph, "WAIT", 0):
+            self.assertEqual(self.ask(host, kind="Task")["total"], 4)
+        self.assertEqual({statement for statement, _ in host.reads}, {c.READ_LOAD})
+        with self.assertRaises(c.Refused):
+            graph.brain_find(Host(), "nobody", json.dumps({"kind": "Task"}))
+
     def test_a_record_with_too_many_links_says_so(self):
         tasks = [rec(P, "Task", f"t{n:03}", "A made-up task " * 5, due="2027-01-10") for n in range(200)]
         links = [link("PART_OF", t["id"], SAIL) for t in tasks]

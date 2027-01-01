@@ -52,5 +52,6 @@ class OptionalArguments(unittest.TestCase):
             with self.assertRaises(orch.OrchestratorError):
                 orch.run("agent_status", {"ticket": "JFM-1"}, {"gateway": wire})
 
+
 if __name__ == "__main__":
     unittest.main()

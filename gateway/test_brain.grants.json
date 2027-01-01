@@ -1,0 +1,12 @@
+{
+ "note": "The made-up brain for proofs (LOS8-14), switched on with Jim's yes of Dec 31, 2026 (LOS8-14 comment 20476, and again to VSC-CC1): these two logins, read only, until March 31, 2027. To switch it off, set revoked to true. It opens no real data: the right to that is a brain_find grant.",
+ "tool_purpose": {"test_brain": "brain-proof"},
+ "grants": [
+  {"id": "g-mac-claude-code-personal-test_brain", "principal": "mac-claude-code", "tenant": "personal", "account": "buzz", "tool": "test_brain", "purpose": "brain-proof", "actions": ["read"], "credential_ref": "buzz-scoped-member-key", "expires": "2027-03-31", "revoked": false},
+  {"id": "g-codex-personal-test_brain", "principal": "codex", "tenant": "personal", "account": "buzz", "tool": "test_brain", "purpose": "brain-proof", "actions": ["read"], "credential_ref": "buzz-scoped-member-key", "expires": "2027-03-31", "revoked": false}
+ ],
+ "capabilities": [
+  {"principal": "mac-claude-code", "tool": "test_brain", "action": "read", "provider": "buzz", "account_alias": null, "host": "oracle-edge", "source": "brain/made_up.py", "as_of": "2026-12-31", "max_age_days": 365, "status": "working"},
+  {"principal": "codex", "tool": "test_brain", "action": "read", "provider": "buzz", "account_alias": null, "host": "oracle-edge", "source": "brain/made_up.py", "as_of": "2026-12-31", "max_age_days": 365, "status": "working"}
+ ]
+}

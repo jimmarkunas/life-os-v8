@@ -12,9 +12,7 @@ from connector import naming, outside, store, work
 
 PACKED = "v8_agents.py"  # in ~/.lifeos/bin, as the next two: every connector/*.py in one zip file, made by connector/install-connector
 ON_MAC = {"connector/start-agent": "start-agent", "connector/install-connector": "install-connector"}
-NOT_RUN = re.compile(
-    r"(?:tests|docs|skills|scripts|\.github)/.*|deploy/LOS8-50-agent-advance\.md|[^/]+\.md|LICENSE|\.gitignore"
-)  # files that no target runs
+NOT_RUN = re.compile(r"(?:tests|docs|skills|scripts|\.github)/.*|[^/]+\.md|LICENSE|\.gitignore")  # files that no target runs
 LIVE_GATEWAY, REFRESH, CLEANUP, SMOKE = "the live Edge Gateway", "the four-hour refresh", "the nightly Notion cleanup", "the test target"
 FOLDERS = {LIVE_GATEWAY: "/opt/lifeos-buzz-mcp/releases/{}", REFRESH: "/opt/lifeos-graph-refresh/current",
            CLEANUP: "/opt/lifeos-notion-fixer/current", SMOKE: "v8-acceptance/app/releases/{}"}  # on the server; {} is the commit that the program itself names
@@ -24,7 +22,7 @@ RUNS = (  # a file -> every place that runs it, with its path there; "" when it 
     (r"gateway/(?:__init__\.py|release\.py|base\.txt|packages\.txt|\w+\.grants\.json)", {LIVE_GATEWAY: ""}),
     (r"notion/(fixer\.py)|deploy/(notion-fixer\.conf|lifeos-notion-fixer\.service)", {CLEANUP: r"\1\2"}),
     (r"deploy/v8-fixer-install\.sh", {CLEANUP: ""}),
-    (r"deploy/lifeos-agent-advance\.(?:service|timer)", {SMOKE: ""}),  # source-only until the later Oracle install
+    (r"deploy/(?:lifeos-agent-advance\.(?:service|timer)|LOS8-50-agent-advance\.md)", {SMOKE: ""}),  # source-only until the later Oracle install
     (r"smoke/.+|deploy/(?:lifeos-v8-test\.service|v8-(?:ship|test-deploy|test-rollback)\.sh)", {SMOKE: r"\g<0>"}))
 RELEASER = "app-cc2"  # its fixed job in AGENTS.md; only when its chat is closed, the builder releases
 PROVEN_FIRST = ("brain/", "gateway/files/")  # V8's own code there is released only after a passed run on real data (LOS8-44); no such record exists yet

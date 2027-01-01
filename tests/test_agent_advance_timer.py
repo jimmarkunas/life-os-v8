@@ -46,9 +46,9 @@ class AgentAdvanceTimerTests(unittest.TestCase):
         for path in (
             "deploy/lifeos-agent-advance.service",
             "deploy/lifeos-agent-advance.timer",
+            "deploy/LOS8-50-agent-advance.md",
         ):
             self.assertEqual(releasing.places(path), {releasing.SMOKE: ""})
-        self.assertTrue(releasing.NOT_RUN.fullmatch("deploy/LOS8-50-agent-advance.md"))
 
 
 if __name__ == "__main__":

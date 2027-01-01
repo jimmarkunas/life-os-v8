@@ -1,0 +1,87 @@
+"""Runs inside the one-off unit. Asks each question all at once, then one at a time. Full answers go to a private file;
+stdout gets only ids, times, statuses, counts and pass/fail, never text from an answer."""
+
+import json
+import os
+import re
+import threading
+import time
+from pathlib import Path
+
+CALLER = "claude"
+WITHHELD = {"TGP"}  # claude's login holds TGP too; it is taken away here
+TOOLS = ("brain_map", "brain_find", "brain_search", "brain_read")
+
+
+def one(call, q):
+    started = time.monotonic()
+    try:
+        answer = call(q["tool"], {**q.get("args", {}), "_client": CALLER})
+        status = str(answer.get("status", "ok"))
+    except Exception as error:  # noqa: BLE001  the kind only: a message can hold private text
+        answer, status = {"error": type(error).__name__}, str(getattr(error, "reason", type(error).__name__))
+    text = json.dumps(answer, ensure_ascii=False)
+    rows = answer.get("rows", answer.get("passages"))
+    unread = answer.get("could_not_read") or (answer.get("check") or {}).get("could_not_read") or []
+    line = {
+        "id": q["id"],
+        "s": round(time.monotonic() - started, 2),
+        "status": re.sub(r"[^A-Za-z0-9_]", "_", status)[:40],
+        "results": len(rows) if isinstance(rows, list) else int("error" not in answer),
+        "could_not_read": unread.get("count", 0) if isinstance(unread, dict) else len(unread),
+    }
+    for key, want in (("expect", True), ("forbid", False)):
+        if q.get(key):
+            held = sum((word.casefold() in text.casefold()) for word in q[key])
+            line[key] = f"{held}/{len(q[key])} " + ("PASS" if held == (len(q[key]) if want else 0) else "FAIL")
+    return line, answer
+
+
+def ask(call, questions):
+    """-> (summary lines, full answers)."""
+    for q in questions:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,12}", str(q.get("id", ""))) or q.get("tool") not in TOOLS:
+            raise SystemExit("question_malformed")
+    together, results = threading.Barrier(len(questions)), {}
+
+    def at_once(n, q):
+        together.wait()
+        results[n] = one(call, q)
+
+    threads = [threading.Thread(target=at_once, args=(n, q)) for n, q in enumerate(questions)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    got = [("at_once", results[n]) for n in range(len(questions))] + [("alone", one(call, q)) for q in questions]
+    return [{"run": run, **line} for run, (line, _) in got], [{"run": run, "id": line["id"], "answer": a} for run, (line, a) in got]
+
+
+def main(out):
+    from lifeos.platform import brain_host
+
+    held = Path(os.environ["CREDENTIALS_DIRECTORY"])
+    environ = dict(os.environ) | {f.name.upper(): f.read_text().strip() for f in held.iterdir() if f.name != "questions"}
+    own = brain_host.Host.scope
+    brain_host.Host.scope = lambda self, caller: own(self, caller) - WITHHELD
+    brain_host.wire(environ)
+    state = brain_host.STATE
+    if state.get("server") is None:
+        raise SystemExit("brain_did_not_start")
+    scope = sorted(state["host"].scope(CALLER))
+    if not scope or WITHHELD & set(scope):
+        raise SystemExit("scope_wrong")
+    print(json.dumps({"caller": CALLER, "workspaces": scope}))
+    lines, answers = ask(lambda op, args: brain_host.run(op, args, state), json.loads((held / "questions").read_text()))
+    with open(os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+        json.dump(answers, f, ensure_ascii=False)
+    for line in lines:
+        print(json.dumps(line))
+
+
+if __name__ == "__main__":
+    import sys
+
+    main(sys.argv[1])
+    sys.stdout.flush()
+    os._exit(0)  # the index thread is left where it is; its copy is deleted next

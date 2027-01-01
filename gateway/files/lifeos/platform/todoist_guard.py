@@ -368,7 +368,11 @@ def _summary(op, args, outside):
 def wire(environ, state, inbox_send, inbox_state):
     """Attach the guard to the Todoist state: only when TODOIST_GUARD is exactly `on` and the Agent Inbox is configured."""
     state["guard"] = None
-    if (environ.get("TODOIST_GUARD") or "").strip() != "on" or inbox_state.get("client") is None:
+    state.pop("guard_error", None)
+    if (environ.get("TODOIST_GUARD") or "").strip() != "on":
+        return
+    if inbox_state.get("client") is None:
+        state["guard_error"] = "inbox_not_configured"
         return
     from lifeos.platform.inbox import agent_inbox  # noqa: PLC0415 - installed beside this module
 

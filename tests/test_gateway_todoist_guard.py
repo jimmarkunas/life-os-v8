@@ -33,6 +33,12 @@ def load():
 
 
 class TodoistGuard(unittest.TestCase):
+    def test_an_enabled_guard_without_inbox_records_a_fail_closed_error(self):
+        module, state = load(), {}
+        module.wire({"TODOIST_GUARD": "on"}, state, types.SimpleNamespace(run=lambda *a: None), {})
+        self.assertIsNone(state["guard"])
+        self.assertEqual(state["guard_error"], "inbox_not_configured")
+
     def test_wire_constructs_guard_for_the_service_state_when_enabled(self):
         module = load()
         state, inbox_state = {}, {"client": "codex"}

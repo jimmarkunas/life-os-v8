@@ -1081,6 +1081,45 @@ class Text(unittest.TestCase):
         self.assertEqual(len(got), 6)
         self.assertGreaterEqual(sum(f"notion:{GUIDE}" == p["ref"] or f"notion:{KID}" == p["ref"] or p["title"] == "Kite day" for p in got), 1)
 
+    def _zebra(self, page, head, lines, first):
+        with sqlite3.connect(self.host.sections()) as db:
+            db.execute("INSERT INTO node VALUES (?, 'page', '', 0, '')", (page,))
+            db.execute("INSERT INTO page VALUES (?, '2027-02-01', 1)", (page,))
+            for n, line in enumerate(lines, first):
+                db.execute("INSERT INTO passage VALUES (?, ?, ?)", (n, page, text._small(self.host.embed("unrelated filler " + str(n), False))))
+                db.execute("INSERT INTO words (rowid, title, heading, text) VALUES (?, 'Zoo', ?, ?)", (n, head, line))
+
+    def test_a_section_the_words_find_but_the_meaning_ranks_low_is_in_the_answer_and_its_best_passage_is_kept(self):
+        self._zebra("d" * 32, "Stripes", ["Notes on stripes.", "The quartz zebra has rare stripes."], 200)
+        ask = "quartz zebra stripes"
+        meaning = [text._passage(f"notion:{n:032d}", "notion", "Personal", "Other", str(n), ("Decoy.", False), "", 0.9 - n / 100) | {"_id": (f"{n:032d}", str(n))}
+                   for n in range(1, 9)]
+        with mock.patch.object(text, "_v7", lambda *a: [dict(p) for p in meaning]):
+            got = text.brain_search(self.host, "pat", ask, limit=3)["passages"]
+        self.assertIn("quartz zebra", str(got))  # the section is in, by its passage with the most of the words
+        self.assertTrue(all("_id" not in p for p in got))
+        found = text._v7_words(self.host, ask, {"Personal"}, 5, time.monotonic() + 5)
+        self.assertEqual([(p["heading"], p["score"]) for p in found], [("Stripes", 1.0)])  # 3 of 3 words, not 1 of 3 of the first passage
+
+    def test_words_that_fail_leave_the_meaning_ranking_and_name_the_lane_and_both_failing_raises(self):
+        with mock.patch.object(text, "_v7_words", side_effect=OSError("down")):
+            got = text.brain_search(self.host, "pat", "a kite needs wind")
+        self.assertIn("A kite needs wind.", str(got))
+        self.assertIn("notion sections", got["could_not_read"])
+
+    def test_fuse_joins_two_rankings_by_section_keeps_the_nearer_passage_and_the_scale_of_meaning(self):
+        def p(key, score, shown):
+            return text._passage(key, "notion", "Personal", "T", "H", (shown, False), "", score) | {"_id": (key, "H")}
+
+        meaning = lambda: [p("a", 0.9, "a-meaning"), p("b", 0.8, "b"), p("c", 0.7, "c")]
+        words = lambda: [p("d", 1.0, "d"), p("c", 1.0, "c-words"), p("a", 0.5, "a-words")]
+        got = text._fuse(meaning(), words(), 3)
+        self.assertEqual([x["ref"] for x in got], ["a", "c", "d"])  # the two that both rankings give lead; then the one the words put first over the one meaning put second
+        self.assertEqual([x["score"] for x in got], [0.9, 0.8, 0.7])
+        self.assertEqual([x["text"] for x in got if x["ref"] == "a"], ["a-meaning"])
+        only = text._fuse([], words(), 2)
+        self.assertEqual([(x["ref"], x["score"]) for x in only], [("d", 1.0), ("c", 1.0)])
+
     def test_search_holds_back_a_v7_page_that_names_tgp(self):
         page = "c" * 32
         with sqlite3.connect(self.host.sections()) as db:

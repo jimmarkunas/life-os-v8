@@ -1,8 +1,8 @@
+import importlib.machinery
 import importlib.util
 import io
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,28 +12,36 @@ from pathlib import Path
 from unittest import mock
 
 
-SOURCE = Path(__file__).resolve().parents[1] / "connector" / "agents.py"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import connector_parts  # noqa: E402
+
+LOADER = importlib.machinery.SourceFileLoader("packer", str(connector_parts.FOLDER / "install-connector"))
+packer = importlib.util.module_from_spec(importlib.util.spec_from_loader("packer", LOADER))
+LOADER.exec_module(packer)
 
 
 def installed_copy(folder):
+    """The parts, and the one file that the installer makes of them, in a folder with nothing else."""
     folder = Path(folder)
     folder.mkdir(parents=True)
     target = folder / "v8_agents.py"
-    shutil.copyfile(SOURCE, target)
-    spec = importlib.util.spec_from_file_location("installed_v8_agents", target)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module, target
+    target.write_bytes(packer.packed({f"connector/{path.name}": path.read_bytes() for path in connector_parts.FOLDER.glob("*.py")}))
+    return connector_parts.Connector(), target
 
 
 class InstalledAwakeHold(unittest.TestCase):
+    def state(self, module, temp):
+        patch = mock.patch.object(module, "STATE", Path(temp) / "state")
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def test_single_installed_file_runs_from_empty_folder(self):
         with tempfile.TemporaryDirectory() as temp:
             module, target = installed_copy(Path(temp) / "empty-bin")
             del module
             environment = os.environ.copy()
             environment["HOME"] = temp
-            result = subprocess.run([sys.executable, str(target), "list"], capture_output=True,
+            result = subprocess.run([sys.executable, "-I", str(target), "list"], capture_output=True,
                                     text=True, env=environment, timeout=10, check=False)
             self.assertEqual(result.returncode, 0)
             self.assertEqual(result.stdout, "\n")
@@ -53,7 +61,7 @@ class InstalledAwakeHold(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             module, target = installed_copy(Path(temp) / "empty-bin")
             self.assertFalse(target.with_name("awake.py").exists())
-            module.STATE = Path(temp) / "state"
+            self.state(module, temp)
             first, replacement = mock.Mock(pid=9001), mock.Mock(pid=9002)
             with mock.patch.object(module.subprocess, "Popen", side_effect=[first, replacement]) as spawn, \
                     mock.patch.object(module, "_awake_command", return_value="/usr/bin/caffeinate"), \
@@ -75,7 +83,7 @@ class InstalledAwakeHold(unittest.TestCase):
     def test_sandbox_refusal_and_exit_code_survive_awake_failure(self):
         with tempfile.TemporaryDirectory() as temp:
             module, _ = installed_copy(Path(temp) / "empty-bin")
-            module.STATE = Path(temp) / "state"
+            self.state(module, temp)
             module.STATE.mkdir()
             record = {"pid": 9001, "expires": 20000}
             (module.STATE / "awake.json").write_text(json.dumps(record), encoding="utf-8")
@@ -103,7 +111,7 @@ class InstalledAwakeHold(unittest.TestCase):
     def test_unknown_old_holder_is_preserved_without_starting_another(self):
         with tempfile.TemporaryDirectory() as temp:
             module, _ = installed_copy(Path(temp) / "empty-bin")
-            module.STATE = Path(temp) / "state"
+            self.state(module, temp)
             module.STATE.mkdir()
             record = {"pid": 9001, "expires": 20000}
             (module.STATE / "awake.json").write_text(json.dumps(record), encoding="utf-8")

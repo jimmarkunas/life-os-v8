@@ -4,7 +4,7 @@ LIFE OS V8 is the next version of LIFE OS, a personal operating system run by AI
 
 ## Repository contents
 
-- `connector/agents.py` provides the V8 agent connector.
+- `connector/` is the V8 agent connector; `agents.py` there names its parts, and `install-connector` packs them into one file.
 - `deploy/` contains scripts and a service file for the test deployment and rollback.
 - `scripts/scan.py` checks files and outgoing changes for secret and privacy rules.
 - `smoke/` contains the smoke service.

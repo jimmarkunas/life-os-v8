@@ -3,6 +3,7 @@
 import importlib.util
 import os
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -37,6 +38,19 @@ class MemoryRules(unittest.TestCase):
                 self.assertEqual(check(text), why, text)
         with mock.patch.dict(os.environ, {"LIFEOS_OWN_CONTACTS": ""}):
             self.assertEqual(check(f"Send drafts to me{AT}own.test"), "others")
+
+    def test_the_meter_address_comes_from_the_server_and_without_it_nothing_is_asked(self):
+        found = load()
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {}, clear=True):
+            unit = Path(folder, "meter.service")
+            unit.write_text("[Service]\nEnvironment=METER_BIND=meter.test METER_PORT=1234 OTHER=x\n")
+            self.assertEqual(found.meter_base(unit), "http://meter.test:1234")
+            os.environ["METER_PORT"] = "99"
+            self.assertEqual(found.meter_base(unit), "http://meter.test:99")
+            with self.assertRaises(found.FilterUnavailable):
+                found.meter_base(Path(folder, "absent"))
+            with mock.patch.object(found, "meter_base", side_effect=found.FilterUnavailable), self.assertRaises(found.FilterUnavailable):
+                found.second_look("a line", opener=lambda *a, **k: self.fail("asked without an address"))
 
 
 if __name__ == "__main__":

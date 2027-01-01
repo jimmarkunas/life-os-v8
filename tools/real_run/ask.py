@@ -5,7 +5,6 @@ import email.message
 import io
 import json
 import os
-import re
 import socket
 import sys
 import time
@@ -19,11 +18,35 @@ CALLER = "claude"
 WITHHELD = {"TGP"}
 
 
-def plain(name):
-    """A ref, source name, or fixed word; never emit free text from a result."""
-    if str(name).startswith(("memory:", "history:")):
-        return str(name).split(":")[0] + ":"
-    return name if name is None or re.fullmatch(r"[A-Za-z0-9_:/.-]{1,80}|[a-z ]{1,30}", str(name)) else "?"
+# The same words as lock.py keeps: this file runs beside the release under test without it. A test holds the two to one list.
+UNREAD = ("embedding", "memory", "v8 index", "notion sections", "v8 records", "checked records", "source states")
+MARKS = {"are stale": "stale rows", "refresh state unknown": "refresh state", "rows of the source list": "source list", "the last index pass": "index pass",
+         "a part of the graph": "graph", "the evidence of this answer": "evidence"}
+NAMES = frozenset((  # the brain's answer states and fixed codes, and the classes of error a call raises
+    "ok", "empty", "partial", "NOT_ALLOWED", "BAD_QUERY", "UNKNOWN_KIND", "UNKNOWN_FIELD", "UNKNOWN_LINK", "UNKNOWN_REF", "TOO_DEEP",
+    "SOURCE_UNAVAILABLE", "TIMEOUT", "NOT_LOADED", "Refused", "BrainError", "TimeoutError", "ConnectionError", "OSError", "URLError", "HTTPError",
+    "RuntimeError", "ValueError", "TypeError", "KeyError", "IndexError", "AttributeError", "AssertionError", "JSONDecodeError", "OperationalError",
+    "DatabaseError", "ImportError", "ModuleNotFoundError", "FileNotFoundError", "PermissionError", "MemoryError", "RecursionError", "not ended"))
+REFS = ("jira", "notion", "drive", "gmail", "calendar", "granola", "github", "memory", "history")
+WORKSPACES = ("Personal", "Bytalos", "TGP")
+STOPS = ("the brain did not start", "the index was not read", "scope_wrong")
+SAID = None  # where our own lines go once the release's prints go nowhere
+
+
+def token(value):
+    """A status or the name of an error from NAMES. The release under test writes it and holds the private data, so no other word is kept."""
+    return value if isinstance(value, str) and value in NAMES else "other"
+
+
+def unread(name):
+    name = str(name)
+    scheme, colon, _ = name.partition(":")
+    marked = [word for mark, word in MARKS.items() if mark in name]
+    return name if name in UNREAD else marked[0] if marked else f"a {scheme} ref" if colon and scheme in REFS else "other"
+
+
+def say(**line):
+    print(json.dumps(line), file=SAID, flush=True)
 
 
 def through(path):
@@ -59,10 +82,11 @@ def one(call, q):
     except Exception as error:  # noqa: BLE001  an error can carry private source text
         answer, status = {"error": type(error).__name__}, str(getattr(error, "reason", type(error).__name__))
     rows = answer.get("rows", answer.get("passages"))
-    unread = answer.get("could_not_read") or (answer.get("check") or {}).get("could_not_read") or []
-    names = unread.get("first", []) if isinstance(unread, dict) else unread
-    print(json.dumps({"id": q["id"], "seconds": round(time.monotonic() - started, 2), "status": re.sub(r"[^A-Za-z0-9_]", "_", status)[:40],
-                      "results": len(rows) if isinstance(rows, list) else int("error" not in answer), "unread": [plain(name) for name in names][:10]}))
+    lost = answer.get("could_not_read") or (answer.get("check") or {}).get("could_not_read") or []
+    names = lost.get("first", []) if isinstance(lost, dict) else lost
+    say(id=q["id"], seconds=round(time.monotonic() - started, 2), status=token(status),
+        results=len(rows) if isinstance(rows, list) else int("error" not in answer),
+        unread=[unread(name) for name in names][:10] if isinstance(names, list) else ["other"])
     return {"id": q["id"], "answer": answer, "seconds": round(time.monotonic() - started, 2), "status": status}
 
 
@@ -89,19 +113,30 @@ def main(line, questions, out):
     while "index" not in brain and time.monotonic() < deadline:  # the first pass took 168 s on the server
         time.sleep(0.5)
     read = (brain.get("index") or {}).get("status", "not ended")
-    print(json.dumps({"index_pass": plain(read)}))
+    say(index_pass=token(read))
     if read not in ("ok", "partial"):
         raise SystemExit("the index was not read")
     scope = sorted(state["host"].scope(CALLER))
     if not scope or WITHHELD & set(scope):
         raise SystemExit("scope_wrong")
-    print(json.dumps({"caller": CALLER, "workspaces": scope}))
+    say(caller=CALLER, workspaces=[w for w in WORKSPACES if w in scope])
     answers = ask(lambda op, args: brain_host.run(op, args, state), json.loads(Path(questions).read_text()))
     with open(os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
         json.dump(answers, file, ensure_ascii=False)
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:4])
-    sys.stdout.flush()
-    os._exit(0)  # the index thread is left where it is; its copy is deleted by the outer run
+    # The release holds the private data and prints what it likes, and the journal can be read without root: only `say` is heard.
+    SAID = os.fdopen(os.dup(1), "w")
+    nowhere = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(nowhere, 1)
+    os.dup2(nowhere, 2)
+    code = 1
+    try:
+        main(*sys.argv[1:4])
+        code = 0
+    except SystemExit as stop:
+        say(stopped=stop.code if stop.code in STOPS else "other")
+    except BaseException as error:  # noqa: BLE001 - a traceback can carry private text
+        say(stopped=token(type(error).__name__))
+    os._exit(code)  # the index thread is left where it is; its copy is deleted by the outer run

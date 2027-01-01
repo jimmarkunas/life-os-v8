@@ -29,7 +29,7 @@ def load(name):
     return module
 
 
-lock, reader = load("lock"), load("reader")
+lock, reader, ask = load("lock"), load("reader"), load("ask")
 SET = [{"id": str(n), "tool": "brain_find", "args": {"text": f"question {n}"}, "expect": ["blue"], "forbid": ["red"], "page": "notion:a"} for n in range(8)]
 
 
@@ -435,6 +435,36 @@ def run(op, args, state):
         self.assertEqual(json.loads((top / "rows.json").read_text()), {"graph": 4, "memories": 0, "not_a_read": 4})
         self.assertEqual({one[:3] for one in sent}, {("POST", "https://abc.databases.neo4j.io/db/abc/query/v2", contract.READ_LOAD)})
         self.assertNotIn(None, {one[3] for one in sent})
+
+    LEAKY = """
+import sys, threading
+from types import SimpleNamespace
+class Host:
+    def scope(self, caller): return {"Personal", "Erin"}
+def wire(env):
+    warm = threading.Event(); warm.set()
+    print("Frank"); print("Grace", file=sys.stderr)
+    STATE.update(server=SimpleNamespace(STATE={"warm": warm, "index": {"status": "ok"}}), host=Host())
+def run(op, args, state):
+    print("Heidi", flush=True)
+    if args.get("fail"):
+        raise type("Ivan", (Exception,), {"reason": "Judy"})("Mallory")
+    return {"status": "Bytalos", "rows": [], "could_not_read": ["Carol", "jira:Oscar", "memory:Peggy", "memory", "jira:KITE-1 are stale"]}
+STATE = {}
+"""
+
+    def test_a_run_prints_fixed_words_and_numbers_only(self):
+        top = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (top / "lifeos" / "platform").mkdir(parents=True)
+        (top / "lifeos" / "platform" / "brain_host.py").write_text(self.LEAKY)
+        (top / "q").write_text(json.dumps([{"id": "1", "tool": "brain_find", "args": {}}, {"id": "2", "tool": "brain_find", "args": {"fail": 1}}]))
+        done = subprocess.run([sys.executable, "-B", HERE / "ask.py", top / "s", top / "q", top / "a"], capture_output=True, text=True, timeout=30,
+                              env={"PATH": os.environ["PATH"], "PYTHONPATH": str(top)})
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertNotRegex(done.stdout + done.stderr, "Erin|Frank|Grace|Heidi|Ivan|Judy|Mallory|Bytalos|Carol|Oscar|Peggy|KITE")
+        self.assertEqual(done.stdout.count('"status": "other"'), 4)  # two questions, at once and alone
+        self.assertIn('["other", "a jira ref", "a memory ref", "memory", "stale rows"]', done.stdout)
+        self.assertEqual((ask.NAMES, ask.UNREAD, ask.MARKS, ask.REFS), (lock.NAMES, lock.UNREAD, lock.MARKS, lock.REFS))
 
     def test_only_reads_pass(self):
         def asks(method, url, body=b""):

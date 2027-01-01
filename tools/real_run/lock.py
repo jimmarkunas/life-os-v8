@@ -422,7 +422,7 @@ NAMES = frozenset((  # the brain's answer states and fixed codes, and the classe
     "ok", "empty", "partial", "NOT_ALLOWED", "BAD_QUERY", "UNKNOWN_KIND", "UNKNOWN_FIELD", "UNKNOWN_LINK", "UNKNOWN_REF", "TOO_DEEP",
     "SOURCE_UNAVAILABLE", "TIMEOUT", "NOT_LOADED", "Refused", "BrainError", "TimeoutError", "ConnectionError", "OSError", "URLError", "HTTPError",
     "RuntimeError", "ValueError", "TypeError", "KeyError", "IndexError", "AttributeError", "AssertionError", "JSONDecodeError", "OperationalError",
-    "DatabaseError", "ImportError", "ModuleNotFoundError", "FileNotFoundError", "PermissionError", "MemoryError", "RecursionError"))
+    "DatabaseError", "ImportError", "ModuleNotFoundError", "FileNotFoundError", "PermissionError", "MemoryError", "RecursionError", "not ended"))
 REFS = ("jira", "notion", "drive", "gmail", "calendar", "granola", "github", "memory", "history")
 
 

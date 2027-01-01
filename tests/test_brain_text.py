@@ -147,7 +147,7 @@ class Text(unittest.TestCase):
                              "CREATE TABLE passage (id INTEGER PRIMARY KEY, page, vector);"
                              "CREATE VIRTUAL TABLE words USING fts5 (title, heading, text);")  # fmt: skip
             nodes = [(free, "", 0), (gone, "", 1), (BELOW, "page_id:" + OLD, 0), (OLD, "", 0), (GUIDE, "", 0)]
-            db.executemany("INSERT INTO node VALUES (?, 'page', ?, ?, '')", nodes)
+            db.executemany("INSERT INTO node VALUES (?, 'page_id', ?, ?, '')", nodes)
             db.executemany("INSERT INTO page VALUES (?, '2027-02-01', 1)", [(free,), (gone,), (BELOW,), (GUIDE,)])
             lines = [(free, "A kite needs wind."), (free, "Wind from behind."), (gone, "A kite needs a storm."),
                      (BELOW, "Test answer: a kite needs rain."), (GUIDE, "Old copy: a kite needs wind.")]  # fmt: skip
@@ -753,7 +753,7 @@ class Text(unittest.TestCase):
     def v7_page(self, ident, parent, said=None):
         """A page (or, without text, a block) as V7's section file holds it."""
         with sqlite3.connect(self.host.sections()) as db:
-            db.execute("INSERT OR REPLACE INTO node VALUES (?, 'page', ?, 0, '')", (ident, parent))
+            db.execute("INSERT OR REPLACE INTO node VALUES (?, ?, ?, 0, '')", (ident, "page_id" if said else "block_id", parent))
             if said:
                 db.execute("INSERT INTO page VALUES (?, '2027-02-01', 1)", (ident,))
                 n = db.execute("SELECT max(id) + 1 FROM passage").fetchone()[0]
@@ -763,6 +763,22 @@ class Text(unittest.TestCase):
     def reindex(self):
         with mock.patch("brain.sources.SOURCES_MARK", MARK), mock.patch.object(load, "workspaces", rule, create=True):
             return text.index(self.host)
+
+    def test_a_page_added_below_a_held_page_whose_edit_time_stays_is_held_at_the_next_pass(self):
+        new, block, deep = "c" * 32, "d" * 32, "e" * 32
+        self.v7_page(new, "page_id:" + GUIDE, "The regatta moved to autumn.")
+        self.v7_page(block, "page_id:" + KID)  # a toggle
+        self.v7_page(deep, "block_id:" + block, "The regatta needs a permit.")
+        self.host.blocks[GUIDE] = [*self.host.blocks[GUIDE], {"id": new, "type": "child_page", "child_page": {"title": "Regatta"}}]
+        self.host.blocks[KID] = [*self.host.blocks[KID], {"id": deep, "type": "child_page", "child_page": {"title": "Permit"}}]
+        self.host.blocks[new], self.host.blocks[deep] = [para("The regatta moved to autumn.")], [para("The regatta needs a permit.")]
+        asked = lambda: {p["ref"] for p in text.brain_search(self.host, "pat", "regatta moved autumn permit")["passages"]}
+        self.assertFalse({f"notion:{new}", f"notion:{deep}"} & asked())
+        self.assertEqual(self.reindex()["status"], "ok")
+        self.assertLessEqual({f"notion:{new}", f"notion:{deep}"}, asked())
+        self.host.calls.clear()
+        self.reindex()  # now their lists name them, so nothing is read a second time
+        self.assertFalse([c for c in self.host.calls if str(c).startswith((f"blocks/{GUIDE}", f"blocks/{KID}"))])
 
     def test_no_page_below_an_out_page_is_found_or_read_also_two_levels_down_and_when_v7_holds_it(self):
         one, block, two, three = "c" * 32, "d" * 32, "e" * 32, "f" * 32
@@ -884,7 +900,7 @@ class Text(unittest.TestCase):
         with sqlite3.connect(self.host.sections()) as db:
             for n in range(100, 130):
                 line = f"how to fly a kite note {n}"
-                db.execute("INSERT INTO node VALUES (?, 'page', '', 0, '')", (f"{n:032d}",))
+                db.execute("INSERT INTO node VALUES (?, 'page_id', '', 0, '')", (f"{n:032d}",))
                 db.execute("INSERT INTO page VALUES (?, '2027-02-01', 1)", (f"{n:032d}",))
                 db.execute("INSERT INTO passage VALUES (?, ?, ?)", (n, f"{n:032d}", text._small(self.host.embed(line, False))))
                 db.execute("INSERT INTO words (rowid, title, heading, text) VALUES (?, 'Posting', ?, ?)", (n, str(n), line))
@@ -895,7 +911,7 @@ class Text(unittest.TestCase):
     def test_search_holds_back_a_v7_page_that_names_tgp(self):
         page = "c" * 32
         with sqlite3.connect(self.host.sections()) as db:
-            db.execute("INSERT INTO node VALUES (?, 'page', '', 0, '')", (page,))
+            db.execute("INSERT INTO node VALUES (?, 'page_id', '', 0, '')", (page,))
             db.execute("INSERT INTO page VALUES (?, '2027-02-01', 1)", (page,))
             for n, (head, line) in enumerate((("Wind", "A kite needs a long tail."), ("Owner", "Filed for TGP.")), 100):
                 db.execute("INSERT INTO passage VALUES (?, ?, ?)", (n, page, text._small(self.host.embed(line, False))))

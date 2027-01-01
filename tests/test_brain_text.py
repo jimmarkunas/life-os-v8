@@ -1003,6 +1003,29 @@ class Text(unittest.TestCase):
         self.assertEqual([p["ref"] for p in text._turns([close], current, 8)], [close["ref"], "jira:SYN-3"])
         self.assertEqual([p["ref"] for p in text._turns([close, stale], current, 8)][0], "jira:SYN-3")
 
+    def test_a_ticket_the_question_means_by_its_everyday_name_is_shown_and_one_with_common_words_is_not(self):
+        names = ("Oar Varnish Shed — plan and test the approved 9 steps", "Draft Harbour Charter (approved by all)", "Get Nell sailing letter", "LinkedIn Plan - 4/18",
+                 "Move the boats to Harbour Town", "Declare harbour move window at the review", "Q1 Rowing goal: a plan for LinkedIn, five tests a week", "Shed",
+                 *(f"LinkedIn plan {n}: harbour move test for Q1" for n in range(9)), *(f"Filler{n} chore{n}" for n in range(90)))
+        held = _held({n: {"ws": "Personal", "kind": "Task", "key": f"SYN-{n}", "name": name, "source": "jira:synthetic", "source_version": "2027-12-30",
+                          "status": "To Do"} for n, name in enumerate(names)})
+        meant = lambda question: {r["ticket"] for r in held.records.values() if r["id"] in text._meant(question, list(held.records.values()))}
+        for question, tickets in (
+                ("How is the oar varnish shed?", {"SYN-0"}), ("What is the status of Oar Varnish?", {"SYN-0"}), ("Is the harbour charter done?", {"SYN-1"}),
+                ("When is Nell's letter due?", {"SYN-2"}), ("When is my Q1 rowing goal due?", {"SYN-6"}), ("is syn-4 open", {"SYN-4"}),
+                ("Tell me about oar varnish", set()), ("What is the status of the test plan?", set()), ("Which tasks are due in Q1?", set()),
+                ("What is the status of my LinkedIn?", set()), ("How do I plan for LinkedIn?", set()), ("When do I move to the harbour?", set())):
+            with self.subTest(question):
+                self.assertEqual(meant(question), tickets)
+        page = text._passage(f"notion:{1:032x}", "notion", "Personal", "Page", "", ("How the kite is folded", False), "2027-12-21", 0.9)
+        pages = [{**page, "ref": f"notion:{n:032x}", "score": 0.9 - n / 100} for n in range(9)]
+        with mock.patch.object(text.graph, "_graph", return_value=held), mock.patch.object(text, "_v8", side_effect=lambda *a: [] if a[-1] else [dict(p) for p in pages]):
+            shown = text.brain_search(self.host, "pat", "What is the status of Oar Varnish?")["passages"]
+            other = text.brain_search(self.host, "pat", "How is the kite folded?")["passages"]
+        self.assertEqual((shown[0]["ref"], shown[0]["basis"], shown[0]["heading"]), ("jira:SYN-0", "confirmed", "Current owner record"))  # no passage led to it
+        self.assertNotIn("asked", shown[0])
+        self.assertFalse([p for p in [*shown[1:], *other] if p.get("owner_current")])
+
     def test_of_two_pages_that_answer_about_equally_well_the_later_goes_first(self):
         row = lambda ref, score, edited, ws="Personal": {"ref": ref, "source": "notion", "ws": ws, "score": score, "edited": edited}
         order = lambda *rows: [p["ref"] for p in text._turns(list(rows), [], 8)]

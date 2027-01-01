@@ -47,6 +47,7 @@ TURN, END, CALL, VECTORS, PART, ROWS = 8.0, 11.0, 4.0, 1000, 5000, 60000
 TOGETHER = 10  # memories that warm() asks for at once
 READ_MEMORIES = 10  # the nearest memories that brain_read of a memory ref gives
 QUESTION_BATCH = 0.05  # give simultaneous callers one short turn to join the same embedding request
+QUESTIONS = 8  # in one call at most: on the server twelve took 2.7 of the client's 3 seconds, and twenty at once all lost their vectors
 SETTLED = 120  # seconds after its last edit from which a page's edit time, which Notion gives by the minute, tells every later edit
 # the questions that wait for the model; hash of a memory's text -> its vector
 _MODEL, _BUSY, _ASKING, _VECTORS = threading.Condition(), [False], [], OrderedDict()
@@ -372,7 +373,7 @@ def _call(host, batch):
 
 def _meanings(host, texts, query, until):
     """-> an _Ask for each question, or for each memory, with its vector (small for a memory), from the one local model, which
-    answers in turn, questions first. What waits when it is free goes in one call, up to PIECE characters; memories only where
+    answers in turn, questions first. What waits when it is free goes in one call, up to PIECE characters and QUESTIONS questions; memories only where
     the host can do that. Waits until `until`, and for a call CALL seconds at most; what has no vector then is not `done`. A call
     that was given up keeps its turn until it ends (the client has its own limit), so two never run at once, and a memory's
     vector that comes late is still held. A memory whose text was seen before needs no call; only a hash of the text is held."""
@@ -401,7 +402,7 @@ def _meanings(host, texts, query, until):
                 batch, size = mine[:1], len(mine[0].text)
                 for ask in [*mine[1:], *(a for a in _ASKING if a not in mine)] if query or hasattr(host, "embed_memories") else ():
                     same = (ask.key is None) == query and (query or all(ask.key != a.key for a in batch))
-                    if same and size + len(ask.text) <= PIECE:
+                    if same and size + len(ask.text) <= PIECE and not (query and len(batch) >= QUESTIONS):
                         batch.append(ask)
                         size += len(ask.text)
                 threading.Thread(target=_call, args=(host, batch), daemon=True).start()  # it ends only after this lets the lock go

@@ -963,8 +963,16 @@ def _memory(host, caller, question, query, allowed, n, until):
         for m, ask in zip(held, asks) if ask.vector
     ]
     _stage(host, None)
-    # the nearest five of all the store gave, not the first five in its order
-    return sorted(found, key=lambda p: -p["score"])[: min(n, 5)], len(found) < len(held)
+    # the nearest five of all the store gave, not the first five in its order; and with them the one that holds most of the
+    # question's own words (two and half of them at least): what a plain question asks for may be nearer in words than in sense
+    nearest = sorted(found, key=lambda p: -p["score"])[: min(n, 5)]
+    want = _said(question)
+    worded = max(found, key=lambda p: (len(want & _said(p["text"])), p["score"]), default=None)
+    if worded and len(want & _said(worded["text"])) >= max(2, (len(want) + 1) // 2):
+        worded["worded"] = True
+        if worded not in nearest:
+            nearest[-1:] = [worded]
+    return nearest, len(found) < len(held)
 
 
 def warm(host):
@@ -1042,33 +1050,95 @@ def _dated(host, question):
     return f"{question} ({'; '.join(means[w] for w in said)})"
 
 
-def _turns(own, rest, n):
+_SMALL = frozenset("the and for with about from that this what which who when where why how are was were has have had not but "
+                   "does did do is it its his her our your you jim say says said".split())  # fmt: skip
+NEAR = 0.03  # two passages this close in meaning answer about equally well
+
+
+def _said(text):
+    """The words that say what a text is about, without a plural's ending."""
+    return {w[:-1] if len(w) > 3 and w.endswith("s") else w for w in re.findall(r"\w+", text.casefold())
+            if (len(w) > 2 or any(map(str.isdigit, w))) and w not in _SMALL}
+
+
+def _asked(question, record):
+    """Whether the question itself names the record: by its ticket, or by every word of a name of two words at least."""
+    name = _said(str(record.get("title") or ""))
+    keys = set(_TICKET_MENTION.findall(f"{record['ref']}\n{record.get('text') or ''}"))
+    return bool(keys & set(_TICKET_MENTION.findall(question.upper())) or len(name) >= 2 and name <= _said(question))
+
+
+def _newer_first(every):
+    """Of two pages of one workspace that answer about equally well, the one edited later goes first. It says nothing of what
+    either holds: each passage carries its own date."""
+    day = lambda p: str(p.get("edited") or "")[:10]
+    page = lambda p: p["source"] != "memory" and not p.get("owner_current")
+    for i in range(len(every)):
+        for j in range(len(every) - 1, i, -1):
+            late = every[j]
+            if page(late) and all(page(p) and p.get("ws") == late.get("ws") and day(p) and day(p) < day(late)
+                                  and p["score"] - late["score"] <= NEAR for p in every[i:j]):
+                every.insert(i, every.pop(j))
+                break
+    return every
+
+
+def _places(every, history, records, asked, n):
+    """A record's current values, placed by what earned them a place: the question names the record, or a passage among the
+    first `n` is the record's own or is corrected by it. Any other record follows every passage, so it takes no one's place."""
+    later = []
+    for record in sorted(records, key=lambda p: p["score"]):  # the nearest is placed last, so it stands first
+        ref = record["ref"]
+        refs = {ref, *(f"jira:{key}" for key in _TICKET_MENTION.findall(record.get("text") or ""))}
+        differ = {c.get("source") for c in record.get("conflicts", ())}
+        corrects = lambda p: (p["ref"] in differ or (p.get("superseded_by") or {}).get("ref") == ref
+                              or any(c.get("record_ref") == ref for c in p.get("record_claims", ())))
+        at = next((i for i, p in enumerate(every[:n]) if p["ref"] in refs or corrects(p)), None)
+        floor = every[n - 1]["score"] if len(every) >= n else 0
+        gone = max((p["score"] for p in history if corrects(p) and p["score"] >= floor), default=None)
+        if ref in asked:
+            at = 0
+        elif at is None and gone is not None:  # the corrected passage left for history: the record takes the place it earned
+            at = next((i for i, p in enumerate(every) if p["score"] <= gone), len(every))
+        if at is None:
+            later.insert(0, record)
+            continue
+        older = next((i for i, p in enumerate(every) if p.get("older_than", {}).get("ref") == ref), at)
+        every.insert(min(at, older), record)
+    return every + later
+
+
+def _turns(own, rest, n, asked=()):
     """His listed documents and everything else in turn, the closer of each two first. By score alone, the far larger body
     of other pages (job postings, plans) reads like a question and pushes his documents out of the answer. Each document
-    has one place before any has a second, and the best memory is among the first `n` when it is as near as one of them."""
+    has one place before any has a second. Among the first `n` are the best memory, when it is as near as one of them, and
+    the memory that holds the question's words."""
     near = lambda p: (p.get("basis") == "superseded", -p["score"], not p.get("owner_current", False))
-    own, rest = sorted(own, key=near), sorted(rest, key=near)
+    records = [p for p in [*own, *rest] if p.get("owner_current")]
+    own, rest = (sorted((p for p in lane if not p.get("owner_current")), key=near) for lane in (own, rest))
     every = [p for pair in itertools.zip_longest(own, rest) for p in sorted((x for x in pair if x), key=near)]
     history = [p for p in every if p.get("basis") == "superseded"]  # takes no document's place and no memory's
     seen, first, further = set(), [], []
     for p in (p for p in every if p.get("basis") != "superseded"):
-        # a record's current values are not a section of the document that has its ref
-        document = id(p) if p["source"] == "memory" else (p["ref"], bool(p.get("owner_current")))
+        document = id(p) if p["source"] == "memory" else p["ref"]
         (further if document in seen else first).append(p)
         seen.add(document)
-    every = first + further
-    for record in [p for p in every if p.get("owner_current")]:  # the record stands before what is older than it
-        older = next((i for i, p in enumerate(every) if p.get("older_than", {}).get("ref") == record["ref"]), len(every))
-        if older < every.index(record):
-            every.remove(record)
-            every.insert(older, record)
+    every = _places(_newer_first(first + further), history, records, set(asked), n)
     shown = every[:n]
-    best = max((p for p in every if p["source"] == "memory"), key=lambda p: p["score"], default=None)
-    if best and len(shown) > 1 and best not in shown and best["score"] >= min(p["score"] for p in shown):
-        every.remove(best)
-        if every[n - 1].get("owner_current") and best.get("older_than", {}).get("ref") == every[n - 1]["ref"]:
-            every.insert(n - 2, every.pop(n - 1))
-        every.insert(n - 1, best)
+    memories = [p for p in every if p["source"] == "memory"]
+    best = max(memories, key=lambda p: p["score"], default=None)
+    wanted = [] if not best or len(shown) < 2 or best["score"] < min(p["score"] for p in shown) else [best]
+    wanted += [p for p in memories if p.get("worded") and p is not best]
+    wanted = [p for p in wanted if p not in shown][: max(0, n - 1)]
+    if wanted:
+        at = n - len(wanted)
+        for p in wanted:
+            every.remove(p)
+        older = {p.get("older_than", {}).get("ref") for p in wanted}
+        for i in range(at, min(n, len(every))):  # a record stands before what is older than it: it is not the one pushed out
+            if every[i].get("owner_current") and every[i]["ref"] in older:
+                every.insert(max(0, at - 1), every.pop(i))
+        every[at:at] = wanted
     return every + history
 
 
@@ -1147,7 +1217,10 @@ def brain_search(host, caller, question, workspace=None, limit=None):
             _stage(host, None)
     held = _allowed(host, caller, workspace)  # again before the answer leaves
     current, owner_failed, truth_differ = _truth(host, caller, own + rest, held, began + END)
-    every = _turns([p for p in own if p["ws"] in held], [p for p in [*rest, *current] if p["ws"] in held], n)
+    every = _turns([p for p in own if p["ws"] in held], [p for p in [*rest, *current] if p["ws"] in held], n,
+                   {p["ref"] for p in current if _asked(question, p)})
+    for p in every:
+        p.pop("worded", None)
     current_rows = [p for p in every if p.get("basis") != "superseded"]
     history = [p for p in every if p.get("basis") == "superseded"]
     found = [*current_rows[:n], *history[:max(0, n - min(n, len(current_rows)))]]
@@ -1166,7 +1239,7 @@ def brain_search(host, caller, question, workspace=None, limit=None):
                 superseded_history.append(item)
     selected = {id(p) for p in found}
     least = min((p["score"] for p in current_rows[:n]), default=0)
-    beyond = [{k: p[k] for k in ("ref", "title", "edited")} for p in current_rows if id(p) not in selected and p["score"] >= least]
+    beyond = [{k: p[k] for k in ("ref", "title", "edited")} for p in current_rows if id(p) not in selected and not p.get("owner_current") and p["score"] >= least]
     _stage(host, "checked records")
     try:
         _mark(host, found, held)

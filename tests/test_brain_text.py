@@ -235,7 +235,7 @@ class Text(unittest.TestCase):
         self.host.memory = lambda caller, question: []
         every = self.served(limit=20)
         self.assertNotIn("found_but_left_out", every["check"])
-        with mock.patch.object(text, "_turns", side_effect=lambda own, rest, n: sorted(own + rest, key=lambda p: p["score"])):
+        with mock.patch.object(text, "_turns", side_effect=lambda own, rest, n, asked=(): sorted(own + rest, key=lambda p: p["score"])):
             got = self.served(limit=1)  # the weakest is shown, so each other one is as near
         left, shown = got["check"]["found_but_left_out"], got["passages"][0]["ref"]
         self.assertTrue(left["count"] == len(left["first"]) >= 1)
@@ -925,7 +925,52 @@ class Text(unittest.TestCase):
         old = {"older_than": {"ref": "r", "date": "2027-01-01"}}
         own = [row("d1", 0.9, **old), row("x", 0.6), row("y", 0.55)]
         rest = [row("r", 0.5, owner_current=True), row("memory:q", 0.52, "memory")]
-        self.assertEqual([p["ref"] for p in text._turns(own, rest, 3)][:3], ["r", "d1", "memory:q"])
+        self.assertEqual([p["ref"] for p in text._turns(own, rest, 3, {"r"})][:3], ["r", "d1", "memory:q"])
+
+    def test_a_record_the_question_did_not_ask_for_takes_no_place_from_a_page(self):
+        from types import SimpleNamespace
+
+        records = {f"Personal/Task:SYN-{i}": {"id": f"Personal/Task:SYN-{i}", "ws": "Personal", "kind": "Task", "key": f"SYN-{i}",
+                                              "name": f"Varnish oar {i}", "source": "jira:synthetic", "source_version": "2027-12-30",
+                                              "status": "To Do"} for i in range(1, 4)}
+        page = lambda n, words, score: text._passage(f"notion:{n:032x}", "notion", "Personal", "Page", "", (words, False),
+                                                     "2027-12-21", score)
+        loose, close = page(1, "Loose ends: SYN-1 SYN-2 SYN-3", 0.9), page(2, "How the kite is folded", 0.8)
+        with mock.patch.object(text.graph, "_graph", return_value=SimpleNamespace(records=records)):
+            current, _, _ = text._truth(self.host, "pat", [loose, close], {"Personal"}, time.monotonic() + 1)
+        got = lambda question: [p["ref"] for p in text._turns([loose, close], current, 8,
+                                                              {p["ref"] for p in current if text._asked(question, p)})]
+        pages = [loose["ref"], close["ref"]]
+        self.assertEqual(got("how is the kite folded")[:2], pages)
+        self.assertEqual(got("is SYN-2 open")[:3], ["jira:SYN-2", *pages])  # asked for by its key
+        self.assertEqual(got("when do we varnish oar 3")[:2], ["jira:SYN-3", pages[0]])  # by its whole name, and no other
+        # a page whose line the record corrects: the record stands right before it
+        stale = page(3, "SYN-3 status: Done", 0.85)
+        with mock.patch.object(text.graph, "_graph", return_value=SimpleNamespace(records=records)):
+            current, _, _ = text._truth(self.host, "pat", [close, stale], {"Personal"}, time.monotonic() + 1)
+        # the corrected page did not earn a place, so neither does the record; when it does, the record stands first
+        self.assertEqual([p["ref"] for p in text._turns([close], current, 8)], [close["ref"], "jira:SYN-3"])
+        self.assertEqual([p["ref"] for p in text._turns([close, stale], current, 8)][0], "jira:SYN-3")
+
+    def test_of_two_pages_that_answer_about_equally_well_the_later_goes_first(self):
+        row = lambda ref, score, edited, ws="Personal": {"ref": ref, "source": "notion", "ws": ws, "score": score, "edited": edited}
+        order = lambda *rows: [p["ref"] for p in text._turns(list(rows), [], 8)]
+        september, december = row("sep", 0.80, "2027-09-01"), row("dec", 0.78, "2027-12-01")
+        self.assertEqual(order(september, december), ["dec", "sep"])
+        self.assertEqual(order(september, row("dec", 0.76, "2027-12-01")), ["sep", "dec"])  # clearly the better match stays
+        self.assertEqual(order(september, row("dec", 0.79, "2027-12-01", "TGP")), ["sep", "dec"])  # another workspace
+        self.assertEqual(order(september, row("dec", 0.79, "")), ["sep", "dec"])  # no date, no move
+
+    def test_the_memory_that_holds_the_questions_words_has_a_place_beside_the_nearest(self):
+        texts = ["zinc lantern marmot otter", "zinc lantern marmot", "Correction: after a long talk by the water over many other small matters that evening, the sail colour Pat prefers is green"]
+        self.host.memory = lambda caller, question: [{"text": t, "source": "memory", "day": "2027-03-01"} for t in texts]
+        with text._own(self.host) as db:
+            for i in range(9):
+                text._put(self.host, db, f"notion:{i:032x}", "Personal", f"notion:{i:032x}", f"Lantern {i}", "2027-01-01",
+                          [("", f"zinc lantern marmot otter {i}")])
+        got = text.brain_search(self.host, "pat", "zinc lantern marmot: which sail colour does Pat prefer?", limit=3)
+        self.assertIn(texts[2], [p["text"] for p in got["passages"]])
+        self.assertFalse([p for p in got["passages"] if "worded" in p])
 
     def test_the_nearest_memory_is_found_wherever_the_store_put_it(self):
         texts = [f"Plain filler {n}" for n in range(7)] + ["zinc marmot lantern"]

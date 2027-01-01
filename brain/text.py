@@ -1411,10 +1411,15 @@ def _explicit_identity(passage):
     return bool(keys or _PAGE_ID.search(body))
 
 
+def _number(record):
+    """A record's ticket number; its key, which for a record of the graph is a hash, only when it has none."""
+    return str(record.get("ticket") or record.get("key") or "")
+
+
 def _record_ref(record):
     source, key = str(record.get("source") or ""), str(record.get("key") or "")
     if source.startswith("jira:") and key:
-        return f"jira:{key}"
+        return f"jira:{_number(record)}"
     if source.startswith("notion:") and key:
         return f"notion:{key.replace('-', '')}"
     if source and key:
@@ -1425,7 +1430,7 @@ def _record_ref(record):
 def _tokens(record):
     """The record's key and id, as they may stand in a text."""
     ident = str(record.get("id") or "")
-    return [t for t in dict.fromkeys((ident, ident.rsplit(":", 1)[-1], str(record.get("key") or ""))) if t]
+    return [t for t in dict.fromkeys((ident, ident.rsplit(":", 1)[-1], str(record.get("key") or ""), str(record.get("ticket") or ""))) if t]
 
 
 def _word(token):
@@ -1514,8 +1519,8 @@ def _owner_passage(record, related):
         return None
     fields = [f.removesuffix("[]") for f in FIELDS.get(record.get("kind"), ())]
     details = [f"{field}: {record[field]}" for field in fields if record.get(field) not in (None, "", "unknown", [])]
-    text = "\n".join([str(record.get("name") or record.get("key") or record.get("kind") or "record"), *details])
-    return {"ref": ref, "source": ref.partition(":")[0], "ws": record.get("ws"), "title": record.get("name") or record.get("key") or "record",
+    text = "\n".join([str(record.get("name") or _number(record) or record.get("kind") or "record"), *details])
+    return {"ref": ref, "source": ref.partition(":")[0], "ws": record.get("ws"), "title": record.get("name") or _number(record) or "record",
             "heading": "Current owner record", "text": text, "more": False, "edited": version or "", "score": max((p.get("score", 0) for p in related), default=0),
             "basis": "confirmed" if version else "unknown", "owner": ref, "owner_current": True,
             "conflicts": list(record.get("conflicts", ())), "missing": [] if version else ["owner revision"],
@@ -1562,7 +1567,7 @@ def _truth(host, caller, passages, allowed, until, records=None):
         for record in matched[id(p)]:
             by_record.setdefault(record["id"], (record, []))[1].append(p)
 
-    current, differ, failed, older = [], [], [], {}
+    current, differ, failed, older, newer = [], [], [], {}, set()  # newer: the owner's text against its record
     resolved = {id(p): [] for p in passages}
     for record, related in by_record.values():
         record_owner = _record_owner(record)
@@ -1575,7 +1580,7 @@ def _truth(host, caller, passages, allowed, until, records=None):
         if unknown_owner:
             failed.append(owner_ref or "owner")
 
-        title = str(record.get("name") or record.get("key") or record.get("id"))
+        title = str(record.get("name") or _number(record) or record.get("id"))
         stated = []  # (what the owner's text says it replaces, the day it says so)
         if not unknown_owner:
             _stage(host, "replacement statements")
@@ -1611,6 +1616,18 @@ def _truth(host, caller, passages, allowed, until, records=None):
                          if passage_day < owner_day and record.get(field) not in (None, "") and not _same_value(field, value, record[field])}
                 alone = not any(_record_ref(o) != owner_ref and _on(o, line) for o in matched[id(p)])
                 dates = [_span(a, b) for _, _, a, b in _dates(line)]
+                # The ticket's own text, edited since the record was read, says otherwise: neither stands alone.
+                if p.get("ref") == owner_ref and passage_day >= owner_day:
+                    for field, value in vals.items():
+                        if record.get(field) in (None, "") or _same_value(field, value, record[field]):
+                            continue
+                        newer.add(id(p))
+                        conflict = {"field": field, "value": value, "source": owner_ref, "date": passage_day}
+                        if conflict not in owner_item["conflicts"]:
+                            owner_item["conflicts"].append(conflict)
+                            differ.append({"about": title, "field": field, "values": [
+                                {"value": record[field], "source": owner_ref, "date": owner_day},
+                                {"value": value, "source": owner_ref, "date": passage_day}]})
                 for field, value in vals.items():
                     when = next((day for old, day in stated if old == value.casefold() and day > passage_day), None)
                     if when:
@@ -1639,13 +1656,13 @@ def _truth(host, caller, passages, allowed, until, records=None):
                          why_it_matters="the current owner could not be established")
             for field, values in field_sources.items():
                 if len(set(values.values())) > 1:
-                    differ.append({"about": str(record.get("name") or record.get("key") or record.get("id")), "field": field,
+                    differ.append({"about": str(record.get("name") or _number(record) or record.get("id")), "field": field,
                                    "values": [{"value": value, "source": src,
                                                "date": next((p.get("edited", "")[:10] or "unknown" for p in related if p.get("ref") == src), "unknown")}
                                               for src, value in values.items()]})
         elif record.get("conflicts"):
             for conflict in record["conflicts"]:
-                differ.append({"about": str(record.get("name") or record.get("key") or record.get("id")), "field": conflict["field"],
+                differ.append({"about": str(record.get("name") or _number(record) or record.get("id")), "field": conflict["field"],
                                "values": [{"value": record.get(conflict["field"], "unknown"), "source": owner_ref, "date": owner_day or "unknown"},
                                           {"value": conflict["value"], "source": conflict["source"], "date": conflict["date"]}]})
     for p in passages:
@@ -1666,11 +1683,12 @@ def _truth(host, caller, passages, allowed, until, records=None):
         if any(not _record_owner(r) or not r.get("source_version") for r in related_records):
             p.update(basis="unknown", owner=_record_ref(first) or "unknown", missing=["current owner"],
                      why_it_matters="the current owner could not be established")
-        elif (not claims and len(related_records) == 1 and p.get("ref") == _record_ref(first)
+        elif (not claims and id(p) not in newer and len(related_records) == 1 and p.get("ref") == _record_ref(first)
               and str(p.get("edited") or "")[:10] >= str(first.get("source_version"))[:10]):
             p.update(basis="confirmed", owner=_record_ref(first), why_it_matters="the owning source states this record value")
         else:
             why = (f"edited before the date of {older[id(p)]['ref']}, {older[id(p)]['date']}" if id(p) in older
+                   else "states a value the owner record does not have" if id(p) in newer
                    else "the passage is tied to the record but is not its current owner")
             p.update(basis="unverified", owner=_record_ref(first) or "unknown", why_it_matters=why)
     return current, list(dict.fromkeys(failed)), differ

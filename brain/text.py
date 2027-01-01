@@ -378,7 +378,7 @@ def _meanings(host, texts, query, until):
         _ASKING.extend(asks)
         try:
             while True:
-                for ask in asks:
+                for ask in [*asks, *_ASKING]:  # also those of a caller that has not woken yet, or this one sends them again
                     if not ask.done and ask.key in _VECTORS:
                         _VECTORS.move_to_end(ask.key)
                         ask.vector, ask.done = _VECTORS[ask.key], True

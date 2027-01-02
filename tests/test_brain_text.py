@@ -201,6 +201,46 @@ class Text(unittest.TestCase):
         self.assertEqual(batches, [6])
         self.assertTrue(all(got["status"] == "ok" and got["passages"] for got in found))
 
+    def test_thirty_nine_searches_do_not_let_earlier_lanes_spend_the_shared_deadline(self):
+        """Every retrieval lane gets the same search deadline, even at the full examiner load."""
+        def slow_words(*args, **kwargs):
+            time.sleep(0.3)
+            return []
+
+        def slow_memory(caller, question):
+            time.sleep(0.3)
+            return []
+
+        self.host.memory = slow_memory
+        batches, batch_lock = [], threading.Lock()
+
+        def shared_turn(questions):
+            with batch_lock:
+                batches.append(len(questions))
+            time.sleep(0.15)
+            return [self.host.embed(question, True) for question in questions]
+
+        self.host.embed_questions = shared_turn
+
+        def search(n):
+            timed = text.Timed(self.host)
+            return text.brain_search(timed, "pat", f"launch kite {n}"), timed
+
+        with (mock.patch.multiple(text, TURN=1.0, END=0.9,
+                                  LIMITS={"tickets": 5.0, "pages": 5.0, "memory": 5.0,
+                                          "graph": 5.0, "notion": 5.0, "index": 5.0}),
+              mock.patch.object(text, "_v8", return_value=[]),
+              mock.patch.object(text, "_v7", return_value=[]),
+              mock.patch.object(text, "_v8_words", side_effect=slow_words),
+              mock.patch.object(text, "_v7_words", side_effect=slow_words),
+              ThreadPoolExecutor(39) as pool):
+            found = list(pool.map(search, range(39)))
+
+        self.assertEqual([got["could_not_read"] for got, _ in found], [[]] * 39)
+        self.assertTrue(all("memory" in timed.parallel_stages for _, timed in found))
+        self.assertEqual(sum(batches), 39)
+        self.assertLessEqual(max(batches), text.QUESTIONS)
+
     def test_question_embedding_timeout_keeps_word_matches_and_names_embedding(self):
         embed, finished = self.host.embed, threading.Event()
         self.host.memory = lambda caller, question: []

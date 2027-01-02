@@ -1542,7 +1542,7 @@ def _search(host, caller, question, workspace, limit):
     finally:
         _stage(host, None)
 
-    def memory():
+    def memory(host):
         if V7_WS not in allowed:
             return []
         found, partial = _memory(host, caller, question, query, allowed, n, began + END)
@@ -1550,7 +1550,7 @@ def _search(host, caller, question, workspace, limit):
             failed.append("memory")
         return found
 
-    def both(name, meaning, words, source):
+    def both(host, name, meaning, words, source):
         """Every eligible search is asked by meaning and by words, and the two rankings are fused. The words have their own limit
         (LIMITS, inside END); a ranking that cannot be read is named, and the other stands alone."""
         if query is None:
@@ -1568,29 +1568,45 @@ def _search(host, caller, question, workspace, limit):
             failed.append(name)
         return _fuse(ranked[0] or [], ranked[1] or [], n)
 
-    def v8(records):
-        return both("v8 records" if records else "v8 index", lambda: _v8(host, query, allowed, n * POOL, records),
+    def v8(host, records):
+        return both(host, "v8 records" if records else "v8 index", lambda: _v8(host, query, allowed, n * POOL, records),
                     lambda: _v8_words(host, question, allowed, n * POOL, records, began + END), "index")
 
-    def notion():
+    def notion(host):
         if V7_WS not in allowed:
             return []
-        return both("notion sections", lambda: _v7(host, query, allowed, n * POOL), lambda: _v7_words(host, question, allowed, n * POOL, began + END), "notion")
+        return both(host, "notion sections", lambda: _v7(host, query, allowed, n * POOL),
+                    lambda: _v7_words(host, question, allowed, n * POOL, began + END), "notion")
 
     reads = (
-        ("v8 index", own, lambda: v8(False)),
+        ("v8 index", own, lambda host: v8(host, False)),
         ("notion sections", rest, notion),
-        ("v8 records", rest, lambda: v8(True)),
+        ("v8 records", rest, lambda host: v8(host, True)),
         ("memory", rest, memory),
     )
-    for name, lane, read in reads:
-        _stage(host, name)
+
+    def run_lane(name, read):
+        timed = Timed(host._host if isinstance(host, Timed) else host)
+        timed.stage(name)
         try:
-            lane += read()
+            return read(timed), timed
         except Exception:  # noqa: BLE001
-            failed.append(name)
+            return None, timed
         finally:
-            _stage(host, None)
+            timed.stage(None)
+
+    with ThreadPoolExecutor(max_workers=len(reads)) as workers:
+        pending = [(name, lane, workers.submit(run_lane, name, read)) for name, lane, read in reads]
+        for name, lane, future in pending:
+            result, timed = future.result()
+            if result is None:
+                failed.append(name)
+            else:
+                lane.extend(result)
+            if isinstance(host, Timed):
+                for stage, elapsed in timed.spent.items():
+                    host.spent[stage] = host.spent.get(stage, 0.0) + elapsed
+                    host.parallel_stages.add(stage)
     held = _allowed(host, caller, workspace)  # again before the answer leaves
     current, owner_failed, truth_differ = _truth(host, caller, own + rest, held, began + END, question=question)
     every = _turns([p for p in own if p["ws"] in held], [p for p in [*rest, *current] if p["ws"] in held], n,

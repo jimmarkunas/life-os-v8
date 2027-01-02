@@ -33,7 +33,7 @@ with the task as its first message. "codex" or "claude" is any idle chat, or a n
 An answered LOS8 task goes on by itself: see `step` in delivery.py (Jim, Dec 31 2026).
 
 The parts, all in this folder: store (files, lock, processes), awake, naming (names and app chats), work (tasks and hooks), outside (GitHub and the Edge
-Gateway), releasing (the release stage), delivery (the delivery line) and this file (the commands). `install-connector` packs every .py file here into the one
+Gateway), releasing (the release stage), delivery (the delivery line), wake (a hosted chat's Buzz messages) and this file (the commands). `install-connector` packs every .py file here into the one
 file v8_agents.py, so they change together. A name of another part is always written with its part, as in `store.read`."""
 
 import json
@@ -44,7 +44,7 @@ import subprocess
 import sys
 import time
 
-from connector import awake, blocked, delivery, naming, store, work
+from connector import awake, blocked, delivery, naming, store, wake, work
 
 CONTRACT = "1"  # the version of what the Edge Gateway and this file say to each other; the Edge Gateway's half is CONTRACT in life-os-v7 lifeos/platform/agent_start.py
 START_BY = 20  # seconds the gateway has for its answer, less a margin
@@ -217,6 +217,7 @@ def _main(argv):
         return 0
     if argv == ["advance"]:
         blocked.post(delivery.ROOM, delivery.READER)  # first: a refusal does not wait for the delivery line
+        wake.look(delivery.ROOM)  # before the delivery line, which can take long
         delivery.advance()
         return 0
     if argv == ["gateway"]:

@@ -6,6 +6,7 @@ import re
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -68,6 +69,33 @@ class Connector(unittest.TestCase):
         answer = agents.gateway("v1 reply vsc-cc1 task-1", "")[0]
         self.assertIn("\nreply_state=replied\n", answer)
         self.assertIn("The task is not finished.\nBLOCKED: auto mode refused a shell command", answer)
+
+    def test_an_addressed_message_wakes_the_chat_once_and_an_unreachable_chat_is_said_to_be_unavailable(self):
+        switch, key = agents.STATE / "claude-wake.json", "k" * 64
+        message = lambda event, **more: {"event_id": event * 32, "sender": "vsc-cc1", "recipients": [key], "created_at": time.time() + 1,
+                                         "untrusted_text": "do something", **more}
+        seen = [message("a"), message("b", recipients=["other"])]
+        with mock.patch.object(agents.outside, "edge", side_effect=lambda what, **_: (seen, "") if what == "get_messages" else ({}, "")) as edge, \
+                mock.patch.object(agents.store, "ran", return_value="") as ran:
+            agents.wake.look("room")  # no switch file: nothing is even read
+            self.assertEqual(edge.call_count, 0)
+            agents.store.write(switch, {"on": True, "session": "cse_0123456789", "key": key})
+            agents.wake.look("room")
+            agents.wake.look("room")  # the same message again
+            self.assertEqual(ran.call_count, 1)
+            command = ran.call_args[0][0]
+            self.assertEqual(command[-2:], ["--cloud", "cse_0123456789"])
+            self.assertIn("a" * 32, command[2])
+            self.assertNotIn("do something", command[2])
+            ran.return_value = None
+            seen.append(message("c"))
+            agents.wake.look("room")
+            said = edge.call_args[1]
+            self.assertEqual((said["recipient"], said["reply_to"], said["text"].split(":")[0]), ("vsc-cc1", "c" * 32, "unavailable"))
+            agents.store.write(switch, {"on": False, "session": "cse_0123456789", "key": key})
+            seen.append(message("d"))
+            agents.wake.look("room")
+            self.assertEqual(ran.call_count, 2)
 
     def test_an_edit_to_another_chats_claimed_file_is_refused_with_its_holder(self):
         self.ready()

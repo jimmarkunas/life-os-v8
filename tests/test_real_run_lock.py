@@ -17,6 +17,8 @@ from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
+from test_gateway_ticket_record import signed_event
+
 from brain import contract, made_up, server, sources
 
 HERE = Path(__file__).resolve().parents[1] / "tools" / "real_run"
@@ -90,6 +92,35 @@ class Lock(unittest.TestCase):
     def refused(self, why, call, *args, **more):
         with self.assertRaisesRegex(SystemExit, why):
             call(*args, **more)
+
+    def test_a_release_that_allows_more_needs_jims_signed_approval_of_exactly_that_folder_once(self):
+        path, row = "lifeos/platform/mcp_access.json", {"principal": "a", "tool": "read"}
+        (self.old / path).write_text(json.dumps({"grants": [row]}))
+        self.switch(self.release("gateway", "fewer", **{path: json.dumps({"grants": []})}))  # less asks for nothing
+        new = self.release("gateway", "c" * 40, **{path: json.dumps({"grants": [row, {"principal": "b", "tool": "write"}]})})
+        self.refused("no signed approval", self.switch, new)
+        line = lambda revision, until="2099-01-01T00:00Z": signed_event(f"yes: LOS8-14 release gateway {revision} scope {'d' * 64} Personal until {until}")
+        config, given = self.top / "config.env", self.top / "approval.json"
+        config.write_text("OTHER=1\n")
+        with mock.patch.object(lock, "CONFIG", config):
+            def switch(event):
+                given.write_text(json.dumps(event))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    lock.switch("gateway", new, given)
+
+            good = line("c" * 40)
+            self.refused("no approval key", switch, good)
+            config.write_text(f"LIFEOS_APPROVAL_PUBLIC_KEY={good['pubkey']}\n")
+            for event, why in ((dict(good, content=good["content"].replace("LOS8-14", "LOS8-15")), "not signed"), (dict(good, sig="0" * 128), "not signed"),
+                               (line("c" * 39 + "d"), "not of releasing"), (line("c" * 40, "2020-01-01T00:00Z"), "run out"),
+                               (signed_event("yes: LOS8-14"), "not of releasing")):
+                self.refused(why, switch, event)
+            switch(good)
+            self.assertEqual(self.links["gateway"].resolve(), new)
+            self.links["gateway"].unlink()
+            self.links["gateway"].symlink_to("releases/fewer")
+            (self.home / "before-gateway.json").unlink()
+            self.refused("already used", switch, good)
 
     def test_only_a_change_of_what_the_brain_uses_needs_a_run(self):
         self.switch(self.release("gateway", "mail", **{"lifeos/buzz/mail.py": "C = 2"}))

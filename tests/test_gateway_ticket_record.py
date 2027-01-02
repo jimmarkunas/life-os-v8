@@ -240,7 +240,7 @@ class TicketRecord(unittest.TestCase):
         self.assertEqual(call(pubkey, approval["id"], Relay([approval])), {"proven": True, "reason": None})
 
     def test_a_scoped_approval_proves_its_own_words_until_it_runs_out_or_he_takes_it_back(self):
-        line = f"yes: LOS8-41 release gateway {'a' * 12} scope {'b' * 64} Personal until 2099-01-01T00:00Z"
+        line = f"yes: LOS8-41 release gateway {'a' * 40} scope {'b' * 64} Personal until 2099-01-01T00:00Z"
         event = signed_event(line)
         key = event["pubkey"]
 
@@ -249,7 +249,9 @@ class TicketRecord(unittest.TestCase):
             return approval_result(content, "LOS8-41", key, [first, *later])
 
         self.assertEqual(ask(line), {"proven": True, "reason": None, "approval": {
-            "action": "release", "target": "gateway", "revision": "a" * 12, "scope": "b" * 64, "workspace": "Personal", "expires": "2099-01-01T00:00Z", "event": event["id"]}})
+            "action": "release", "target": "gateway", "revision": "a" * 40, "scope": "b" * 64, "workspace": "Personal", "expires": "2099-01-01T00:00Z", "event": event["id"],
+            "signed": event}})
+        self.assertEqual(ask(line.replace("a" * 40, "a" * 12)), {"proven": False, "reason": "not_exact"})
         self.assertEqual(ask(line.replace("2099", "2020")), {"proven": False, "reason": "expired"})
         self.assertEqual(ask(line.replace(" scope " + "b" * 64, "")), {"proven": False, "reason": "not_exact"})
         self.assertEqual(ask(line.replace("LOS8-41", "LOS8-42")), {"proven": False, "reason": "other_ticket"})

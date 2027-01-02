@@ -203,8 +203,7 @@ def spend(key, action, target, revision, workspace):
         return "its approval only starts the work: it names no action"
     wanted = {"action": action, "target": target, "scope": (seen.get("done_when") or {}).get("sha256"), "workspace": workspace}
     differs = [name for name, one in wanted.items() if not one or words.get(name) != one]
-    approved_revision = str(words.get("revision") or "")  # 12 characters or more of the one that is acted on
-    if len(approved_revision) < 12 or not revision.startswith(approved_revision):
+    if not re.fullmatch(r"[0-9a-f]{40}", revision) or words.get("revision") != revision:  # the whole revision, never its start
         differs.append("revision")
     if differs:
         return f"its approval is for another {', '.join(differs)}"

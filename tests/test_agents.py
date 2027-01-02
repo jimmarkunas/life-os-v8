@@ -1264,7 +1264,7 @@ class Connector(unittest.TestCase):
                 self.assertEqual((len(self.tasks()), len(agents.due())), (3, waits))
 
     def test_a_signed_approval_is_used_once_and_only_for_exactly_what_it_names(self):
-        words = {"action": "release", "target": "gateway", "revision": "a" * 12, "scope": "f" * 64, "workspace": "Personal", "event": "e" * 64}
+        words = {"action": "release", "target": "gateway", "revision": "a" * 40, "scope": "f" * 64, "workspace": "Personal", "event": "e" * 64}
         self.built()  # puts the made-up Edge Gateway in place
 
         def says(proof, scope="f" * 64):
@@ -1273,7 +1273,7 @@ class Connector(unittest.TestCase):
         signed = {"proven": True, "reason": None, "approval": words}
         says(signed)
         wanted = ["LOS8-9", "release", "gateway", "a" * 40, "Personal"]
-        for at, other, name in ((1, "merge", "action"), (2, "refresh", "target"), (3, "b" * 40, "revision"), (4, "TGP", "workspace")):
+        for at, other, name in ((1, "merge", "action"), (2, "refresh", "target"), (3, "a" * 39 + "b", "revision"), (3, "a" * 12, "revision"), (4, "TGP", "workspace")):
             self.assertIn(name, agents.spend(*wanted[:at], other, *wanted[at + 1:]))
         says(signed, "0" * 64)
         self.assertIn("scope", agents.spend(*wanted))

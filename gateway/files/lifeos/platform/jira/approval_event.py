@@ -3,9 +3,9 @@
 Jim writes the message in his own Buzz app, which signs it with his key. Two forms, one line each:
 `yes: TICKET` approves starting the ticket, nothing else.
 `yes: TICKET ACTION TARGET REVISION scope SCOPE WORKSPACE until YYYY-MM-DDTHH:MMZ` approves that one action on that
-target at that revision, for the ticket scope whose Done when list has the sha256 SCOPE, until that UTC time.
+target at that full 40-character revision, for the ticket scope whose Done when list has the sha256 SCOPE, until that UTC time.
 A proof of the second form returns those words and the message's id. This only proves them: before the action, the Mac connector's `spend`
-compares every word with it and uses the approval up.
+compares every word with it and uses the approval up; tools/real_run/lock.py checks the signed message itself.
 A later message of his that names the ticket and is not an approval of it takes all earlier ones back.
 """
 
@@ -21,7 +21,7 @@ EVENT_ID = re.compile(r"^[0-9a-f]{64}$")
 HEX = re.compile(r"^[0-9a-f]+$")
 P, N = nip98.P, nip98.N
 SCOPED = re.compile(r"[ \t]*yes: (?P<ticket>[A-Z][A-Z0-9]+-\d+) (?P<action>merge|release|install|grant|run) (?P<target>[A-Za-z0-9][A-Za-z0-9._/-]{0,99}) "
-                    r"(?P<revision>[0-9a-f]{12,64}) scope (?P<scope>[0-9a-f]{64}) (?P<workspace>Personal|Bytalos|TGP) "
+                    r"(?P<revision>[0-9a-f]{40}) scope (?P<scope>[0-9a-f]{64}) (?P<workspace>Personal|Bytalos|TGP) "
                     r"until (?P<expires>\d{4}-\d\d-\d\dT\d\d:\d\dZ)[ \t]*", re.IGNORECASE)
 
 
@@ -173,4 +173,5 @@ def verify(relay, public_key, ticket, event_id_, now=None):
             return {"proven": False, "reason": "withdrawn"}
     except Exception:  # noqa: BLE001 - no relay details can become ticket output
         return {"proven": False, "reason": "unreadable"}
-    return {"proven": True, "reason": None, **({"approval": {**{k: v for k, v in scoped[0].items() if k != "ticket"}, "event": event["id"]}} if scoped else {})}
+    return {"proven": True, "reason": None, **({"approval": {**{k: v for k, v in scoped[0].items() if k != "ticket"}, "event": event["id"],
+                                          "signed": {k: found[event_id_][k] for k in ("id", "pubkey", "created_at", "kind", "tags", "content", "sig")}}} if scoped else {})}

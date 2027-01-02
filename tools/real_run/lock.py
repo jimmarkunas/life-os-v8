@@ -3,13 +3,19 @@
   lock.py check <folder that runs> <new folder> [gateway|refresh]   # only says what `switch` would decide
   lock.py staged   # the newest staged release folder, when it waits for a run, or nothing; run.sh asks it inside UNIT until it answers nothing
   lock.py verdict <folder>   # PASS, FAIL or NONE: what VERDICTS says of exactly this folder; anyone may ask, it changes nothing
-  lock.py switch gateway|refresh <new folder>   # the whole step: decide, arm the way back, switch, restart, look at the health, undo when it is bad
+  lock.py switch gateway|refresh <new folder> [signed approval]   # the whole step: decide, arm the way back, switch, restart, look at the health, undo when it is bad
   lock.py confirm <new folder>                  # the last step of a gateway release: still healthy, Hermes too, so the armed way back is called off
   lock.py back gateway|refresh <folder that runs>   # to the folder before it, without asking for a run; the armed way back does this by itself
 
 It compares two folders, never commits. When no file of brain/, and no file that the brain uses, differs, nothing more is asked. Otherwise the
 last run of run.sh on the new folder must have passed within FRESH, and the history here must say so. For the refresh, which no run starts, the run
 of the gateway folder with the same brain counts; another changed file that its brain uses is refused. The folder that ran before is always let back.
+
+A gateway switch to a folder that allows more than the running one, or changes that in a way that cannot be compared (ACCESS, and any file with
+"credential" in its name), also needs Jim's signed approval: `yes: TICKET release gateway COMMIT scope SHA256 Personal until ...`, given as the file
+that holds the signed event (`approval_verified.approval.signed` of the ticket's read). The lock checks the signature against the server's
+LIFEOS_APPROVAL_PUBLIC_KEY itself and uses each approval once. It cannot see the ticket's scope, nor a later message that takes the approval back:
+the gateway's read does, just before.
 
 HOME belongs to root alone: questions.json is the agreed private set, runs.jsonl every run ever started and how it ended (only added to), compare.jsonl
 the same for runs of the live folder, which nothing reads to decide, before-*.json
@@ -49,6 +55,12 @@ TURN = Path("/run/lock/lifeos-buzz-release.lock")  # the one that V7's release s
 GATEWAY, HERMES = "lifeos-buzz-mcp", ("hermes-eval-backend", "hermes-eval-buzz")
 UNIT = "lifeos-real-run.service"  # deploy/ of life-os-v8
 TRIES = 2  # runs on one folder within FRESH: a FAIL is tried once more, not forever
+CONFIG = Path("/etc/lifeos-buzz-mcp/config.env")  # the gateway's settings, root's
+ACCESS = ("lifeos/platform/mcp_access.json", "lifeos/platform/capability_catalog.json")  # who may do what, as gateway/release.py names them
+APPROVAL = re.compile(r"[ \t]*yes: [A-Z][A-Z0-9]+-\d+ release gateway (?P<revision>[0-9a-f]{40}) scope [0-9a-f]{64} Personal "
+                      r"until (?P<until>\d{4}-\d\d-\d\dT\d\d:\d\dZ)[ \t]*", re.IGNORECASE)
+P, N = 2**256 - 2**32 - 977, 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141  # secp256k1, for BIP 340 signatures
+G = (0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798, 0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8)
 UNTIL = date(2027, 3, 31)  # Jim: "Yes real-data runs", Jan 1 2027 (LOS8-59); after this day the server starts none
 
 
@@ -269,7 +281,102 @@ def arm(new):
         refuse("the way back could not be armed, so nothing was switched")
 
 
-def switch(place, new):
+def adds(before, after, key=""):
+    """Whether `after` allows more than `before`, or changes it where that cannot be told: connector/releasing.py's `more`, as yes or no."""
+    if before == after or key == "revoked" and after is True:
+        return False
+    if key == "expires" and isinstance(before, str) and isinstance(after, str) and len(before) == len(after) and after < before:
+        return False
+    if isinstance(before, dict) and isinstance(after, dict):
+        return any(name not in before or name not in after or adds(before[name], after[name], name) for name in {*before, *after} - {"summary"})
+    if not (isinstance(before, list) and isinstance(after, list)):
+        return True
+
+    def named(row):
+        return str(row.get("id") or row.get("name") or [row.get(key) for key in ("principal", "tool", "action", "alias")]) if isinstance(row, dict) else str(row)
+    for row in (row for row in after if row not in before):
+        same = [one for one in before if named(one) == named(row)]
+        if len(same) != 1 or not isinstance(row, dict) or adds(same[0], row):
+            return True
+    return False
+
+
+def permissions(now, new):
+    """The files by which the new folder may allow more than the running one."""
+    was, will = files(now), files(new)
+    found = [name for name in sorted({*was, *will}) if "credential" in name.lower() and was.get(name) != will.get(name)]
+    for name in ACCESS:
+        if was.get(name) != will.get(name):
+            try:
+                more = adds(*(json.loads((Path(folder) / name).read_text()) for folder in (now, new)))
+            except (OSError, ValueError):
+                more = True
+            found += [name] if more else []
+    return found
+
+
+def add_points(one, other):
+    if one is None or other is None:
+        return other if one is None else one
+    if one[0] == other[0] and one[1] != other[1]:
+        return None
+    slope = (3 * one[0] * one[0] * pow(2 * one[1], -1, P) if one == other else (other[1] - one[1]) * pow(other[0] - one[0], -1, P)) % P
+    x = (slope * slope - one[0] - other[0]) % P
+    return x, (slope * (one[0] - x) - one[1]) % P
+
+
+def times(k, point):
+    result = None
+    while k:
+        if k & 1:
+            result = add_points(result, point)
+        point, k = add_points(point, point), k >> 1
+    return result
+
+
+def signature_of(key, message, signature):
+    """Whether this BIP 340 signature of the 32 bytes `message` is of the public key `key`."""
+    x = int(key, 16)
+    y = pow((x**3 + 7) % P, (P + 1) // 4, P)
+    if x >= P or pow(y, 2, P) != (x**3 + 7) % P:
+        return False
+    r, s = int.from_bytes(signature[:32], "big"), int.from_bytes(signature[32:], "big")
+    tag = hashlib.sha256(b"BIP0340/challenge").digest()
+    e = int.from_bytes(hashlib.sha256(tag + tag + signature[:32] + bytes.fromhex(key) + message).digest(), "big") % N
+    point = add_points(times(s, G), times(N - e, (x, P - y if y & 1 else y)))
+    return len(signature) == 64 and s < N and point is not None and not point[1] & 1 and point[0] == r
+
+
+def approved(found, new, given):
+    """Use up Jim's signed approval of releasing exactly this folder, or refuse."""
+    why = f"it changes who may do what ({', '.join(found)}), and"
+    if not given:
+        refuse(f"{why} no signed approval of Jim's was given: switch gateway <folder> <signed approval>")
+    key = re.search(r"^LIFEOS_APPROVAL_PUBLIC_KEY=([0-9a-f]{64})\s*$", roots(CONFIG).read_text(), re.MULTILINE)
+    if not key:
+        refuse(f"{why} the server has no approval key set")
+    try:
+        event = json.loads(Path(given).read_text())
+        body = json.dumps([0, event["pubkey"], event["created_at"], event["kind"], event["tags"], event["content"]], ensure_ascii=False, separators=(",", ":"))
+        ident = hashlib.sha256(body.encode()).hexdigest()
+        signed = event["id"] == ident and event["pubkey"] == key[1] and event["kind"] == 9 and signature_of(key[1], bytes.fromhex(ident), bytes.fromhex(event["sig"]))
+        words = APPROVAL.fullmatch(event["content"])
+        until = words and datetime.strptime(words["until"].upper(), "%Y-%m-%dT%H:%MZ").replace(tzinfo=timezone.utc)
+    except (OSError, ValueError, KeyError, TypeError):
+        refuse(f"{why} the signed approval cannot be read")
+    if not signed:
+        refuse(f"{why} that approval is not signed with Jim's key")
+    if not words or words["revision"].lower() != new.name:
+        refuse(f"{why} that approval is not of releasing {new.name} to the gateway")
+    if now_utc() >= until:
+        refuse(f"{why} that approval has run out")
+    used = roots(HOME) / "spent.jsonl"
+    if used.exists() and ident in used.read_text():
+        refuse(f"{why} that approval was already used")
+    add({"event": ident, "folder": new.name, "at": now_utc().isoformat()}, used)
+
+
+def switch(place, new, given=""):
     link = LINKS[place]
     with turn():
         now, new, before = link.resolve(strict=True), Path(new).resolve(strict=True), roots(HOME) / f"before-{place}.json"
@@ -281,6 +388,9 @@ def switch(place, new):
             roots(path)
         held = json.loads(roots(before).read_text()) if before.exists() else None
         why = "this folder ran before" if held == {"folder": str(new), "sha256": whole(files(new))} else decide(place, now, new)
+        if place == "gateway" and why != "this folder ran before" and (found := permissions(now, new)):
+            approved(found, new, given)  # one try for each approval
+            why += ", with Jim's signed approval"
         if place == "gateway":
             arm(new)
         keep(before, {"folder": str(now), "sha256": whole(files(now))})
@@ -529,7 +639,7 @@ if __name__ == "__main__":
         staged()
     elif job == "verdict" and len(rest) == 1:
         verdict(*rest)
-    elif job in JOBS and len(rest) == JOBS[job][1]:
+    elif job in JOBS and (len(rest) == JOBS[job][1] or job == "switch" and len(rest) == 3):
         for path in [HERE, *(HERE / name for name in PARTS), *HERE.parents]:
             roots(path)  # a lock that an agent can edit is none
         JOBS[job][0](*rest)

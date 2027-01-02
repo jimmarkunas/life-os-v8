@@ -28,6 +28,7 @@ RUNS = (  # a file -> every place that runs it, with its path there; "" when it 
 RELEASER = "app-cc2"  # its fixed job in AGENTS.md; only when its chat is closed, the builder releases
 PROVEN_FIRST = ("brain/", "gateway/files/")  # V8's own code there is released only after a passed run on real data (LOS8-44), as the lock itself says
 LOCK = "/opt/lifeos-release-lock/lock.py"  # on the server, root's own copy
+LOCK_PARTS = ("lock.py", "run.sh", "ask.py", "reader.py")
 NO_RECORD = ("its release changes code of V8 (brain/ or gateway/files/), and there is no real-data record: the lock has no PASS of the last 24 hours "
              "for the gateway folder of this commit")
 ABOUT_RELEASE = re.compile(r"(?is)(?=.*(?:gateway|refresh))(?=.*(?:releas|deploy|switch|roll(?:ed|ing)? ?back))")
@@ -105,6 +106,9 @@ def unreleased(pr, revision):
     targets = {one["path"]: places(one["path"]) for one in pr["files"] if not NOT_RUN.fullmatch(one["path"])}
     if not all(where and set(where) <= {LIVE_GATEWAY, REFRESH} for where in targets.values()):  # a Mac file has no place here
         return {}, "the connector releases only the Edge Gateway and the refresh"
+    matches, why = lock_matches(revision)
+    if not matches:
+        return {}, why
     missing, after, barred, changes_code = {}, tree(revision), [], False
     for place in (place for place in (LIVE_GATEWAY, REFRESH) if any(place in where for where in targets.values())):
         live, status, why = standing(place, revision)
@@ -132,8 +136,104 @@ def unreleased(pr, revision):
 def proven(revision):
     """Whether the lock's own verdict of the gateway folder of this commit is PASS; anything else, also no answer, is not. That folder's run covers the
     refresh too: it holds the same brain. The lock asks again when it switches."""
+    matches, _ = lock_matches(revision)
+    if not matches:
+        return False
     folder = FOLDERS[LIVE_GATEWAY].format(revision)
     return (server(shlex.join(["python3", "-I", "-B", LOCK, "verdict", folder])) or "").strip() == "PASS"
+
+
+def lock_matches(revision):
+    """Compare the installed real-data lock bundle with the exact candidate in GitHub before assignment or a release effect.
+
+    Only fixed filenames and SHA-256 values cross the SSH boundary. A missing or unreadable component fails closed.
+    """
+    try:
+        subprocess.run(["git", "-C", str(store.ORCA_REPO), "fetch", "-q", "origin", revision], check=True, capture_output=True, timeout=60)
+        candidate = {name: hashlib.sha256(subprocess.run(["git", "-C", str(store.ORCA_REPO), "show", f"{revision}:tools/real_run/{name}"],
+                                                        check=True, capture_output=True, timeout=30).stdout).hexdigest()
+                     for name in LOCK_PARTS}
+    except (OSError, subprocess.SubprocessError):
+        return False, "the candidate real-data lock bundle could not be read from GitHub"
+    paths = [f"{LOCK.rsplit('/', 1)[0]}/{name}" for name in LOCK_PARTS]
+    said = server("sha256sum -- " + shlex.join(paths))
+    actual = {}
+    for line in (said or "").splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64})  (/opt/lifeos-release-lock/(?:lock\.py|run\.sh|ask\.py|reader\.py))", line)
+        if match:
+            actual[match.group(2).rsplit("/", 1)[1]] = match.group(1)
+    if set(actual) != set(LOCK_PARTS):
+        return False, "the installed real-data lock bundle could not be read completely"
+    changed = [name for name in LOCK_PARTS if actual[name] != candidate[name]]
+    return (not changed, "" if not changed else "the installed real-data lock differs from the candidate in " + ", ".join(changed))
+
+
+def live_truth(pr, revision):
+    """Current release facts: GitHub merge/main, the lock's exact candidate lifecycle, and artifact readback.
+
+    The lifecycle comes only from the lock's safe event summary, None where that cannot be read; `rejected` is the lock's own verdict.
+    """
+    main = outside.github_field("git/ref/heads/main", "object")
+    main = main.get("sha") if isinstance(main, dict) else None
+    if not re.fullmatch(r"[0-9a-f]{40}", str(main or "")):
+        main = None
+    merged = bool((pr.get("mergeCommit") or {}).get("oid") == revision)
+    staged = server(shlex.join(["python3", "-I", "-B", LOCK, "status", FOLDERS[LIVE_GATEWAY].format(revision)]))
+    try:
+        lifecycle = json.loads(staged or "")
+        if lifecycle.get("commit") != revision:
+            raise ValueError
+    except (ValueError, TypeError, AttributeError):
+        lifecycle = None
+    verdict = (server(shlex.join(["python3", "-I", "-B", LOCK, "verdict", FOLDERS[LIVE_GATEWAY].format(revision)])) or "").strip()
+    known = (lambda name: bool(lifecycle.get(name))) if lifecycle else (lambda _: None)
+    verified, evidence = running(pr, revision) if merged else (False, "candidate is not merged")
+    live, live_why = live_gateway()
+    artifact = artifact_manifest(LIVE_GATEWAY, live) if live else None
+    return {"revision": revision, "main": main, "divergence": (outside.github_field(f"compare/{revision}...{main}", "status") if main else None),
+            "runtime_revision": live or None,
+            "runtime_divergence": outside.github_field(f"compare/{live}...{main}", "status") if live and main else None,
+            "artifact_manifest": artifact, "runtime_read_error": live_why,
+            "merged": merged, "staged": known("staged"), "started": known("started"),
+            "rejected": verdict == "FAIL" if verdict in ("PASS", "FAIL", "NONE") else None,
+            "released": known("released"), "live_verified": bool(verified) and known("live_verified") if lifecycle else None,
+            "evidence": evidence if verified else ""}
+
+
+def report(pr, revision):
+    """`live_truth` in one line, for the task's note and the ticket; "" for a change that neither the gateway nor the refresh runs."""
+    if not any({LIVE_GATEWAY, REFRESH} & set(places(one["path"])) for one in pr.get("files") or []):
+        return ""
+    try:
+        got = live_truth(pr, revision)
+    except Exception:  # noqa: BLE001  a report never holds up the line
+        return f"Release truth of {revision[:12]}: could not be read."
+    states = ", ".join(f"{name.replace('_', '-')} {'unknown' if got[name] is None else 'yes' if got[name] else 'no'}"
+                       for name in ("merged", "staged", "started", "rejected", "released", "live_verified"))
+    live, files = got["runtime_revision"], got["artifact_manifest"]
+    runs = f"{live[:12]}, against which main is {got['runtime_divergence'] or 'unknown'}" if live else "unknown"
+    read = f"{files['file_count']} files, sha256 {files['sha256'][:12]}" if files else "its files unknown"
+    return (f"Release truth of {revision[:12]}: {states}; the live Edge Gateway runs {runs} ({read}); main is {str(got['main'] or 'unknown')[:12]}. "
+            "Staged and started are of the gateway folder only.")
+
+
+def artifact_manifest(place, revision):
+    """Actual file paths and SHA-256 values read from one deployed artifact, or None when the manifest is incomplete."""
+    if place not in FOLDERS or not re.fullmatch(r"[0-9a-f]{40}", str(revision or "")):
+        return None
+    folder = FOLDERS[place].format(revision)
+    said = server(f"cd {shlex.quote(folder)} && find . -type f ! -path '*/__pycache__/*' -exec sha256sum -- {{}} + | LC_ALL=C sort")
+    files = []
+    for line in (said or "").splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64})  (\./[A-Za-z0-9_./-]+)", line)
+        if not match:
+            return None
+        files.append({"path": match.group(2)[2:], "sha256": match.group(1)})
+    if not files:
+        return None
+    files.sort(key=lambda one: one["path"])
+    manifest = json.dumps(files, sort_keys=True, separators=(",", ":")).encode()
+    return {"file_count": len(files), "sha256": hashlib.sha256(manifest).hexdigest(), "files": files}
 
 
 def widened(live, revision):
@@ -192,7 +292,8 @@ def release_first(flow):
         its = one.get("flow") or {}
         if one.get("answer_to") or its.get("stage") == "release" and its["pr"] == flow["pr"]:  # its own: `hand` finds it
             continue
-        if work.is_open(one) and (one["name"] == RELEASER or its.get("stage") == "release" or ABOUT_RELEASE.match(f"{one['task']} {one.get('text', '')}")):
+        if work.is_open(one) and (one["name"] == RELEASER or its.get("stage") == "release"
+                                   or its.get("stage") != "close" and ABOUT_RELEASE.match(f"{one['task']} {one.get('text', '')}")):  # a close task only tells of one
             return f"waiting: {one['task']} with {one['name'].upper()} comes first"
         if its.get("stage") == "release" and one["state"] != "sent" and not one.get("flow_next"):
             if one.get("flow_due"):

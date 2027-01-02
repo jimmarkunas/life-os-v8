@@ -195,6 +195,32 @@ class Lock(unittest.TestCase):
         self.assertEqual(waits(), "")  # what was staged before the live one is left alone
         self.assertTrue(first.exists())
 
+    def test_status_reports_only_exact_candidate_lifecycle_facts(self):
+        commit = "a" * 40
+        candidate = self.release("gateway", commit, **{"vendor/brain/text.py": "A = 2"})
+        def status():
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                lock.status(candidate)
+            return json.loads(out.getvalue())
+
+        with mock.patch.object(lock, "roots", lambda path: Path(path)), mock.patch.object(lock, "staged_path", lambda: candidate), \
+             mock.patch.object(lock, "healthy", lambda: False):
+            self.assertEqual(status(), {"active": False, "commit": commit, "live_verified": False, "rejected": False,
+                                        "released": False, "result": "NONE", "staged": True, "start_count": 0, "started": False})
+        self.real_run(candidate, text="grey")
+        with mock.patch.object(lock, "roots", lambda path: Path(path)), mock.patch.object(lock, "staged_path", lambda: candidate), \
+             mock.patch.object(lock, "healthy", lambda: False):
+            said = status()
+        self.assertEqual((said["staged"], said["started"], said["active"], said["rejected"], said["result"]), (True, True, False, True, "FAIL"))
+        self.assertEqual(set(said), {"active", "commit", "live_verified", "rejected", "released", "result", "staged", "start_count", "started"})
+        self.assertEqual(said["start_count"], 1)
+        self.links["gateway"].unlink()
+        self.links["gateway"].symlink_to(candidate)
+        with mock.patch.object(lock, "roots", lambda path: Path(path)), mock.patch.object(lock, "staged_path", lambda: None), \
+             mock.patch.object(lock, "healthy", lambda: True):
+            said = status()
+        self.assertEqual((said["released"], said["live_verified"]), (True, True))
+
     def test_a_failed_run_says_why_in_numbers_and_fixed_words_only(self):
         new = self.release("gateway", "new", **{"vendor/brain/text.py": "A = 2"})
         self.real_run(new, text="red secret", status="partial", rows=[], could_not_read=["memory", "jira:SECRET-1", "a secret note"])

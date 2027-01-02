@@ -3,6 +3,7 @@
   lock.py check <folder that runs> <new folder> [gateway|refresh]   # only says what `switch` would decide
   lock.py staged   # the newest staged release folder, when it waits for a run, or nothing; run.sh asks it inside UNIT until it answers nothing
   lock.py verdict <folder>   # PASS, FAIL or NONE: what VERDICTS says of exactly this folder; anyone may ask, it changes nothing
+  lock.py status <folder>   # safe lifecycle facts for this folder: staged, started, rejected, released, live-verified
   lock.py switch gateway|refresh <new folder>   # the whole step: decide, arm the way back, switch, restart, look at the health, undo when it is bad
   lock.py confirm <new folder>                  # the last step of a gateway release: still healthy, Hermes too, so the armed way back is called off
   lock.py back gateway|refresh <folder that runs>   # to the folder before it, without asking for a run; the armed way back does this by itself
@@ -219,6 +220,46 @@ def verdict(folder):
     said = json.loads(roots(VERDICTS).read_text()).get(want) if VERDICTS.exists() else None
     fresh = said and timedelta() <= now_utc() - datetime.fromisoformat(said["ended"]) <= FRESH
     print(said["result"] if fresh else "NONE")
+
+
+def status(folder):
+    """Safe, event-backed lifecycle facts for one root-owned release folder; never prints run data or answers."""
+    folder = roots(Path(folder))
+    if folder.parent != LINKS["gateway"].resolve().parent or not re.fullmatch(r"[0-9a-f]{40}", folder.name) or folder.is_symlink():
+        refuse("status needs one release folder named by its full commit")
+    fingerprint = whole(files(folder))
+    runs = [one for one in history() if one.get("by") == UNIT and one.get("folder") == fingerprint and one.get("lock") == own()]
+    last = runs[-1] if runs else {}
+    live = LINKS["gateway"].resolve() == folder
+    waiting = staged_path() == folder
+    result = "NONE"
+    if last.get("ended"):
+        result = last.get("results") and ("PASS" if all(one == "PASS" for one in last["results"]) else "FAIL") or "NONE"
+    print(json.dumps({"commit": folder.name, "staged": waiting, "started": bool(runs), "start_count": len(runs),
+                      "active": bool(last and "ended" not in last), "rejected": result == "FAIL", "result": result,
+                      "released": live, "live_verified": bool(live and healthy())}, sort_keys=True))
+
+
+def staged_path():
+    """The newest staged folder without starting work; same selection as staged()."""
+    live = LINKS["gateway"].resolve()
+    found = [path for path in live.parent.iterdir() if re.fullmatch(r"[0-9a-f]{40}", path.name) and path.is_dir() and not path.is_symlink()]
+    waiting = sorted((path for path in found if path != live and path.stat().st_ctime_ns >= live.stat().st_ctime_ns),
+                     key=lambda path: path.stat().st_ctime_ns, reverse=True)
+    if not waiting or now_utc().date() > UNTIL:
+        return None
+    past, agreed = history(), hashlib.sha256(roots(HOME / "questions.json").read_bytes()).hexdigest()
+    for path in waiting:
+        try:
+            want = whole(files(path))
+        except SystemExit:
+            continue
+        runs = [one for one in past if one.get("by") == UNIT and one.get("folder") == want and one.get("lock") == own()]
+        recent = sum(now_utc() - datetime.fromisoformat(one["began"]) <= FRESH for one in runs)
+        if recent < TRIES and (not runs or unproven(runs[-1], agreed)):
+            return path
+        return None
+    return None
 
 
 def system(*words):
@@ -529,6 +570,8 @@ if __name__ == "__main__":
         staged()
     elif job == "verdict" and len(rest) == 1:
         verdict(*rest)
+    elif job == "status" and len(rest) == 1:
+        status(*rest)
     elif job in JOBS and len(rest) == JOBS[job][1]:
         for path in [HERE, *(HERE / name for name in PARTS), *HERE.parents]:
             roots(path)  # a lock that an agent can edit is none

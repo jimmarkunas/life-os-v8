@@ -1353,6 +1353,10 @@ class Connector(unittest.TestCase):
 
     RELEASE, whole = "release-7-bbbbbbbbbbbb-1", staticmethod(agents.unreleased)
 
+    def truth(self, pr, revision):
+        return {"merged": True, "staged": True, "started": None, "rejected": False, "released": False, "live_verified": False, "runtime_revision": "c" * 40,
+                "runtime_divergence": "ahead", "artifact_manifest": None, "main": revision}
+
     def unreleased(self, changed="gateway/x.grants.json", status="behind", runs=(False, "the live Edge Gateway runs an older one"), new=(), verdict="NONE"):
         """Merged, and the gateway runs a commit of before; `changed`: what main changed since, `new`: what that allows. APP-CC2 is open too."""
         agents.write(agents.STATE / "windows" / "app-cc2.json", {"name": "app-cc2", "kind": "claude", "session": "P", "pid": 5, "began": "then"})
@@ -1362,6 +1366,7 @@ class Connector(unittest.TestCase):
                 return [{"conclusion": self.main}]
             return {"status": self.status, "sha": "c" * 40}.get(field) or [{"path": name, "sha": path[10:12] if name == changed else "1"} for name in ("gateway/x.grants.json", changed)]
         for patch in (mock.patch.object(agents, "github_field", github), mock.patch.object(agents, "on_server", lambda place, _: ("c" * 40, [], "")),
+                      mock.patch.object(agents, "lock_matches", lambda _: (True, "")), mock.patch.object(agents, "live_truth", self.truth),
                       mock.patch.object(agents, "widened", lambda *_: new if new is None else list(new)),
                       mock.patch.object(agents, "server", lambda command: verdict if f"verdict /opt/lifeos-buzz-mcp/releases/{self.MERGE}" in command else "")):
             patch.start()
@@ -1376,6 +1381,8 @@ class Connector(unittest.TestCase):
         self.unreleased()
         agents.advance()  # a replay
         self.assertEqual((self.tasks()[self.RELEASE], len(self.tasks())), ("app-cc2", 3))
+        for said in (agents.read(agents.task_path(self.RELEASE))["text"], agents.reply("build-1")[0]):  # the ticket's line and the session's report
+            self.assertIn(f"Release truth of {self.MERGE[:12]}: merged yes, staged yes, started unknown", said)
         self.assertIn(f"Release exactly commit {self.MERGE} (pull request 7, reviewed and merged) to the live Edge Gateway (it runs {'c' * 40}).",
                       agents.read(agents.task_path(self.RELEASE))["text"])
         self.runs = (True, "the live Edge Gateway, release b")

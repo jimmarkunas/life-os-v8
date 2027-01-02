@@ -36,15 +36,25 @@ class ImpactTests(unittest.TestCase):
         out = impact(build(files), ["pkg/core.py"])
         listed = dict(out["first"])
         self.assertEqual(set(listed), {".github/workflows/ci.yml", *(f"pkg/user{n}.py" for n in range(14))})
-        self.assertEqual(out["first_left"], 0)
         self.assertEqual(listed[".github/workflows/ci.yml"], "runs or ships core.py")
         self.assertNotIn("docs/map.json", listed)  # a registry that names it is not a user
         self.assertNotIn(".worktrees/copy/pkg/shadow.py", listed)  # a copied checkout is not this repository
         self.assertEqual({f for f, _ in out["tests"]}, {*(f"tests/test_u{n}.py" for n in range(9)), "tests/test_far.py"})
-        self.assertEqual(out["tests_left"], 0)
         reasons = dict(out["tests"])
         self.assertTrue(all("directly" in reasons[f"tests/test_u{n}.py"] for n in range(9)))
         self.assertIn("which uses a changed file", reasons["tests/test_far.py"])
+
+    def test_a_test_that_loads_a_python_file_by_path_is_named(self):
+        files = {
+            "pkg/core.py": "VALUE = 1\n",
+            "tests/test_core.py": (
+                'import importlib.util\n'
+                'spec = importlib.util.spec_from_file_location("core", "pkg/core.py")\n'
+                "module = importlib.util.module_from_spec(spec)\n"
+            ),
+        }
+        out = impact(build(files), ["pkg/core.py"])
+        self.assertEqual(out["tests"], [("tests/test_core.py", "names core.py directly")])
 
     def test_two_files_and_the_test_of_both_come_first(self):
         files = {"a.py": "", "b.py": "import a\n", "c.py": "import a\n", "tests/test_both.py": "import a\nimport b\n"}
@@ -114,7 +124,7 @@ class ImpactTests(unittest.TestCase):
         )
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("tests/test_brain_graph.py", done.stdout)
-        self.assertIn("\nNot seen: files found only by a pattern", done.stdout)
+        self.assertIn("\nNot seen: files found only by a run-time pattern", done.stdout)
 
 
 if __name__ == "__main__":

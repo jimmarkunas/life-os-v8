@@ -15,7 +15,7 @@ APP_FILES = Path.home() / "Library" / "Application Support" / "Claude" / "claude
 CLAUDE = Path.home() / ".claude"  # sessions/<pid>.json of each running chat, projects/<folder>/<chat>.jsonl of each transcript
 CHAT_ID = re.compile(r"local_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 CHAT_LINK = "claude://claude.ai/epitaxy/"  # the app's own link to one chat; the app may change it, so `show` proves what happened
-FOUND_MAX, FIND_BY, PROMPT_MAX = 20, 12, 5000  # rows of one answer; seconds for reading transcripts; characters of a first message
+FOUND_MAX, FIND_BY = 20, 12  # rows of one answer; seconds for reading transcripts
 ACTIVE = 60 * 60  # a turn flag counts this long after the chat's last activity: a turn stopped by hand sends no Stop event
 
 
@@ -410,7 +410,7 @@ def new_chat(text):
         return "refused unknown_folder", 3
     if base not in where.parents or not where.is_dir():
         return "refused unknown_folder", 3
-    if not words.strip() or len(words) > PROMPT_MAX:
+    if not words.strip() or len(words) > store.TEXT_MAX:
         return "refused bad_text", 2
     link = "claude://code/new?" + urllib.parse.urlencode({"folder": str(where), "q": words.strip()}, quote_via=urllib.parse.quote)
     return ("waiting_for_jim", 0) if open_link(link) else ("refused open_failed", 7)

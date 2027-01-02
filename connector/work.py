@@ -12,7 +12,7 @@ from pathlib import Path
 
 from connector import naming, store
 
-WAKE_BY = 120  # seconds a Claude chat has to begin a task it took
+WAKE_BY = 600  # seconds a Claude chat has to begin a task it took
 ORCA = "/usr/local/bin/orca"
 ORCA_MODELS = {"codex": "gpt-6-luna", "claude": "claude-sonnet-5-5"}
 ORCA_CHAT = re.compile(r"(?:orca_session_id:)?([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})")
@@ -20,10 +20,10 @@ GIVEN = re.compile(r"\(task (" + store.TASK.pattern + r"), ")
 REPLY_TO = re.compile(r"^Reply to: (" + store.NAME.pattern + r")[ .]*$", re.IGNORECASE | re.MULTILINE)
 MARK = re.compile(r"\*{0,2}\[done\b ?([^\]\n]*)\]\*{0,2}")
 ROUND = 30  # looks, a second each, of a waiting chat between two rounds that expire tasks; and seconds between two looks at the delivery line, for all chats together
-TAKE_BY = 600  # seconds a chat has to take a task; later it is refused, so a chat opened again tomorrow never runs an old one
+TAKE_BY = 3600  # seconds a chat has to take a task; later it is refused, so a chat opened again tomorrow never runs an old one
 TWICE = 3  # seconds in which a second hook for the same prompt is the same delivery
-DONE_BY = 7200  # seconds a taken task holds its chat and ticket
-IDLE = 5 * 60
+DONE_BY = 24 * 3600  # seconds a taken task holds its chat
+IDLE = 45 * 60  # under naming.ACTIVE, so a chat still in its turn is not idle
 BUILT = re.compile(r"\[built ([0-9]+) ([0-9a-f]{12})[0-9a-f]*\]")
 
 
@@ -289,8 +289,6 @@ def send(name, task, ticket, text, flow=None):
         for other in open_tasks(lock=False):
             if other["name"] == name:
                 return f"refused busy {name} {other['task']}", 4
-            if other["ticket"] == ticket and other["name"] != asked_by:  # the owner may ask the other agent for help
-                return f"refused ticket_owned {other['name']} {other['task']}", 5
         record = {"task": task, "ticket": ticket, "name": name, "session": chat["session"] if opened else "", "text": text,
                   "sent": time.time(), "state": "sent", "reply_to": asked_by, "reply_session": naming.window(asked_by).get("session", "") if asked_by else "",
                   **({"flow": flow, "flow_due": flow["stage"] == "build"} if flow else {})}  # no earlier task waits for a build, so the line watches it itself
@@ -316,7 +314,7 @@ def ask_again(task, text, flow):
         if not opened and not startable(now["name"]):
             return f"refused not_open {now['name']}", 3
         for other in open_tasks(lock=False):
-            if other["name"] == now["name"] or other["ticket"] == now["ticket"]:
+            if other["name"] == now["name"]:
                 return f"refused busy {other['name']} {other['task']}", 4
         ended = ("answer", "taken", "stopped_at", "asked_continue", "again", "stuck", "posted", "flow_note", "flow_next")
         record = {**{key: kept for key, kept in now.items() if key not in ended}, "state": "sent", "sent": time.time(), "text": text[:store.TEXT_MAX], "flow": flow,
@@ -358,7 +356,7 @@ def reply(task):
         return f"answered {found['name']} {task}\n{found['answer']}{trail(found)}", 0
     if found["state"] == "stopped":
         stamp = store.stamp(found.get("stopped_at") or found.get("last_turn_at") or found.get("taken") or found.get("sent") or time.time())
-        why = "24 hours" if found.get("stopped_at", 0) - found.get("taken", 0) >= store.TAKEN_MAX else "five idle minutes"
+        why = "2 days" if found.get("stopped_at", 0) - found.get("taken", 0) >= store.TAKEN_MAX else "45 idle minutes"
         return f"stopped {found['name']} {task} at={stamp}\nTask stopped after {why}. Last words:\n{found.get('last_words') or '(none)'}", 0
     if found["state"] == "taken" and found.get("last_words") is not None and is_open(found):
         state = "working" if naming.turning(naming.chat_of(found.get("session", ""))) else "ended"

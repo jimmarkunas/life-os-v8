@@ -28,6 +28,8 @@ class Connector(unittest.TestCase):
         self.addCleanup(env.stop)
         os.environ.pop("ORCA_AGENT_SESSION_ID", None)
         os.environ.pop("CLAUDE_CODE_ENTRYPOINT", None)
+        for root in (Path(folder.name) / "worktree-a", Path(folder.name) / "worktree-b"):
+            (root / ".git").mkdir(parents=True)
         for target, name, value in ((agents, "STATE", Path(folder.name)), (agents, "ORCA_FOLDERS", Path(folder.name) / "orca"), (agents, "APP_FILES", Path(folder.name) / "app"), (agents, "TWICE", 0), (agents.subprocess, "run", self.queue), (agents.subprocess, "Popen", mock.Mock()),
                                     (agents, "ps", lambda field, pid: self.table[field])):
             patch = mock.patch.object(target, name, value)
@@ -100,7 +102,7 @@ class Connector(unittest.TestCase):
         self.ready()
         self.event("SessionStart", "D", "claude")
         root = agents.STATE / "worktree-a"
-        root.mkdir()
+        root.mkdir(exist_ok=True)
         real = root / "module.py"
         alias = root / "alias.py"
         alias.symlink_to(real)
@@ -136,6 +138,15 @@ class Connector(unittest.TestCase):
         self.event("Stop", "one", "claude", last_assistant_message="Done editing.")
 
         self.assertIsNone(self.event("PreToolUse", "two", "claude", tool_name="Edit", tool_input={"file_path": path}))
+
+    def test_file_claims_ignore_targets_outside_a_git_worktree(self):
+        self.event("SessionStart", "C", "claude")
+        self.event("SessionStart", "D", "claude")
+        path = str(agents.STATE / "shared" / "notes.txt")
+
+        self.assertIsNone(self.event("PreToolUse", "C", "claude", tool_name="Edit", tool_input={"file_path": path}))
+        self.assertIsNone(self.event("PreToolUse", "D", "claude", tool_name="Edit", tool_input={"file_path": path}))
+        self.assertFalse((agents.STATE / "file-claims").exists())
 
     def test_a_dead_chat_does_not_keep_its_file_claim(self):
         self.event("SessionStart", "C", "claude")

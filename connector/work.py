@@ -416,6 +416,17 @@ def file_claim_path(path):
     return store.STATE / "file-claims" / f"{key}.json"
 
 
+def in_git_worktree(path):
+    """Whether a resolved target is below a normal or linked Git worktree root."""
+    try:
+        resolved = Path(path).resolve(strict=False)
+        return resolved.is_absolute() and any(
+            (parent / ".git").is_dir() or (parent / ".git").is_file() for parent in resolved.parents
+        )
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def edit_path(event):
     """The absolute target of a Claude file-edit tool, or empty for any other or malformed call."""
     tool, asked = str(event.get("tool_name") or ""), event.get("tool_input")
@@ -487,7 +498,7 @@ def guard_file_edit(kind, session, event):
     """Claim Claude edit targets and Codex apply_patch paths, or refuse a live conflicting owner. Fail open on hook errors."""
     tool = str(event.get("tool_name") or "")
     paths = ([edit_path(event)] if kind == "claude" else codex_patch_paths(event) if kind == "codex" and tool == "apply_patch" else [])
-    paths = [path for path in paths if path]
+    paths = [path for path in paths if path and in_git_worktree(path)]
     if not paths:
         return None
     try:

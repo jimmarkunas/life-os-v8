@@ -186,13 +186,13 @@ def more(before, after, at=""):
 
 def release_first(flow):
     """Why no release may start now, or "". One at a time, also when somebody asked for one by hand: nothing starts while the releaser has any task or
-    is in a turn, or while any open task speaks of a release. A release's proof comes before the next one. After one that did not go through, nothing
+    is in a turn, or while any open task speaks of a release. After one that did not go through, nothing
     is released by itself until what it should have brought is live."""
     for one in work.all_tasks():
         its = one.get("flow") or {}
         if one.get("answer_to") or its.get("stage") == "release" and its["pr"] == flow["pr"]:  # its own: `hand` finds it
             continue
-        if work.is_open(one) and (one["name"] == RELEASER or its.get("stage") in ("release", "proof") or ABOUT_RELEASE.match(f"{one['task']} {one.get('text', '')}")):
+        if work.is_open(one) and (one["name"] == RELEASER or its.get("stage") == "release" or ABOUT_RELEASE.match(f"{one['task']} {one.get('text', '')}")):
             return f"waiting: {one['task']} with {one['name'].upper()} comes first"
         if its.get("stage") == "release" and one["state"] != "sent" and not one.get("flow_next"):
             if one.get("flow_due"):

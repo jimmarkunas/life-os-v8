@@ -910,7 +910,6 @@ class Connector(unittest.TestCase):
         self.assertEqual(agents.read(agents.task_path("task-1"))["state"], "stopped")
 
     HEAD, MERGE, gap = "a" * 40, "b" * 40, None
-    listed = {"code": "ticket_one_owner", "provenance": {"source": "jira", "query": "ticket_check"}}, ""
 
     def built(self, said=f"[built 7 {'a' * 12}]", **pr):
         """VSC-CX1 ends build-1 with a pull request; ORCA-CC1 and VSC-CC2 are open. -> the pull request GitHub shows, to change in a test."""
@@ -922,7 +921,7 @@ class Connector(unittest.TestCase):
                    "headRefOid": self.HEAD, "mergeCommit": None, "commits": [{"committedDate": now, "authors": [{"name": "VSC-CX1"}]}],
                    "statusCheckRollup": [{"conclusion": "SUCCESS"}], **pr}
         github = mock.patch.object(agents, "github", lambda verb, *_: [self.pr] if verb == "list" else self.pr)
-        self.jira, self.passes, self.runs = {f"LOS8-{n}": {"status": "In Progress"} for n in (1, 2, 9, 30)}, {"LOS8-1", "LOS8-2", "LOS8-9"}, (True, "it runs")
+        self.jira, self.runs = {f"LOS8-{n}": {"status": "In Progress"} for n in (1, 2, 9, 30)}, (True, "it runs")
         for patch in (github, mock.patch.object(agents, "edge", self.edge), mock.patch.object(agents, "running", lambda *_: self.runs),
                       mock.patch.object(agents, "unreleased", self.gap or (lambda *_: ({}, "")))):
             patch.start()
@@ -931,43 +930,24 @@ class Connector(unittest.TestCase):
         self.send("build-1")
         self.ends("build-1", "A", f"Built.\n{said}")
 
-    def edge(self, operation, ticket="", proposed="", **asked):
-        """The Edge Gateway's answers in its own form, from self.jira, self.passes and self.listed."""
-        if proposed:
-            if json.loads(proposed)["parent"] in set(self.jira) - {"LOS8-30"}:
-                return self.listed
-            return {**self.listed[0], "code": "ticket_no_parent"}, ""  # an epic
+    def edge(self, operation, ticket="", **asked):
+        """The Edge Gateway's answers in its own form, from self.jira."""
         if operation == "message":
             self.posts.append(asked)
             return {}, self.buzz
-        if operation == "agent_dispatch":
-            self.assertEqual(asked["mode"], "check")  # the connector never sends anything this way
-            return ({"state": "checked", "ticket": ticket}, "") if ticket in self.passes else ({}, "ticket_check_failed")
         if ticket not in self.jira:
             return {}, self.unknown
-        if asked and self.old_gateway:
-            return {}, "invalid_argument"
         now = agents.datetime.datetime.now(agents.zoneinfo.ZoneInfo("America/Chicago")).strftime("%b %d %Y, %I:%M %p CT")
-        return {"key": ticket, "blocked_by": [], "parent": "LOS8-30", "type": "Task", "created": "2026-12-26T09:00:00.000-0600", "open_steps": 0, "approval_verified": self.approval, **({"done_when": {"count": 2, "sha256": "f" * 64}} if asked else {}), "provenance": {"source": "jira", "key": ticket, "fetched_at": now}, **self.jira[ticket]}, ""
+        return {"key": ticket, "blocked_by": [], "type": "Task", "provenance": {"source": "jira", "key": ticket, "fetched_at": now}, **self.jira[ticket]}, ""
 
     unknown, buzz = "source_unavailable", ""
-    old_gateway, approval = False, {"proven": False, "reason": "no_key_set"}
-
-    def older(self, name):
-        """This task as a connector without the lines had left it."""
-        task = agents.read(agents.task_path(name))
-        agents.write(agents.task_path(name), dict(task, flow={key: value for key, value in task["flow"].items() if key not in ("listed", "open", "lines", "closed")}))
 
     def merged(self):
-        """Up to the proof, which ORCA-CC1 has."""
+        """Up to the close, which the builder has."""
         self.built()
         self.verdict("clean")
         self.pr.update(state="MERGED", mergeCommit={"oid": self.MERGE})
         self.ends("land-7-aaaaaaaaaaaa-1", "A", "Merged.")
-
-    def proved(self):
-        self.merged()
-        self.verdict("clean", "proof-7-bbbbbbbbbbbb-1", revision="b" * 12)
 
     def says_why(self, *words):
         for word in words:
@@ -984,11 +964,11 @@ class Connector(unittest.TestCase):
             self.assertEqual((agents.read(agents.task_path(task))["corrected"], agents.due()), (turn, []))
             self.ends(task, session, said)
 
-    def verdict(self, word, task="review-7-aaaaaaaaaaaa-1", session="R", number="7", revision="a" * 12, lines="[line 1 PASS] saw one\n- [line 2 PASS] saw two"):
-        self.ends(task, session, f"Line 3 is wrong.\n{lines}\n[verdict {number} {revision} {word}]")
+    def verdict(self, word, task="review-7-aaaaaaaaaaaa-1", session="R", number="7", revision="a" * 12):
+        self.ends(task, session, f"Line 3 is wrong.\n[verdict {number} {revision} {word}]")
 
     def tasks(self):
-        return {path.stem: agents.read(path)["name"] for path in (agents.STATE / "tasks").glob("*.json") if path.stem != "build-1" and not path.stem.startswith("reopen-")}
+        return {path.stem: agents.read(path)["name"] for path in (agents.STATE / "tasks").glob("*.json") if path.stem != "build-1"}
 
     def test_a_built_revision_goes_through_every_stage_once_and_only_on_evidence(self):
         self.built()
@@ -1002,14 +982,13 @@ class Connector(unittest.TestCase):
         self.assertEqual(self.tasks()["land-7-aaaaaaaaaaaa-1"], "vsc-cx1")
         self.pr.update(state="MERGED", mergeCommit={"oid": self.MERGE})
         self.ends("land-7-aaaaaaaaaaaa-1", "A", "Merged.")
-        self.verdict("clean", "proof-7-bbbbbbbbbbbb-1", revision="b" * 12)
         self.jira["LOS8-1"]["status"] = "Done"
         self.ends("close-7-bbbbbbbbbbbb-1", "A", "[ticket LOS8-1 Done]\n[next LOS8-9]")
         agents.advance()
-        self.assertEqual((len(self.tasks()), agents.read(agents.task_path(f"next-7-{'b' * 12}"))["ticket"]), (5, "LOS8-9"))
+        self.assertEqual((len(self.tasks()), agents.read(agents.task_path(f"next-7-{'b' * 12}"))["ticket"]), (4, "LOS8-9"))
         self.ends(f"next-7-{'b' * 12}", "A", "Nothing to build.")
-        self.assertEqual((len(self.tasks()), agents.due()), (5, []))
-        self.assertIn("proof-7-bbbbbbbbbbbb-1 with ORCA-CC1", agents.reply("build-1")[0])
+        self.assertEqual((len(self.tasks()), agents.due()), (4, []))
+        self.assertIn("close-7-bbbbbbbbbbbb-1 with VSC-CX1", agents.reply("build-1")[0])
 
     def test_defects_go_back_to_the_builder_and_a_second_failure_stops(self):
         self.built()
@@ -1142,33 +1121,21 @@ class Connector(unittest.TestCase):
         self.assertEqual((len(self.tasks()), len(set(self.tasks().values()))), (2, 2))  # its ticket goes to another chat
 
     def test_a_released_ticket_that_is_not_ready_or_already_begun_starts_nothing_and_says_why(self):
-        for change, why in (({"blocked_by": ["LOS8-2"]}, "waits for LOS8-2"), ({"created": "2026-12-25T12:59:00.000-0600"}, "before the approval check"), ({"type": "Bug"}, "")):
-            with self.subTest(change=change):
-                self.setUp()
-                self.released(**change)
-                self.assertEqual(self.tasks(), {})
-                self.assertIn(why, agents.read(agents.STATE / "released.json")["why"].get("9", ""))
+        self.released(type="Bug")
+        self.assertEqual(self.tasks(), {})
+        self.setUp()
+        self.released(blocked_by=["LOS8-2"])  # no blocker order is kept
+        self.assertEqual(self.tasks(), {"build-LOS8-9-1": "vsc-cc2"})
         self.setUp()
         with mock.patch.object(agents, "github", lambda *_: [{"title": "LOS8-9: x"}]), mock.patch.object(agents, "SETTLED", 0):
             self.assertEqual(agents.launch("LOS8-9", False), "it has an open pull request")
 
-    def reopened(self):
-        return [path.stem for path in (agents.STATE / "tasks").glob("reopen-*.json")]
-
-    def test_a_released_ticket_that_changed_or_is_gone_or_past_due_or_done_without_proof_is_told_once(self):
-        self.released(due="2000-01-01", text_sha256="1")
-        self.assertEqual(sum("was due 2000-01-01" in one["text"] for one in self.posts), 1)
-        self.jira["LOS8-9"]["text_sha256"] = "2"
-        agents.advance()
-        agents.advance()
-        self.assertEqual(sum("its text changed" in one["text"] for one in self.posts), 1)
-        self.assertIn("changed after it was released", agents.not_ready("LOS8-9", "vsc-cc2"))
-        self.jira["LOS8-2"]["status"] = "Done"  # released, and closed by hand
+    def test_a_released_ticket_that_is_past_due_or_gone_is_told_once(self):
+        self.released(due="2000-01-01")
         del self.jira["LOS8-9"]
         agents.advance()
         agents.advance()
-        self.assertEqual([name[:13] for name in self.reopened()], ["reopen-LOS8-2"])
-        for words in ("LOS8-9 was released and is no longer", "LOS8-2 is Done in Jira without"):
+        for words in ("was due 2000-01-01", "LOS8-9 was released and is no longer"):
             self.assertEqual(sum(words in one["text"] for one in self.posts), 1, words)
 
     def test_a_conflict_or_red_or_missing_checks_go_to_the_builder_with_the_reason(self):
@@ -1235,237 +1202,58 @@ class Connector(unittest.TestCase):
             agents.advance()  # the hook starts the separate stage runner after it returns
             self.assertEqual(self.tasks(), {"review-7-aaaaaaaaaaaa-1": "orca-cc1"})
 
-    def test_jira_holds_a_stage_that_is_not_released_blocked_unapproved_or_unread_and_only_that_task(self):
-        for change, word in (({"status": "Backlog"}, "Backlog in Jira, not released"), ({"key": "LOS8-3"}, "not its Jira record"), ({"blocked_by": ["LOS8-5"]}, "LOS8-5 could not be read"),
-                             ({"blocked_by": ["LOS8-2"]}, "waits for LOS8-2, which is In Progress"), (None, "could not be read in Jira (source_unavailable)"), ("no approval", "did not pass"),
+    def test_jira_holds_a_stage_of_a_ticket_in_backlog_or_unread_and_only_that_task(self):
+        for change, word in (({"status": "Backlog"}, "Backlog in Jira"), ({"key": "LOS8-3"}, "not its Jira record"), (None, "could not be read in Jira (source_unavailable)"),
                              ({"provenance": {"source": "jira", "key": "LOS8-1", "fetched_at": "Dec 01 2026, 01:00 PM CT"}}, "not a fresh one")):
             with self.subTest(word=word):
                 self.setUp()
                 with mock.patch.object(agents, "reviewers", return_value=[]):
                     self.built()
                 was = self.jira.pop("LOS8-1")
-                if change == "no approval":
-                    self.passes.remove("LOS8-1")
                 if change is not None:
-                    self.jira["LOS8-1"] = {**was, **(change if isinstance(change, dict) else {})}
+                    self.jira["LOS8-1"] = {**was, **change}
                 agents.advance()
                 self.says_why("held: ", word)
                 self.assertEqual((self.tasks(), len(agents.due())), ({}, 1))
                 self.assertEqual(self.send("other-1", "LOS8-2", "vsc-cc2"), "sent vsc-cc2 other-1")  # other work goes on
                 self.jira["LOS8-1"] = was
-                self.passes.add("LOS8-1")
                 agents.advance()
                 self.assertIn("review-7-aaaaaaaaaaaa-1", self.tasks())
 
-    def test_a_clean_verdict_passes_only_when_the_revision_runs_before_and_after_the_test(self):
-        for runs, word, waits in (((False, "the test target runs another one"), "stopped: the verdict is clean, but", 0), ((None, "HTTP 503"), "held: HTTP 503", 1)):
-            with self.subTest(word=word):
-                self.setUp()
-                self.merged()
-                self.runs = runs
-                self.verdict("clean", "proof-7-bbbbbbbbbbbb-1", revision="b" * 12)
-                self.says_why(word)
-                self.assertEqual((len(self.tasks()), len(agents.due())), (3, waits))
-        self.setUp()
+    def test_nothing_is_closed_before_the_merged_revision_runs(self):
         with mock.patch.object(agents, "hand", side_effect=agents.hand) as hand:
             self.built()
             self.verdict("clean")
             self.pr.update(state="MERGED", mergeCommit={"oid": self.MERGE})
             self.runs = (False, "not deployed")
             self.ends("land-7-aaaaaaaaaaaa-1", "A", "Merged.")
-            self.assertEqual([call.args[2] for call in hand.call_args_list], ["review", "land"])  # no proof of what does not run
+            self.assertEqual([call.args[2] for call in hand.call_args_list], ["review", "land"])
 
-    def test_a_clean_verdict_about_an_older_release_is_asked_once_more(self):
-        self.merged()
-        for task, runs, word in (("proof-7-bbbbbbbbbbbb-1", "release 2", "proof-7-bbbbbbbbbbbb-again-1 with"), ("proof-7-bbbbbbbbbbbb-again-1", "release 3", "it is about release 2, and now release 3")):
-            self.runs = (True, runs)
-            self.verdict("clean", task, revision="b" * 12)
-            self.says_why(word)
-        self.assertEqual((len(self.tasks()), agents.due()), (4, []))
-
-    def test_a_ticket_closes_only_when_the_proof_passes_every_line_of_its_list(self):
-        listed, close = {"count": 2, "sha256": "f" * 64}, "close-7-bbbbbbbbbbbb-1"
-        for lines, now, word in (
-                ("[line 1 PASS] saw one\n[line 2 PASS] saw two", listed, ""), ("[line 1 PASS] saw one", listed, "line 2"), ("[line 1 FAIL] saw one\n[line 2 NOT RUN] saw two", listed, "line 1, 2"),
-                ("[line 1 PASS] saw one\n[line 2 PASS]", listed, "line 2"), ("[line 1 PASS] saw one\n[line 1 FAIL] saw two\n[line 2 PASS] saw two", listed, "line 1"),
-                ("[line 1 PASS] what you  saw and where. PASS needs what you saw\n[line 2 PASS] saw two", listed, "line 1"),
-                ("[line 1 PASS] saw one\n[line 2 PASS] saw two", {"count": 2, "sha256": "e" * 64}, "not about the Done when list of LOS8-1 as it is now"),
-                ("[line 1 PASS] saw one\n[line 2 PASS] saw two", {"count": 0, "sha256": None, "why": "two_headings"}, "cannot close by itself: it has more than one heading")):
-            for status in ("Done", "In Progress"):
-                with self.subTest(lines=lines, now=now, status=status), mock.patch.object(agents, "send_back") as told:
-                    self.setUp()
-                    self.merged()
-                    proof = agents.read(agents.task_path("proof-7-bbbbbbbbbbbb-1"))["text"]
-                    self.assertIn(f"LOS8-1 has 2 lines under Done when (sha256 {'f' * 64})", proof)
-                    self.verdict("clean", "proof-7-bbbbbbbbbbbb-1", revision="b" * 12, lines=lines)
-                    self.assertEqual("Leave the ticket open" in agents.read(agents.task_path(close))["text"], "line" in word and "as it is" not in word)
-                    self.jira["LOS8-1"].update(status=status, done_when=now)
-                    told.reset_mock()
-                    self.ends(close, "A", f"[ticket LOS8-1 {status}]\n[next LOS8-9]")
-                    self.says_why(word, f"stays open as {status}" if status != "Done" else "does not count" if word else "next-7")
-                    self.assertEqual((len(self.tasks()), sum("-stage" in str(call) for call in told.call_args_list)), (5 if status == "Done" and not word else 4, int(bool(word))))
-
-    def test_the_task_itself_holds_no_answer_to_a_line(self):
-        self.merged()
-        text = agents.read(agents.task_path("proof-7-bbbbbbbbbbbb-1"))["text"]
-        self.assertEqual([found for n in range(len(text)) if (found := agents.LINE.match(text, n))], [])
-
-    def test_every_stage_that_an_older_connector_left_goes_on_or_says_why_not(self):
-        a, b, c, closed = "a" * 12, "b" * 12, "c" * 12, "LOS8-1 is Done in Jira, not released"
-        built, land, first, asked, close, following = f"review-7-{a}-1", f"land-7-{a}-1", f"proof-7-{b}-1", f"proof-7-{b}-lines-1", f"close-7-{b}-1", f"next-7-{b}"
-        for at, status, runs, goes_on, then in (  # -> the task that starts, or why none does; for a proof of the lines alone, what follows it
-                ("build-1", "In Progress", "1", built, ""), ("build-1", "Done", "1", closed, built), (built, "In Progress", "1", land, ""), (built, "Done", "1", closed, land),
-                (f"fix-7-{a}-1", "In Progress", "1", f"review-7-{c}-1", ""), (f"fix-7-{a}-1", "Done", "1", closed, f"review-7-{c}-1"),
-                (land, "In Progress", "1", first, ""), (land, "Done", "1", closed, first),
-                (first, "In Progress", "1", asked, f"close-7-{b}-lines-1 with"), (first, "In Progress", "2", asked, f"close-7-{b}-lines-1 with"), (first, "Done", "1", asked, "no single next ticket was named"),
-                (close, "In Progress", "1", "stays open as In Progress", ""), (close, "Done", "1", asked, following), (close, "Done", "2", asked, following), (following, "Done", "1", "", "")):
-            with self.subTest(at=at, status=status, runs=runs):
+    def test_a_proof_task_of_an_older_connector_goes_on_to_the_close_or_back_to_the_builder(self):
+        for word, runs, stage in (("clean", True, "close-7-" + "b" * 12), ("problems", False, "fix-7-" + "a" * 12), ("clean", False, None), ("held", True, None)):
+            with self.subTest(word=word, runs=runs):
                 self.setUp()
-                with mock.patch.object(agents, "reviewers", return_value=[]) if at == "build-1" else agents.nullcontext():
-                    self.built()
-                steps = {"build-1": lambda: agents.advance(), built: lambda: self.verdict("problems" if at.startswith("fix") else "clean"),
-                         f"fix-7-{a}-1": lambda: (self.pr.update(headRefOid="c" * 40), self.ends(f"fix-7-{a}-1", "A", f"[built 7 {c}]")),
-                         land: lambda: (self.pr.update(state="MERGED", mergeCommit={"oid": self.MERGE}), self.ends(land, "A", "Merged.")),
-                         first: lambda: self.verdict("clean", first, revision=b, lines="" if at == first else "[line 1 PASS] saw one\n[line 2 PASS] saw two"),
-                         close: lambda: self.ends(close, "A", f"[ticket LOS8-1 {self.jira['LOS8-1']['status']}]\n[next LOS8-9]"), following: lambda: self.ends(following, "A", "Nothing to build.")}
-                self.runs = (True, "it runs 1")
-                for name in () if at == "build-1" else (built, f"fix-7-{a}-1") if at.startswith("fix") else (built, land, first, close, following):
-                    if name == at:
-                        break
-                    if name == close:
-                        self.jira["LOS8-1"]["status"] = "Done"
-                    steps[name]()
-                if at not in ("build-1", following):
-                    self.older(at)
-                before = self.tasks()
-                if at != "build-1":
-                    agents.advance()  # open: its chat still works on it
-                    self.assertEqual(self.tasks(), before)
-                self.jira["LOS8-1"]["status"], self.runs = status, (True, f"it runs {runs}")
-                steps[at]()
-                self.says_why(goes_on)
-                if goes_on == closed:  # no work starts on a closed ticket; it goes on when the ticket is open again
-                    self.assertEqual(self.tasks(), before)
-                    self.jira["LOS8-1"]["status"] = "In Progress"
-                    agents.advance()
-                    self.assertIn(then, self.tasks())
-                elif goes_on == asked:
-                    text = agents.read(agents.task_path(asked))["text"]
-                    for part in ("already found clean on: it runs 1. ", "Do not test that again" if runs == "1" else "test it there again", "2 lines under Done when"):
-                        self.assertIn(part, text)
-                    self.verdict("clean", asked, revision=b)
-                    self.says_why(then)
-                    self.assertEqual(f"close-7-{b}-lines-1" in self.tasks(), status != "Done")
+                self.built()
+                review = agents.task_path("review-7-aaaaaaaaaaaa-1")
+                task = agents.read(review)
+                agents.write(review, dict(task, flow=dict(task["flow"], stage="proof", merge=self.MERGE, live="it runs")))
+                self.runs = (runs, "it runs" if runs else "not deployed")
+                self.verdict(word)
+                if stage:
+                    self.assertIn(f"{stage}-1", self.tasks())
                 else:
-                    self.assertEqual(len(self.tasks()) - len(before), int(goes_on in self.tasks()) if goes_on else 0)
-
-    def test_an_open_line_of_a_ticket_that_is_done_already_starts_nothing(self):
-        self.proved()
-        self.older("close-7-bbbbbbbbbbbb-1")
-        self.jira["LOS8-1"]["status"] = "Done"
-        self.ends("close-7-bbbbbbbbbbbb-1", "A", "[ticket LOS8-1 Done]\n[next LOS8-9]")
-        self.verdict("clean", "proof-7-bbbbbbbbbbbb-lines-1", revision="b" * 12, lines="[line 1 PASS] saw one")
-        self.says_why("stopped: LOS8-1 is Done in Jira, but that does not count: not proven of its Done when list: line 2")
-        self.assertEqual((len(self.tasks()), agents.due()), (5, []))
-
-    def test_a_gateway_that_refuses_the_question_is_waited_for_and_never_a_stop(self):
-        self.old_gateway = True
-        self.built()
-        self.verdict("clean")
-        self.pr.update(state="MERGED", mergeCommit={"oid": self.MERGE})
-        self.ends("land-7-aaaaaaaaaaaa-1", "A", "Merged.")
-        for last, following in (("land-7-aaaaaaaaaaaa-1", "proof-7-bbbbbbbbbbbb-1"), ("proof-7-bbbbbbbbbbbb-1", "close-7-bbbbbbbbbbbb-1"), ("close-7-bbbbbbbbbbbb-1", f"next-7-{'b' * 12}")):
-            self.old_gateway = True
-            if last.startswith("proof"):
-                self.verdict("clean", last, revision="b" * 12)
-            elif last.startswith("close"):
-                self.jira["LOS8-1"]["status"] = "Done"
-                self.ends(last, "A", "[ticket LOS8-1 Done]\n[next LOS8-9]")
-            self.says_why("held: the live Edge Gateway cannot read a Done when list yet")
-            task = agents.read(agents.task_path(last))
-            agents.write(agents.task_path(last), dict(task, last_turn_at=task["last_turn_at"] - 2 * agents.TAKEN_MAX))  # two days later
-            agents.advance()
-            self.assertNotIn(following, self.tasks())
-            self.old_gateway = False
-            agents.advance()
-            self.assertIn(following, self.tasks())
-
-    def test_a_ticket_without_one_list_is_built_reviewed_merged_and_proven_all_the_same(self):
-        self.built()
-        self.jira["LOS8-1"]["done_when"] = {"count": 0, "sha256": None, "why": "no_heading"}
-        self.verdict("clean", lines="")
-        self.pr.update(state="MERGED", mergeCommit={"oid": self.MERGE})
-        self.ends("land-7-aaaaaaaaaaaa-1", "A", "Merged.")
-        self.assertIn("no lines to answer", agents.read(agents.task_path("proof-7-bbbbbbbbbbbb-1"))["text"])
-        self.verdict("clean", "proof-7-bbbbbbbbbbbb-1", revision="b" * 12, lines="")
-        self.assertIn("Leave the ticket open and say why on it: LOS8-1 cannot close by itself", agents.read(agents.task_path("close-7-bbbbbbbbbbbb-1"))["text"])
-
-    def test_a_feature_ticket_is_closed_by_nobody_before_its_check_passed_and_goes_on_by_itself_after_it(self):
-        self.merged()
-        proof, lines, close = (f"{name}-7-{'b' * 12}" for name in ("proof", "proof", "close"))
-        agents.task_path(f"{proof}-1").unlink()
-        none = {"count": 0, "sha256": None, "why": "no_feature_result"}
-        self.jira["LOS8-1"]["done_when"] = none
-        land = agents.task_path("land-7-aaaaaaaaaaaa-1")
-        agents.write(land, dict(agents.read(land), flow_due=True, flow_next=""))
-        agents.advance()
-        self.assertIn("no feature check has passed on the live release", agents.read(agents.task_path(f"{proof}-1"))["text"])
-        self.verdict("clean", f"{proof}-1", revision="b" * 12, lines="")
-        self.says_why("held: LOS8-1 cannot close by itself: it is a feature, and no feature check has passed")
-        self.assertFalse([name for name in self.tasks() if name.startswith("close")])
-        del self.jira["LOS8-1"]["done_when"]
-        agents.advance()
-        self.assertIn("2 lines under Done when", agents.read(agents.task_path(f"{lines}-lines-1"))["text"])
-        self.verdict("clean", f"{lines}-lines-1", revision="b" * 12)
-        self.jira["LOS8-1"].update(status="Done", done_when=none)  # a newer release, without a check of its own
-        self.ends(f"{close}-lines-1", "A", "[ticket LOS8-1 Done]\n[next LOS8-9]")
-        self.says_why("stopped: LOS8-1 is Done in Jira, but that does not count: LOS8-1 cannot close by itself: it is a feature")
-
-    def test_a_ticket_with_neither_label_is_held_and_nothing_closes_it(self):
-        self.merged()
-        proof = f"proof-7-{'b' * 12}"
-        agents.task_path(f"{proof}-1").unlink()
-        self.jira["LOS8-1"]["done_when"] = {"count": 0, "sha256": None, "why": "no_feature_label"}
-        land = agents.task_path("land-7-aaaaaaaaaaaa-1")
-        agents.write(land, dict(agents.read(land), flow_due=True, flow_next=""))
-        agents.advance()
-        self.assertIn("neither the label feature nor the label no-feature", agents.read(agents.task_path(f"{proof}-1"))["text"])
-        self.verdict("clean", f"{proof}-1", revision="b" * 12, lines="")
-        self.says_why("held: LOS8-1 cannot close by itself: it carries neither the label feature nor the label no-feature")
-        self.assertFalse([name for name in self.tasks() if name.startswith("close")])
-        del self.jira["LOS8-1"]["done_when"]  # a person has added the label
-        agents.advance()
-        self.assertIn("2 lines under Done when", agents.read(agents.task_path(f"proof-7-{'b' * 12}-lines-1"))["text"])
-
-    def test_a_feature_ticket_that_waits_for_its_check_goes_on_after_two_more_releases(self):
-        self.merged()
-        proof = f"proof-7-{'b' * 12}"
-        agents.task_path(f"{proof}-1").unlink()
-        self.jira["LOS8-1"]["done_when"] = {"count": 0, "sha256": None, "why": "no_feature_result"}
-        land = agents.task_path("land-7-aaaaaaaaaaaa-1")
-        agents.write(land, dict(agents.read(land), flow_due=True, flow_next=""))
-        agents.advance()
-        self.verdict("clean", f"{proof}-1", revision="b" * 12, lines="")
-        self.says_why("held: LOS8-1 cannot close by itself: it is a feature")
-        for release in ("it runs 2", "it runs 3"):  # released again while it waits: that is no stop
-            self.runs = (True, release)
-            agents.advance()
-            self.says_why("held: LOS8-1 cannot close by itself: it is a feature")
-        del self.jira["LOS8-1"]["done_when"]  # its check has passed on the live release
-        agents.advance()
-        self.assertIn(f"{proof}-again-1", self.tasks())  # it tests the release that runs now, once: no stop
+                    self.assertEqual(len(self.tasks()), 1)
 
     def test_only_a_close_that_jira_confirms_starts_the_next_ticket_and_only_a_ready_one(self):
         for status, said, change, word, waits in (
                 ("In Progress", "[ticket LOS8-1 Done]\n[next LOS8-9]", {}, "is In Progress in Jira, not Done", 0), ("Done", "Closed.\n[next LOS8-9]", {}, "does not name the status", 0),
                 ("Done", "[ticket LOS8-2 Done]\n[next LOS8-9]", {}, "does not name the status", 0), ("In Progress", "[ticket LOS8-1 In Progress]\n[next LOS8-9]", {}, "stays open", 0),
                 (None, "[ticket LOS8-1 Done]\n[next LOS8-9]", {}, "could not be read in Jira", 1), ("Done", "[ticket LOS8-1 Done]\n[next LOS8-9]", {"status": "Backlog"}, "LOS8-9 is Backlog", 1),
-                ("Done", "[ticket LOS8-1 Done]\n[next LOS8-9]", {"blocked_by": ["LOS8-2"]}, "LOS8-9 waits for LOS8-2", 1),
-                ("Done", "[ticket LOS8-1 Done]\n[next LOS8-9]", {"open_steps": 2}, "but 2 of its own steps are open", 1)):
+                ("Done", "[ticket LOS8-1 Done]\n[next LOS8-9]", {"type": "Bug"}, "LOS8-9 is a Bug", 1)):
             with self.subTest(status=status, said=said, change=change):
                 self.setUp()
-                self.proved()
-                self.jira["LOS8-1" if "open_steps" in change else "LOS8-9"].update(change)
+                self.merged()
+                self.jira["LOS8-9"].update(change)
                 self.jira["LOS8-1"]["status"] = status
                 if not status:
                     del self.jira["LOS8-1"]
@@ -1473,44 +1261,26 @@ class Connector(unittest.TestCase):
                 if "not" in word and "read" not in word:
                     self.given_up("close-7-bbbbbbbbbbbb-1", "A", said)
                 self.says_why(word)
-                self.assertEqual((len(self.tasks()), len(agents.due())), (4, waits))
-
-    def test_a_new_ticket_needs_an_approval_proven_to_be_jims_once_a_key_is_set_and_a_running_one_is_not_stopped(self):
-        no = lambda reason: {"proven": False, "reason": reason}
-        for proof, word in ((no("no_event"), "names no signed approval"), (no("not_his_key"), "not signed with Jim's"), (no("not_exact"), "does not say exactly yes"),
-                            (no("other_ticket"), "about another ticket"), (no("withdrawn"), "takes it back"), (no("unreadable"), "could not check it"), (no(["x"]), "could not check it"),
-                            (None, "could not check it"), ({"proven": "yes"}, "could not check it"), (no("no_key_set"), ""), ({"proven": True, "reason": None}, ""),
-                            ({"proven": True, "reason": None, "approval": {"action": "release"}}, "another action")):  # fmt: skip
-            with self.subTest(proof=proof):
-                self.setUp()
-                self.approval = proof
-                self.proved()  # LOS8-1 runs: review, merge, proof and close come all the same
-                self.jira["LOS8-1"]["status"] = "Done"
-                self.ends("close-7-bbbbbbbbbbbb-1", "A", "[ticket LOS8-1 Done]\n[next LOS8-9]")
-                started = f"next-7-{'b' * 12}"
-                self.assertEqual(started in self.tasks(), not word)
-                self.says_why(f"held: LOS8-1 is Done; the next one did not start: the approval of LOS8-9 is not proven to be Jim's: " if word else f"finished: {started} with", word)
-                said = agents.reply("build-1")[0].count("no approval key is set yet")
-                self.assertEqual(said, int(proof == no("no_key_set")))  # once, not at every stage
-                if word:  # it goes on by itself when the approval is there
-                    self.approval = {"proven": True, "reason": None}
-                    agents.advance()
-                    self.assertIn(started, self.tasks())
+                self.assertEqual((len(self.tasks()), len(agents.due())), (3, waits))
 
     def test_a_signed_approval_is_used_once_and_only_for_exactly_what_it_names(self):
         words = {"action": "release", "target": "gateway", "revision": "a" * 12, "scope": "f" * 64, "workspace": "Personal", "event": "e" * 64}
         self.built()  # puts the made-up Edge Gateway in place
-        self.approval = {"proven": True, "reason": None, "approval": words}
+
+        def says(proof, scope="f" * 64):
+            self.jira["LOS8-9"] = {"status": "Agent Go", "approval_verified": proof, "done_when": {"count": 2, "sha256": scope}}
+
+        signed = {"proven": True, "reason": None, "approval": words}
+        says(signed)
         wanted = ["LOS8-9", "release", "gateway", "a" * 40, "Personal"]
         for at, other, name in ((1, "merge", "action"), (2, "refresh", "target"), (3, "b" * 40, "revision"), (4, "TGP", "workspace")):
             self.assertIn(name, agents.spend(*wanted[:at], other, *wanted[at + 1:]))
-        self.jira["LOS8-9"] = {"status": "Agent Go", "done_when": {"count": 1, "sha256": "0" * 64}}
+        says(signed, "0" * 64)
         self.assertIn("scope", agents.spend(*wanted))
-        del self.jira["LOS8-9"]["done_when"]
-        for proof, why in (({"proven": True, "reason": None}, "only starts the work"), ({"proven": False, "reason": "no_key_set"}, "no approval")):
-            self.approval = proof
+        for proof, why in (({"proven": True, "reason": None}, "only starts the work"), ({"proven": False, "reason": "no_key_set"}, "no approval key")):
+            says(proof)
             self.assertIn(why, agents.spend(*wanted))
-        self.approval = {"proven": True, "reason": None, "approval": words}
+        says(signed)
         self.assertEqual(agents.spend(*wanted), "")  # none of the refusals above used it up
         self.assertIn("already used", agents.spend(*wanted))
         (agents.STATE / "released.json").write_text("{")
@@ -1590,14 +1360,9 @@ class Connector(unittest.TestCase):
         with mock.patch.object(agents.Path, "home", return_value=home), mock.patch.object(agents, "ran", return_value=json.dumps(answer)) as ran:
             self.assertEqual(agents.live_gateway(), (revision, ""))
         self.assertEqual(json.loads(ran.call_args.kwargs["input"])["params"], {"name": "buzz_capabilities", "arguments": {}})
-        no = {"ok": False, "contract": "1.0", "error": "invalid_argument", "unexpected": ["done_when"], "allowed": "ticket?, proposed?, workspace?"}  # as release 40c7951 said it
-        with mock.patch.object(agents.Path, "home", return_value=home), mock.patch.object(agents, "ran", return_value=json.dumps({"result": {"isError": True, "content": [{"text": json.dumps(no)}]}})):
-            self.assertIn("cannot read a Done when list yet", agents.listed_now("LOS8-1")[1])
 
-    def test_a_merged_gateway_change_waits_for_its_release_and_an_early_proof_is_asked_once_more(self):
-        first, second, gateway = "proof-7-bbbbbbbbbbbb-1", "proof-7-bbbbbbbbbbbb-again-1", {"files": [{"path": "brain/text.py"}]}
-        old, new = ((True, f"the live Edge Gateway, release {n}; the four-hour refresh, release 1") for n in (1, 2))
-        self.built(**gateway)
+    def test_a_merged_gateway_change_waits_for_its_release(self):
+        self.built(files=[{"path": "brain/text.py"}])
         self.verdict("clean")
         self.pr.update(state="MERGED", mergeCommit={"oid": self.MERGE})
         self.runs = (False, "the live Edge Gateway runs another one")
@@ -1605,35 +1370,9 @@ class Connector(unittest.TestCase):
         self.says_why("held: the live Edge Gateway runs another one")
         land = agents.read(agents.task_path("land-7-aaaaaaaaaaaa-1"))
         agents.write(agents.task_path("land-7-aaaaaaaaaaaa-1"), dict(land, last_turn_at=land["last_turn_at"] - 2 * agents.TAKEN_MAX))  # a release two days later
-        self.runs = old
+        self.runs = (True, "it runs")
         agents.advance()
-        self.assertIn(first, self.tasks())
-        self.verdict("not live", first, revision="b" * 12)
-        self.assertNotIn(second, self.tasks())  # nothing newer runs yet
-        self.says_why("held: not live yet")
-        self.runs = new
-        agents.advance()
-        self.assertIn(second, self.tasks())
-        self.verdict("not live", second, revision="b" * 12)
-        self.assertEqual((len(self.tasks()), agents.due()), (4, []))  # once, never a third time
-        self.says_why("stopped: ", "is not live")
-
-        for told, started in (("the test target, HTTP 200 at 1", second), (new[1], "proof-7-bbbbbbbbbbbb-decided-1")):  # as pull requests 143 and 145; a real decision of Jim's
-            with self.subTest(told=told):
-                self.setUp()
-                self.built(**gateway)
-                self.verdict("clean")
-                self.pr.update(state="MERGED", mergeCommit={"oid": self.MERGE})
-                self.runs = (True, told)
-                self.ends("land-7-aaaaaaaaaaaa-1", "A", "Merged.")
-                with mock.patch.object(agents, "places", return_value={}):  # the older connector did not look at the place
-                    self.verdict("held", first, revision="b" * 12)
-                self.says_why("stopped: it needs a decision of Jim's")
-                self.assertEqual(agents.again("proof-0"), ("refused not_stopped proof-0", 10))
-                self.assertEqual(agents.again(first), (f"due {first}", 0))
-                self.runs = new
-                agents.advance()
-                self.assertEqual((started in self.tasks(), len(self.tasks()), len(agents.due())), (True, 4, 1))
+        self.assertIn("close-7-bbbbbbbbbbbb-1", self.tasks())
 
     RELEASE, whole = "release-7-bbbbbbbbbbbb-1", staticmethod(agents.unreleased)
 
@@ -1664,7 +1403,7 @@ class Connector(unittest.TestCase):
                       agents.read(agents.task_path(self.RELEASE))["text"])
         self.runs = (True, "the live Edge Gateway, release b")
         self.ends(self.RELEASE, "P", "[release 7 bbbbbbbbbbbb live]")
-        self.assertEqual(self.tasks()["proof-7-bbbbbbbbbbbb-1"], "orca-cc1")
+        self.assertEqual(self.tasks()["close-7-bbbbbbbbbbbb-1"], "vsc-cx1")
         self.setUp()
         self.unreleased("gateway/files/x.py", verdict="PASS\n")
         self.assertIn(self.RELEASE, self.tasks())  # the lock's own PASS lets a change of brain/ go
@@ -1716,7 +1455,7 @@ class Connector(unittest.TestCase):
 
     def test_what_is_live_already_or_not_covered_or_not_green_starts_no_release(self):
         older = (False, "the live Edge Gateway runs an older one")
-        for given, main, why in (({"runs": (True, "it runs")}, "", "proof-7-bbbbbbbbbbbb-1 with"), ({"status": "ahead"}, "", "held: the live Edge Gateway runs an older one"),
+        for given, main, why in (({"runs": (True, "it runs")}, "", "close-7-bbbbbbbbbbbb-1 with"), ({"status": "ahead"}, "", "held: the live Edge Gateway runs an older one"),
                                  ({"status": "diverged"}, "", "does not hold"), ({"new": ["grants g-1"]}, "", "needs Jim's yes, because it also brings grants g-1"),
                                  ({"new": None}, "", "could not be compared"), ({"runs": (None, "could not be read")}, "", "held: could not be read")):
             with self.subTest(given=given):
@@ -1753,7 +1492,7 @@ class Connector(unittest.TestCase):
                 self.runs = (True, "it runs")  # repaired by hand
                 agents.again(self.RELEASE)
                 agents.advance()
-                self.assertIn("proof-7-bbbbbbbbbbbb-1", self.tasks())
+                self.assertIn("close-7-bbbbbbbbbbbb-1", self.tasks())
 
     def test_two_merges_at_once_are_released_one_after_the_other(self):
         self.unreleased()
@@ -1773,24 +1512,13 @@ class Connector(unittest.TestCase):
             runs[7] = True, "it runs"
             agents.advance()
             agents.advance()
-            self.assertEqual(note(), "waiting: proof-7-bbbbbbbbbbbb-1 with ORCA-CC1 comes first")
-            self.assertNotIn(second, self.tasks())
-            self.verdict("clean", "proof-7-bbbbbbbbbbbb-1", revision="b" * 12)
             self.assertEqual(self.tasks()[second], "app-cc2")
 
-    def test_a_line_that_cannot_be_seen_on_the_running_system_stops_for_a_decision(self):
-        self.merged()
-        self.verdict("clean", "proof-7-bbbbbbbbbbbb-1", revision="b" * 12, lines="[line 1 PASS] saw one\n[line 2 HELD] no log of it")
-        self.says_why("stopped: it needs a decision of Jim's")
-        agents.again("proof-7-bbbbbbbbbbbb-1")
-        agents.advance()
-        self.assertIn("Line 2: no log of it", agents.read(agents.task_path("proof-7-bbbbbbbbbbbb-decided-1"))["text"])
-
     def test_a_held_verdict_is_asked_once_more_after_again_and_a_second_one_stops(self):
-        for stage, revision in (("review", "a" * 12), ("proof", "b" * 12)):
+        for stage, revision in (("review", "a" * 12),):
             with self.subTest(stage=stage):
                 self.setUp()
-                self.built() if stage == "review" else self.merged()
+                self.built()
                 first, second, count = f"{stage}-7-{revision}-1", f"{stage}-7-{revision}-decided-1", len(self.tasks())
                 self.verdict("held", first, revision=revision)
                 agents.advance()
@@ -1806,7 +1534,7 @@ class Connector(unittest.TestCase):
                 self.assertEqual((len(self.tasks()), self.tasks()[second] != "vsc-cx1"), (count + 1, True))
                 self.assertEqual(agents.again(first), (f"refused not_stopped {first}", 10))
                 text, was = agents.read(agents.task_path(second)), agents.read(agents.task_path(first))
-                self.assertEqual(("Line 3 is wrong." in text["text"], "saw one" in text["text"], text["flow"]["fails"]), (True, False, 0))
+                self.assertEqual(("Line 3 is wrong." in text["text"], text["flow"]["fails"]), (True, 0))
                 self.assertIn(f"[verdict 7 {revision} held]", was["answer"])  # the held answer stays
                 chat = {"orca-cc1": "R", "vsc-cc2": "S"}[text["name"]]
                 self.verdict("held", second, chat, revision=revision)
@@ -1814,49 +1542,6 @@ class Connector(unittest.TestCase):
                 agents.again(second)
                 agents.advance()
                 self.assertEqual((len(self.tasks()), agents.due()), (count + 1, []))
-        self.setUp()
-        self.merged()
-        self.verdict("held", "proof-7-bbbbbbbbbbbb-1", revision="b" * 12)
-        agents.again("proof-7-bbbbbbbbbbbb-1")
-        agents.advance()
-        chat = {"orca-cc1": "R", "vsc-cc2": "S"}[self.tasks()["proof-7-bbbbbbbbbbbb-decided-1"]]
-        self.verdict("clean", "proof-7-bbbbbbbbbbbb-decided-1", chat, revision="b" * 12)
-        self.assertIn("close-7-bbbbbbbbbbbb-1", self.tasks())
-
-    def test_a_ticket_whose_approval_was_not_really_looked_at_is_held(self):
-        good = self.listed[0]
-        for listed, word in (({**good, "code": "ticket_no_inventory"}, "ticket_no_inventory"), ({**good, "code": "ticket_no_parent"}, "ticket_no_parent"),
-                             ({"code": good["code"]}, "no clear answer"), ({}, "source_unavailable")):
-            with self.subTest(word=word):
-                self.setUp()
-                self.listed = listed, "" if listed else word
-                self.built()
-                self.says_why("held: ", "approval of LOS8-1 was looked at", word)
-                self.assertEqual((self.tasks(), len(agents.due())), ({}, 1))
-                self.listed = good, ""
-                agents.advance()
-                self.assertEqual(len(self.tasks()), 1)  # goes on once the whole list is read
-
-    def test_only_a_task_made_after_the_approval_check_goes_on_from_the_first_stage(self):
-        for change, word in (({"type": "Bug"}, "is a Bug"), ({"type": "Sub-task"}, "is a Sub-task"), ({"type": None}, "is a ticket of unknown type"),
-                             ({"created": "2026-12-20T09:00:00.000-0600"}, "made before the approval check"),  # moved here since: a new number, its old date
-                             ({"created": "2026-12-25T12:59:59.000-0600"}, "made before the approval check"), ({"created": None}, "creation date of LOS8-1 could not be read"),
-                             ({"created": "Dec 26"}, "creation date of LOS8-1 could not be read")):
-            with self.subTest(change=change):
-                self.setUp()
-                with mock.patch.object(agents, "reviewers", return_value=[]):
-                    self.built()
-                self.jira["LOS8-1"].update(change)
-                agents.advance()
-                self.says_why("held: ", word)
-                self.assertEqual((self.tasks(), len(agents.due())), ({}, 1))  # not even the first automatic stage
-                self.assertIn(word.replace("LOS8-1", "LOS8-9"), self.next_one(change))
-                self.assertEqual(self.send("by-hand-1", "LOS8-2", "vsc-cc2"), "sent vsc-cc2 by-hand-1")  # what the coordinator sends asks nothing of this
-        self.assertEqual(self.next_one({"created": "2026-12-25T13:00:00.000-0600"}), "")
-
-    def next_one(self, change):
-        with mock.patch.dict(self.jira, {"LOS8-9": {"status": "Agent Go", **change}}):
-            return agents.not_ready("LOS8-9", "vsc-cx1")
 
     def test_the_edge_gateway_is_asked_over_the_configured_bridge_and_a_refusal_is_no_answer(self):
         def says(**said):

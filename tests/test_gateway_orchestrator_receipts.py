@@ -73,19 +73,43 @@ class GatewayReceiptWiring(unittest.TestCase):
         self.assertEqual([one["state"] for one in answer["receipts"]],
                          ["SENT", "DELIVERED", "ACKNOWLEDGED", "STARTED", "COMPLETED"])
 
-    def test_agent_reply_wrong_session_does_not_advance_record(self):
+    def reply(self, record, **said):
         mac = mock.Mock()
-        mac.reply.return_value = {
-            "state": "replied", "agent": "vsc-cc2", "ticket": "LOS8-24",
-            "key": "other-key", "id": "7", "text": "Done", "at": "now",
-        }
-        record = {"ticket": "LOS8-24", "agent": "vsc-cc2"}
-        state = {"mac": mac, "seen": {"review-1": record}}
+        mac.reply.return_value = {"state": "replied", "agent": "vsc-cc2", "ticket": "LOS8-24",
+                                  "key": "review-1", "id": "7", "text": "Done", "at": "now", **said}
+        state = {"mac": mac, "seen": {"review-1": record} if record is not None else {}}
         args = {"agent": "vsc-cc2", "dispatch_key": "review-1", "window": "7", "wait_seconds": 0}
-        answer = orchestrator._reply(args, state)
-        self.assertEqual(answer["state"], "replied")
-        self.assertNotIn("receipts", answer)
-        self.assertNotIn("receipts", record)
+        return orchestrator._reply(args, state)
+
+    def test_agent_reply_wrong_session_does_not_advance_record(self):
+        for said in ("replied", "working"):
+            record = {"ticket": "LOS8-24", "agent": "vsc-cc2"}
+            answer = self.reply(record, state=said, key="other-key")
+            self.assertEqual((answer["state"], answer["reason"]), ("refused", "receipt_unconfirmed"), said)
+            self.assertNotIn("text", answer)
+            self.assertNotIn("receipts", answer)
+            self.assertNotIn("receipts", record)
+
+    def test_agent_reply_the_reducer_rejects_is_refused_not_replied(self):
+        record = {"ticket": "LOS8-24", "agent": "vsc-cc2"}
+        session = {"agent": "vsc-cc2", "ticket": "LOS8-24", "key": "review-1", "id": "7", "screen": "working"}
+        self.assertTrue(orchestrator._append_job_receipts(record, "review-1", session, "working"))
+        self.assertTrue(orchestrator._append_job_receipts(record, "review-1", session, "failed_x"))
+        self.assertEqual(record["job_state"], "FAILED")
+        for said in ("replied", "working"):  # a finished-and-failed dispatch cannot be answered or still working
+            answer = self.reply(record, state=said)
+            self.assertEqual((answer["state"], answer["reason"]), ("refused", "receipt_unconfirmed"), said)
+            self.assertNotIn("text", answer)
+        self.assertEqual(record["job_state"], "FAILED")
+
+    def test_agent_reply_without_a_dispatch_record_or_another_ticket_is_refused(self):
+        self.assertEqual(self.reply(None)["reason"], "receipt_unconfirmed")
+        self.assertEqual(self.reply({"ticket": "LOS8-99", "agent": "vsc-cc2"})["reason"], "receipt_unconfirmed")
+
+    def test_agent_reply_no_reply_yet_and_a_failed_dispatch_still_pass_through(self):
+        record = {"ticket": "LOS8-24", "agent": "vsc-cc2"}
+        self.assertEqual(self.reply(record, state="no_reply_yet")["state"], "no_reply_yet")
+        self.assertEqual(self.reply(record, state="failed_ssh_timeout")["state"], "failed")
 
 
 if __name__ == "__main__":

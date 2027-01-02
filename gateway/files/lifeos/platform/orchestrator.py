@@ -1060,13 +1060,17 @@ def _reply(args, state):
         answer["window"] = out["id"]
     session = _receipt_session(out, key, out.get("ticket"), agent)
     record = (state.get("seen") or {}).get(key)
+    accepted = False
     if (record and session and record.get("ticket") == session["ticket"]
             and (not window or str(session["id"]) == str(window))):
         if record.get("session_id") and str(record["session_id"]) != str(session["id"]):
             return {**answer, "state": "refused", "reason": "receipt_mismatch"}
-        _append_job_receipts(record, key, session, said)
-        answer["receipts"] = list(record.get("receipts") or [])
-        answer["job_state"] = record.get("job_state")
+        accepted = _append_job_receipts(record, key, session, said)
+        if accepted:
+            answer["receipts"] = list(record.get("receipts") or [])
+            answer["job_state"] = record.get("job_state")
+    if said in ("working", "replied") and not accepted:  # nothing advances, and no answer is given, without an accepted receipt
+        return {**answer, "state": "refused", "reason": "receipt_unconfirmed"}
     if said in REPLY_REFUSED:
         return {**answer, "state": "refused", "reason": REPLY_REFUSED[said]}
     if said.startswith("failed_"):

@@ -968,7 +968,7 @@ class Connector(unittest.TestCase):
         self.ends(task, session, f"Line 3 is wrong.\n[verdict {number} {revision} {word}]")
 
     def tasks(self):
-        return {path.stem: agents.read(path)["name"] for path in (agents.STATE / "tasks").glob("*.json") if path.stem != "build-1" and not path.stem.startswith("reopen-")}
+        return {path.stem: agents.read(path)["name"] for path in (agents.STATE / "tasks").glob("*.json") if path.stem != "build-1"}
 
     def test_a_built_revision_goes_through_every_stage_once_and_only_on_evidence(self):
         self.built()
@@ -1230,21 +1230,26 @@ class Connector(unittest.TestCase):
             self.assertEqual([call.args[2] for call in hand.call_args_list], ["review", "land"])
 
     def test_a_proof_task_of_an_older_connector_goes_on_to_the_close_or_back_to_the_builder(self):
-        for word, stage in (("clean", "close-7-" + "b" * 12), ("problems", "fix-7-" + "a" * 12)):
-            with self.subTest(word=word):
+        for word, runs, stage in (("clean", True, "close-7-" + "b" * 12), ("problems", False, "fix-7-" + "a" * 12), ("clean", False, None), ("held", True, None)):
+            with self.subTest(word=word, runs=runs):
                 self.setUp()
                 self.built()
                 review = agents.task_path("review-7-aaaaaaaaaaaa-1")
                 task = agents.read(review)
                 agents.write(review, dict(task, flow=dict(task["flow"], stage="proof", merge=self.MERGE, live="it runs")))
+                self.runs = (runs, "it runs" if runs else "not deployed")
                 self.verdict(word)
-                self.assertIn(f"{stage}-1", self.tasks())
+                if stage:
+                    self.assertIn(f"{stage}-1", self.tasks())
+                else:
+                    self.assertEqual(len(self.tasks()), 1)
 
     def test_only_a_close_that_jira_confirms_starts_the_next_ticket_and_only_a_ready_one(self):
         for status, said, change, word, waits in (
                 ("In Progress", "[ticket LOS8-1 Done]\n[next LOS8-9]", {}, "is In Progress in Jira, not Done", 0), ("Done", "Closed.\n[next LOS8-9]", {}, "does not name the status", 0),
                 ("Done", "[ticket LOS8-2 Done]\n[next LOS8-9]", {}, "does not name the status", 0), ("In Progress", "[ticket LOS8-1 In Progress]\n[next LOS8-9]", {}, "stays open", 0),
-                (None, "[ticket LOS8-1 Done]\n[next LOS8-9]", {}, "could not be read in Jira", 1), ("Done", "[ticket LOS8-1 Done]\n[next LOS8-9]", {"status": "Backlog"}, "LOS8-9 is Backlog", 1)):
+                (None, "[ticket LOS8-1 Done]\n[next LOS8-9]", {}, "could not be read in Jira", 1), ("Done", "[ticket LOS8-1 Done]\n[next LOS8-9]", {"status": "Backlog"}, "LOS8-9 is Backlog", 1),
+                ("Done", "[ticket LOS8-1 Done]\n[next LOS8-9]", {"type": "Bug"}, "LOS8-9 is a Bug", 1)):
             with self.subTest(status=status, said=said, change=change):
                 self.setUp()
                 self.merged()

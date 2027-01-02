@@ -1,4 +1,4 @@
-"""What GitHub, and Jira through the Edge Gateway, say now. Only ever reads, but for the ticket check it asks for and the Buzz message of a stop."""
+"""What GitHub, and Jira through the Edge Gateway, say now. Only ever reads, but for the Buzz message of a stop."""
 
 import datetime
 import json
@@ -37,7 +37,7 @@ def asked_edge(operation, asked):
     bridge = servers.get("lifeos-buzz") or {}
     if not any(str(word).endswith("/lifeos_mcp_stdio.py") for word in bridge.get("args") or []):
         return {}, "this Mac has no bridge to the Edge Gateway"
-    call = {"operation": operation, "arguments": asked, **({"community": "buzz-production"} if operation in ("agent_dispatch", "message") else {})}
+    call = {"operation": operation, "arguments": asked, **({"community": "buzz-production"} if operation in ("message",) else {})}
     call = {"name": operation, "arguments": {}} if operation == "buzz_capabilities" else {"name": "buzz_publish" if operation == "message" else "buzz_read", "arguments": call}
     call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": call}
     try:
@@ -47,9 +47,9 @@ def asked_edge(operation, asked):
         return {}, "the Edge Gateway did not answer"
 
 
-def ticket_now(key, **asked):
+def ticket_now(key):
     """Jira's own record of one ticket, read now. -> the record and "", or {} and why it does not count."""
-    seen, why = edge("jira_ticket", ticket=key, **asked)
+    seen, why = edge("jira_ticket", ticket=key)
     if why:
         return {}, f"{key} could not be read in Jira ({why})"
     source = seen.get("provenance") or {}

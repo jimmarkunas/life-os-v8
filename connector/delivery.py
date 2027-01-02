@@ -184,8 +184,8 @@ def tell_buzz():
                 store.write(work.task_path(task["task"]), dict(store.read(work.task_path(task["task"])), posted=stuck["how"]))
 
 
-def not_ready(key, starting=True):
-    """Why no work may go on with this ticket now, or "". A ticket starts only when it is released; one that runs goes on until it is in Backlog."""
+def not_ready(key, starting=True, closing=False):
+    """Why no work may go on with this ticket now, or "". A ticket starts only when it is released; one that runs goes on until it is in Backlog or Done."""
     if not key.startswith(store.DELIVERED):
         return f"{key} is not a {store.DELIVERED[:-1]} ticket"
     seen, why = outside.ticket_now(key)
@@ -193,7 +193,9 @@ def not_ready(key, starting=True):
         return why
     if starting and seen["status"] not in RELEASED:
         return f"{key} is {seen['status']} in Jira, not released"
-    return f"{key} is Backlog in Jira" if seen["status"] == "Backlog" else ""
+    if starting:
+        return "" if seen.get("type") == "Task" else f"{key} is a {seen.get('type')} in Jira, not a Task"
+    return f"{key} is {seen['status']} in Jira" if seen["status"] in (("Backlog",) if closing else ("Backlog", "Done")) else ""
 
 
 def committed(commit):
@@ -280,7 +282,7 @@ def step(task):
     flow = {"stage": "build", "builder": task["name"], "session": task["session"], "fails": 0, "asker": task.get("reply_session", ""), **(task.get("flow") or {})}
     if task["state"] != "answered":
         return unanswered(task, flow)
-    if time.time() - task.get("last_turn_at", 0) > (RELEASE_BY if flow["stage"] in ("land", "realrun", "release", "close") else store.TAKEN_MAX):
+    if time.time() - task.get("last_turn_at", 0) > (RELEASE_BY if flow["stage"] in ("land", "realrun", "release", "proof", "close") else store.TAKEN_MAX):
         return stop(task, f"the next stage could not start in time; last: {task.get('flow_note', 'nothing')}")
     stage, ticket = flow["stage"], task["ticket"]
     if blocked := work.marked(BLOCKED, task["answer"]):
@@ -305,7 +307,7 @@ def step(task):
         if wrong:
             why = f"pull request {pr['number']} on branch {pr['headRefName']} does not count: {wrong}"
             return stop(task, why) if foreign else back(task, flow, why)  # work that is not this task's own is no slip of the report
-        flow = dict(flow, pr=pr["number"], head=pr["headRefOid"], again=False, decided=False, lines="", closed="")
+        flow = dict(flow, pr=pr["number"], head=pr["headRefOid"], again=False, decided=False)
         if wrong := blocker(pr):
             return fix(task, flow, pr, wrong)
         return hand(task, flow, "review", pr)
@@ -349,9 +351,13 @@ def step(task):
         return settle(task, "none: another chat had taken over this check")
     said = work.marked(VERDICT, task["answer"])
     if stage == "proof":  # asked by an older connector: only a defect it found still counts
-        if [word for *_, word in said] == ["problems"]:
+        words = [word for *_, word in said]
+        if words == ["problems"]:
             return fix(task, flow, pr, task["answer"])
-        return hand(task, flow, "close", pr)
+        if words == ["held"] and not task.get("again"):
+            return stop(task, "it needs a decision of Jim's; the answer says which")
+        there, live = releasing.running(pr, flow["merge"])
+        return hand(task, dict(flow, live=live), "close", pr) if there else hold(task, live)
     if len(said) != 1 or said[0][:2] != (str(flow["pr"]), flow["head"][:12]):
         return back(task, flow, f"no single verdict on this revision of pull request {flow['pr']}")
     if said[0][2] == "held":
@@ -443,7 +449,7 @@ def hand(task, flow, stage, pr, findings=""):
     moved = stage in ("fix", "close") and last.get("state", "sent") != "sent"  # its chat began and stopped: another takes over
     if len(before) == TRIES or last and not judge and not moved and last["state"] != "sent":  # a release that began is never started a second time
         return stop(task, f"{last['name'].upper()} did not finish {last['task']}")
-    if why := not_ready(task["ticket"], starting=False):
+    if why := not_ready(task["ticket"], starting=False, closing=stage == "close"):
         return hold(task, why)
     lines = DECIDED.format(by=task["name"].upper(), findings=findings[:4000]) if judge and findings else ""
     name, why = f"{stem}-{len(before) + 1}", "no idle independent chat" if judge else "no idle chat that may release" if stage in ("realrun", "release") else f"{flow['builder'].upper()}'s chat is closed"

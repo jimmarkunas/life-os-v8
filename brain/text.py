@@ -995,7 +995,7 @@ def _v8_words(host, question, allowed, n, records, until):
 
 
 def _fuse(meaning, words, n):
-    """Blend meaning and word ranks, joining dual hits' passages without moving meaning hits ahead of their rank.
+    """Blend meaning and word ranks, joining dual hits' passages and reserving a word seat.
 
     Keep each meaning hit's original score in _meant for _turns; the displayed score follows its seat.
     """
@@ -1025,7 +1025,11 @@ def _fuse(meaning, words, n):
         word_addition = next((p["_id"] for p in words if p["_id"] not in protected), None)
     if word_addition is not None and word_addition not in selected and len(fused) < n:
         addition = ranked_by_id[word_addition]
-        fused.append(addition)
+        if word_addition in meaning_ids and word_addition == words[0]["_id"]:
+            # The words' first answer must be seen, also with half the seats taken by his documents, so it stands half way down.
+            fused.insert(max(1, (n + 1) // 2 - 1), addition)
+        else:
+            fused.append(addition)
         selected.add(word_addition)
     for key, p in ranked:
         if len(fused) >= n:

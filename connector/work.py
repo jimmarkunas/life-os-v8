@@ -555,6 +555,9 @@ def hook(kind, event, me):
         return None
     if event.get("agent_id"):  # a subagent is not a chat of its own
         return None
+    if what == "SessionStart" and event.get("source") == "compact":  # the same chat, maybe in the middle of a turn: its record stays as it is
+        name = naming.named(session).get("name", "")
+        return naming.context(what, f"You are {name.upper()}.") if name else None
     desktop = kind == "claude" and os.environ.get("CLAUDE_CODE_ENTRYPOINT") == "claude-desktop"
     app = desktop and not os.environ.get("ORCA_AGENT_SESSION_ID")
     given = what == "UserPromptSubmit" and GIVEN.match(str(event.get("prompt") or ""))

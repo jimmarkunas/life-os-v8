@@ -989,27 +989,45 @@ def _v8_words(host, question, allowed, n, records, until):
 
 
 def _fuse(meaning, words, n):
-    """One ranking of the sections of two: by meaning and by words, joined by reciprocal rank fusion (a section's places in each add
-    1 / (RRF + place), a place by meaning BY_MEANING times over). The words reorder what meaning has near and add what it has not; a
-    section meaning places is never pushed out of the pool by one only the words place. A section that both give is shown by both of
-    its passages: the one nearest to the question by vector, and the one with most of its words when that is another of the same
-    section (neither can be known to hold the answer); a section only the words give, by theirs. The score stays on the scale of meaning
-    that every later step compares (NEAR, the far cut of _turns, the memories): the k-th place takes the k-th score of the meaning
-    ranking, so that the order fusion made is the order those steps see; the far cut also reads a passage's own score, kept as
-    `_meant`. Without a meaning ranking the words' own scores stand."""
+    """Blend meaning and word ranks, joining dual hits' passages and reserving a meaning-scale word seat.
+
+    Keep each meaning hit's original score in _meant for _turns; the displayed score follows its seat.
+    """
     joined = {}
     for weight, ranking in ((BY_MEANING, meaning), (1, words)):
         for place, p in enumerate(ranking, 1):
             held = joined.setdefault(p["_id"], [0.0, None, None])
             held[0] += weight / (RRF + place)
             held[1 if weight == BY_MEANING else 2] = p
-    fused = []
-    for _, near, said in sorted(joined.values(), key=lambda x: -x[0])[:n]:
+    ranked = []
+    for key, (_, near, said) in sorted(joined.items(), key=lambda item: -item[1][0]):
         p = near or said
         if near and said and said["text"] not in near["text"]:
             p["text"] = said["text"] if near["text"] in said["text"] else f"{near['text']}\n…\n{said['text']}"
             p["more"] = near["more"] or said["more"]
-        fused.append(p)
+        ranked.append((key, p))
+    protected_count = min(len(meaning), max(1, n - 1)) if n else 0
+    protected = {p["_id"] for p in meaning[:protected_count]}
+    ranked_by_id = dict(ranked)
+    fused = [p for key, p in ranked if key in protected][:n]
+    selected = {key for key, _ in ranked if key in protected}
+    meaning_ids = {p["_id"] for p in meaning}
+    word_addition = next((p["_id"] for p in words if p["_id"] not in protected and p["_id"] in meaning_ids), None)
+    if word_addition is None:
+        word_addition = next((p["_id"] for p in words if p["_id"] not in protected), None)
+    if word_addition is not None and word_addition not in selected and len(fused) < n:
+        addition = ranked_by_id[word_addition]
+        if word_addition in meaning_ids and fused:
+            fused.insert(1, addition)
+        else:
+            fused.append(addition)
+        selected.add(word_addition)
+    for key, p in ranked:
+        if len(fused) >= n:
+            break
+        if key not in selected:
+            fused.append(p)
+            selected.add(key)
     seats = sorted((p["score"] for p in meaning), reverse=True)
     own_score = {id(p) for p in meaning}
     for place, p in enumerate(fused):

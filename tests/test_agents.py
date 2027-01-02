@@ -129,12 +129,12 @@ class Connector(unittest.TestCase):
         self.assertIsNone(self.event("PreToolUse", "D", "claude", tool_name="Edit", tool_input={"file_path": path}))
 
     def test_a_dead_chat_does_not_keep_its_file_claim(self):
-        self.ready()
+        self.event("SessionStart", "C", "claude")
         self.event("SessionStart", "D", "claude")
         path = str(agents.STATE / "worktree-a" / "module.py")
         self.assertIsNone(self.event("PreToolUse", "C", "claude", tool_name="Edit", tool_input={"file_path": path}))
 
-        with mock.patch.object(agents.naming, "live", return_value=False):
+        with mock.patch.object(agents.naming, "live", side_effect=lambda chat: bool(chat) and chat.get("session") != "C"):
             self.assertIsNone(self.event("PreToolUse", "D", "claude", tool_name="Edit", tool_input={"file_path": path}))
 
     def test_an_edit_hook_error_never_blocks_the_edit(self):
@@ -368,6 +368,15 @@ class Connector(unittest.TestCase):
         self.event("UserPromptSubmit", prompt="finish")
         self.assertIsNone(self.event("Stop", last_assistant_message="complete\n[done task-1]"))
         self.assertEqual(agents.reply("task-1")[0], "answered vsc-cx1 task-1\ncomplete")
+
+    def test_a_compaction_leaves_a_working_chat_in_its_turn(self):
+        self.event("SessionStart")
+        self.event("UserPromptSubmit", prompt="go")
+        before = agents.window("vsc-cx1")
+        said = self.event("SessionStart", source="compact")
+        self.assertIn("You are VSC-CX1.", str(said))
+        self.assertEqual(agents.window("vsc-cx1"), before)
+        self.assertIsNone(self.event("SessionStart", "B", source="compact"))  # a chat with no name is not taken for a new one
 
     def long_task(self):
         """A Codex chat at work on a task, with its transcript. -> a function: the state `at` seconds later, last written `quiet` before that."""

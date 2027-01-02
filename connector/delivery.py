@@ -328,7 +328,7 @@ def step(task):
         where, why = ({}, "") if there is None else releasing.unreleased(pr, flow["merge"])
         run = why == releasing.NO_RECORD  # nothing else bars it
         if not where and (not run or stage == "realrun"):  # no PASS yet, or a FAIL: held, and read again at each later event
-            return hold(task, "; ".join(filter(None, (live, why))))
+            return hold(task, "; ".join(filter(None, (live, why, releasing.report(pr, flow["merge"])))))
         state = checks({"statusCheckRollup": outside.github_field(f"commits/{flow['merge']}/check-runs", "check_runs")})
         if state != "green":
             return hold(task, f"the checks of main at {flow['merge'][:12]} failed") if state == "failed" else settle(
@@ -342,10 +342,10 @@ def step(task):
         if there and (word in ("live", "not started") or task.get("again")):
             return hand(task, dict(flow, live=live), "close", pr)
         if there is None and word == "live":
-            return hold(task, live)
+            return hold(task, "; ".join(filter(None, (live, releasing.report(pr, flow["merge"])))))
         if word == "no clear answer":
             return back(task, flow, f"it has no single [release] line about {flow['merge'][:12]}; {live}")
-        return stop(task, f"the release of {flow['merge'][:12]} did not go through ({word}); {live}")
+        return stop(task, "; ".join(filter(None, (f"the release of {flow['merge'][:12]} did not go through ({word})", live, releasing.report(pr, flow["merge"])))))
     stem, _, turn = task["task"].rpartition("-")
     if work.task_path(f"{stem}-{int(turn) + 1}").exists():
         return settle(task, "none: another chat had taken over this check")
@@ -456,6 +456,9 @@ def hand(task, flow, stage, pr, findings=""):
     text = STAGES[stage].format(pr=flow["pr"], revision=revision, short=revision[:12], builder=flow["builder"].upper(), by=task["name"].upper(),
                                 live=flow.get("live", ""), places=" and ".join(f"{place} (it runs {now})" for place, now in (flow.get("where") or {}).items()), findings=findings[:6000]) + lines + (JUDGE.format(pr=flow["pr"], short=revision[:12]) if judge else "")
     tried = [one["name"] for one in before]
+    truth = releasing.report(pr, revision) if stage in ("realrun", "release", "close") else ""
+    if truth:
+        text += f"\n\nPut this line on the ticket as it is:\n{truth}"
     if judge:
         whom = reviewers(task["ticket"], flow, pr, tried)
     elif stage in ("realrun", "release"):
@@ -469,7 +472,7 @@ def hand(task, flow, stage, pr, findings=""):
             given = {**{key: kept for key, kept in flow.items() if key != "session"}, "builder": who}
         said, code = work.send(who, name, task["ticket"], PREFACE + text, given)
         if not code:
-            return settle(task, f"{name} with {who.upper()}", waits=True, then=name)
+            return settle(task, "; ".join(filter(None, (f"{name} with {who.upper()}", truth))), waits=True, then=name)
         why = said
         if code in (5, 6):  # another chat has the ticket now
             break

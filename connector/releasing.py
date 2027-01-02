@@ -171,7 +171,7 @@ def lock_matches(revision):
 def live_truth(pr, revision):
     """Current release facts: GitHub merge/main, the lock's exact candidate lifecycle, and artifact readback.
 
-    `started` and `rejected` come only from the lock's safe event summary; no status is inferred from a staged directory alone.
+    The lifecycle comes only from the lock's safe event summary, None where that cannot be read; `rejected` is the lock's own verdict.
     """
     main = outside.github_field("git/ref/heads/main", "object")
     main = main.get("sha") if isinstance(main, dict) else None
@@ -185,6 +185,8 @@ def live_truth(pr, revision):
             raise ValueError
     except (ValueError, TypeError, AttributeError):
         lifecycle = None
+    verdict = (server(shlex.join(["python3", "-I", "-B", LOCK, "verdict", FOLDERS[LIVE_GATEWAY].format(revision)])) or "").strip()
+    known = (lambda name: bool(lifecycle.get(name))) if lifecycle else (lambda _: None)
     verified, evidence = running(pr, revision) if merged else (False, "candidate is not merged")
     live, live_why = live_gateway()
     artifact = artifact_manifest(LIVE_GATEWAY, live) if live else None
@@ -192,10 +194,27 @@ def live_truth(pr, revision):
             "runtime_revision": live or None,
             "runtime_divergence": outside.github_field(f"compare/{live}...{main}", "status") if live and main else None,
             "artifact_manifest": artifact, "runtime_read_error": live_why,
-            "merged": merged, "staged": bool(lifecycle and lifecycle.get("staged")),
-            "started": bool(lifecycle and lifecycle.get("started")), "rejected": bool(lifecycle and lifecycle.get("rejected")),
-            "released": bool(lifecycle and lifecycle.get("released")), "live_verified": bool(verified and lifecycle and lifecycle.get("live_verified")),
+            "merged": merged, "staged": known("staged"), "started": known("started"),
+            "rejected": verdict == "FAIL" if verdict in ("PASS", "FAIL", "NONE") else None,
+            "released": known("released"), "live_verified": bool(verified) and known("live_verified") if lifecycle else None,
             "evidence": evidence if verified else ""}
+
+
+def report(pr, revision):
+    """`live_truth` in one line, for the task's note and the ticket; "" for a change that neither the gateway nor the refresh runs."""
+    if not any({LIVE_GATEWAY, REFRESH} & set(places(one["path"])) for one in pr.get("files") or []):
+        return ""
+    try:
+        got = live_truth(pr, revision)
+    except Exception:  # noqa: BLE001  a report never holds up the line
+        return f"Release truth of {revision[:12]}: could not be read."
+    states = ", ".join(f"{name.replace('_', '-')} {'unknown' if got[name] is None else 'yes' if got[name] else 'no'}"
+                       for name in ("merged", "staged", "started", "rejected", "released", "live_verified"))
+    live, files = got["runtime_revision"], got["artifact_manifest"]
+    runs = f"{live[:12]}, against which main is {got['runtime_divergence'] or 'unknown'}" if live else "unknown"
+    read = f"{files['file_count']} files, sha256 {files['sha256'][:12]}" if files else "its files unknown"
+    return (f"Release truth of {revision[:12]}: {states}; the live Edge Gateway runs {runs} ({read}); main is {str(got['main'] or 'unknown')[:12]}. "
+            "Staged and started are of the gateway folder only.")
 
 
 def artifact_manifest(place, revision):
@@ -273,7 +292,8 @@ def release_first(flow):
         its = one.get("flow") or {}
         if one.get("answer_to") or its.get("stage") == "release" and its["pr"] == flow["pr"]:  # its own: `hand` finds it
             continue
-        if work.is_open(one) and (one["name"] == RELEASER or its.get("stage") == "release" or ABOUT_RELEASE.match(f"{one['task']} {one.get('text', '')}")):
+        if work.is_open(one) and (one["name"] == RELEASER or its.get("stage") == "release"
+                                   or its.get("stage") != "close" and ABOUT_RELEASE.match(f"{one['task']} {one.get('text', '')}")):  # a close task only tells of one
             return f"waiting: {one['task']} with {one['name'].upper()} comes first"
         if its.get("stage") == "release" and one["state"] != "sent" and not one.get("flow_next"):
             if one.get("flow_due"):

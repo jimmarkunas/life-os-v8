@@ -432,6 +432,45 @@ def edit_path(event):
     return str(path) if path.is_absolute() else ""
 
 
+def codex_patch_paths(event):
+    """Resolved targets in Codex's v0.180.0 apply_patch command payload, including move destinations."""
+    asked = event.get("tool_input")
+    if not isinstance(asked, dict):
+        return []
+    patch, cwd = asked.get("command"), event.get("cwd")
+    if not isinstance(patch, str):
+        return []
+    lines = patch.splitlines()
+    if not lines or lines[0] != "*** Begin Patch" or lines[-1] != "*** End Patch":
+        return []
+    paths = []
+    try:
+        base = Path(cwd).expanduser() if isinstance(cwd, str) and cwd.strip() else None
+        for line in lines:
+            match = re.fullmatch(r"\*\*\* (?:Add|Update|Delete) File: (.+?)\s*", line)
+            if not match:
+                match = re.fullmatch(r"\*\*\* Move to: (.+?)\s*", line)
+            if not match:
+                continue
+            raw = match.group(1).strip()
+            if not raw or "\x00" in raw:
+                return []
+            path = Path(raw).expanduser()
+            if not path.is_absolute():
+                if base is None:
+                    return []
+                path = base / path
+            path = path.resolve(strict=False)
+            if not path.is_absolute():
+                return []
+            resolved = str(path)
+            if resolved not in paths:
+                paths.append(resolved)
+    except (OSError, RuntimeError, ValueError):
+        return []
+    return paths
+
+
 def file_claim_live(record):
     """A task claim lives only while its task is taken and open; a chat claim only while that chat is live."""
     session = str(record.get("session") or "")
@@ -445,17 +484,19 @@ def file_claim_live(record):
 
 
 def guard_file_edit(kind, session, event):
-    """Claim a Claude edit target, or refuse it when another live task/chat owns that real path. Fail open on hook errors."""
-    if kind != "claude":
-        return None
-    path = edit_path(event)
-    if not path:
+    """Claim Claude edit targets and Codex apply_patch paths, or refuse a live conflicting owner. Fail open on hook errors."""
+    tool = str(event.get("tool_name") or "")
+    paths = ([edit_path(event)] if kind == "claude" else codex_patch_paths(event) if kind == "codex" and tool == "apply_patch" else [])
+    paths = [path for path in paths if path]
+    if not paths:
         return None
     try:
-        target = file_claim_path(path)
         with store.locked():
-            old = store.read(target)
-            if old.get("path") == path and old.get("session") != session and file_claim_live(old):
+            existing = [(path, file_claim_path(path), store.read(file_claim_path(path))) for path in paths]
+            conflict = next((old for path, _, old in existing
+                             if old.get("path") == path and old.get("session") != session and file_claim_live(old)), None)
+            if conflict:
+                old = conflict
                 name = str(old.get("name") or "another chat")
                 if not store.NAME.fullmatch(name):
                     name = "another chat"
@@ -466,8 +507,20 @@ def guard_file_edit(kind, session, event):
             _, task = taken_by(session)
             chat = naming.chat_of(session)
             name = task.get("name") or chat.get("name") or ""
-            store.write(target, {"path": path, "session": session, "name": name,
-                                 "task": task.get("task", ""), "claimed_at": time.time()})
+            record = {"session": session, "name": name, "task": task.get("task", ""), "claimed_at": time.time()}
+            try:
+                for path, target, _ in existing:
+                    store.write(target, {**record, "path": path})
+            except Exception:
+                for _, target, old in existing:
+                    try:
+                        if old:
+                            store.write(target, old)
+                        else:
+                            target.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                raise
     except Exception:  # noqa: BLE001
         return None  # unavailable claim state never blocks the edit
     return None

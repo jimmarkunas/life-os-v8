@@ -38,6 +38,7 @@ class OptionalArguments(unittest.TestCase):
 
     def test_agent_status_with_a_los8_ticket_answers_only_its_agents(self):
         orch = load(Path("platform/orchestrator.py"), lifeos__platform__agent_start={}, lifeos__platform__ct_stamp={},
+                    lifeos__platform__job_receipts={},
                     lifeos__platform__native_first={}, lifeos__platform__inbox__inbox_send={}, lifeos__platform__jira__ticket_check={})
         asked = []
 

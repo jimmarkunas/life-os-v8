@@ -20,7 +20,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
-from lifeos.platform import agent_start, ct_stamp, native_first
+from lifeos.platform import agent_start, ct_stamp, job_receipts, native_first
 from lifeos.platform.inbox import inbox_send
 from lifeos.platform.jira import ticket_check
 
@@ -122,7 +122,7 @@ OPS = {
         {"ticket": ("str", False)},
     ),
     "agent_dispatch": (
-        "Send one task to one agent through Concord: a program (claude or codex) starts a new window that LIFE OS names (the lowest free orca-cc1, orca-cc2 and so on), a window name (orca-cc1) gives the task to that window only and is refused, never started, when it is not live. mode check runs every check and sends nothing (state checked), for a proof. Normal mode requires a released ticket; dry_run requires needs-dry-run and a status other than Done or Cancelled. If the agent is offline its session is started on Jim's Mac in a window he can see (never headless); an attended surface answers waiting_for_jim. Never approves anything. Tell Jim the answer's `say` sentence word for word: an Orca start opens an Orca chat and proves only that the chat opened; the agent is working only once its own 'Started by orchestrator' comment is on the ticket.",
+        "Send one task to one agent through Concord: a program (claude or codex) starts a new window that LIFE OS names (the lowest free orca-cc1, orca-cc2 and so on), a window name (orca-cc1) gives the task to that window only and is refused, never started, when it is not live. mode check runs every check and sends nothing (state checked), for a proof. Normal mode requires a released ticket; dry_run requires needs-dry-run and a status other than Done or Cancelled. If the agent is offline its session is started on Jim's Mac in a window he can see (never headless); an attended surface answers waiting_for_jim. Never approves anything. Tell Jim the answer's `say` sentence word for word: an Orca start opens an Orca chat and proves only that the chat opened; the agent is working only once its own 'Started by orchestrator' comment is on the ticket. Returns the receipt history recorded for this idempotency key; a send is not a start.",
         {
             **{k: ("str", True) for k in ("agent", "ticket", "text", "idempotency_key")},
             "mode": ("str", False),
@@ -152,7 +152,7 @@ OPS = {
         "state is one of: replied (text is its answer, at is when, CT), working (it has not finished: ask again, never stale text), no_reply_yet "
         "(it finished that turn without text, or its state cannot be read) or refused with reason (dispatch_not_found: no message in its transcript "
         "carries that key; window_gone: no live window has that name; transcript_not_found; output_has_secret). Read-only: nothing is typed into "
-        "the window; to answer it, send agent_dispatch again on the same ticket.",
+        "the window; to answer it, send agent_dispatch again on the same ticket. Returns the stored SENT, DELIVERED, ACKNOWLEDGED, STARTED, COMPLETED or FAILED receipts when actual session evidence exists.",
         {
             "agent": ("str", True),
             "dispatch_key": ("str", True),
@@ -451,18 +451,102 @@ def _rows(state):
         return []
 
 
-def _live_and_readable(agent, ticket, state):
-    """True when the receiver's live state is working or finished on this ticket, read up to three times while it loads."""
+def _live_and_readable(agent, ticket, key, state):
+    """The exact dispatch's live session row when its screen shows work or finish, read up to three times while it loads."""
     for pause in (0, 3, 3):
         (state.get("sleep") or time.sleep)(pause)
-        if any(
-            str(r.get("agent") or "").casefold() == agent.casefold()
-            and r.get("ticket") == ticket
-            and r.get("screen") in ("working", "finished")
-            for r in _rows(state)
-        ):
-            return True
-    return False
+        found = next((r for r in _rows(state) if isinstance(r, dict)
+                      and str(r.get("agent") or "").casefold() == agent.casefold()
+                      and r.get("ticket") == ticket and r.get("key") == key
+                      and r.get("id") and r.get("screen") in ("working", "finished")), None)
+        if found:
+            return found
+    return None
+
+
+def _receipt_session(row, key, ticket, agent=None):
+    """A minimal exact session identity from the Mac's current list, never its recent output."""
+    if (not isinstance(row, dict) or row.get("key") != key or row.get("ticket") != ticket
+            or not isinstance(row.get("agent"), str) or not NAME.match(row["agent"])
+            or not isinstance(row.get("id"), str) or not row["id"]):
+        return None
+    if agent and row["agent"].casefold() != agent.casefold():
+        return None
+    return {key: row.get(key) for key in ("agent", "ticket", "key", "id", "screen")}
+
+
+def _dispatch_recipient(record):
+    """The named receiver already bound to a dispatch record, if one is known."""
+    for candidate in (record.get("recipient"), record.get("window"), record.get("agent")):
+        if isinstance(candidate, str) and candidate not in PROGRAMS and NAME.match(candidate):
+            return candidate
+    return None
+
+
+def _append_job_receipts(record, key, session, reply_state=""):
+    """Add only ordered receipts tied to this exact Mac session to the existing dispatch idempotency record."""
+    expected_recipient = _dispatch_recipient(record)
+    session = _receipt_session(session, key, record.get("ticket"), expected_recipient)
+    if not session:
+        return False
+    recipient, session_id = session["agent"], session["id"]
+    old = record.get("receipts") or []
+    if record.get("session_id") and str(record["session_id"]) != session_id:
+        return False
+    if record.get("recipient") and record["recipient"].casefold() != recipient.casefold():
+        return False
+    current = job_receipts.state(old)
+    stages = [] if current else ["SENT", "DELIVERED"]
+    if current == "SENT":
+        stages.append("DELIVERED")
+    if reply_state in ("working", "replied"):
+        target = "COMPLETED" if reply_state == "replied" else "STARTED"
+        sequence = job_receipts.SEQUENCE
+        begin = sequence.index(current) + 1 if current in sequence else sequence.index("ACKNOWLEDGED")
+        stages.extend(sequence[begin:sequence.index(target) + 1])
+    elif reply_state.startswith("failed_"):
+        if current not in job_receipts.TERMINAL:
+            stages.append("FAILED")
+    history = list(old)
+    for status in stages:
+        receipt = {"task": key, "ticket": session["ticket"], "recipient": recipient, "session": session_id,
+                   "event_id": f"{status.lower()}:{session_id}", "state": status, "at": time.time()}
+        updated, outcome = job_receipts.apply(history, receipt, task=key, ticket=session["ticket"],
+                                              recipient=recipient, session=session_id)
+        if outcome == "accepted":
+            history = updated
+        elif outcome != "duplicate":
+            return False
+    record.update(recipient=recipient, session_id=session_id, receipts=history,
+                  job_state=job_receipts.state(history))
+    return True
+
+
+def _remember_dispatch(seen, key, ticket, agent, out, state):
+    """Store receipts with the existing idempotency result; no separate job store is introduced."""
+    record = dict(out)
+    if not record.get("recipient"):
+        expected_recipient = _dispatch_recipient(record)
+        if expected_recipient:
+            record["recipient"] = expected_recipient
+    session = record.pop("_receipt_session", None)
+    reply_state = record.pop("_receipt_reply_state", "")
+    if not session:
+        candidates = [r for r in _rows(state) if isinstance(r, dict)
+                      and r.get("key") == key and r.get("ticket") == ticket]
+        if agent not in PROGRAMS:
+            expected = str(out.get("window") or agent).casefold()
+            candidates = [r for r in candidates if str(r.get("agent") or "").casefold() == expected]
+        if len(candidates) == 1:
+            session = candidates[0]
+            if session.get("screen") == "working":
+                reply_state = "working"
+    if session:
+        _append_job_receipts(record, key, session, reply_state)
+    if len(seen) >= SEEN_MAX and key not in seen:
+        seen.pop(next(iter(seen)))
+    seen[key] = record
+    return record
 
 
 def _idle_window(agent, window, state):
@@ -511,8 +595,8 @@ def _working(row):
     return row.get("state") == "working" or row.get("screen") == "working"
 
 
-def _confirmed(agent, key, window, state):
-    """True when `agent_reply` for this key answers working or replied within LIVE_CONFIRM seconds."""
+def _confirmed(agent, ticket, key, window, state):
+    """The exact Mac session reply for this key when it confirms work or completion."""
     clock, sleep = state.get("clock") or time.monotonic, state.get("sleep") or time.sleep
     deadline = clock() + LIVE_CONFIRM
     while True:
@@ -520,10 +604,13 @@ def _confirmed(agent, key, window, state):
             got = state["mac"].reply(agent, key, window) if window else state["mac"].reply(agent, key)
         except Exception:  # noqa: BLE001 - an unreadable answer is not a confirmation
             got = {}
-        if isinstance(got, dict) and got.get("state") in ("working", "replied"):
-            return True
+        if (isinstance(got, dict) and got.get("state") in ("working", "replied")
+                and got.get("key") == key and got.get("ticket") == ticket
+                and str(got.get("agent") or "").casefold() == agent.casefold()
+                and (not window or str(got.get("id")) == str(window))):
+            return got
         if clock() + REPLY_POLL > deadline:
-            return False
+            return None
         sleep(REPLY_POLL)
 
 
@@ -549,7 +636,12 @@ def _deliver_live(agent, ticket, text, key, args, state, window, out=None):
         began = _after_timeout(ticket, key, state, agent)  # the Mac may have delivered anyway: its live list says
     if began["state"] == "delivered":
         took, moved = _rerouted(agent, began, out)
-        if began.get("confirmed") and _confirmed(took, key, moved or window, state):
+        confirmed = _confirmed(took, ticket, key, moved or window, state) if began.get("confirmed") else None
+        if confirmed:
+            row = _receipt_session(confirmed, key, ticket, took)
+            if out is not None and row:
+                out["_receipt_session"] = row
+                out["_receipt_reply_state"] = confirmed.get("state")
             return "started", None
         return "failed", "not_confirmed"
     if began["state"] == "refused":
@@ -979,6 +1071,22 @@ def _reply(args, state):
     answer = {"agent": agent, "dispatch_key": key}
     if out.get("id"):
         answer["window"] = out["id"]
+    session = _receipt_session(out, key, out.get("ticket"), agent)
+    record = (state.get("seen") or {}).get(key)
+    accepted = False
+    if (record and session and record.get("ticket") == session["ticket"]
+            and (not window or str(session["id"]) == str(window))):
+        expected_recipient = _dispatch_recipient(record)
+        if expected_recipient and session["agent"].casefold() != expected_recipient.casefold():
+            return {**answer, "state": "refused", "reason": "receipt_mismatch"}
+        if record.get("session_id") and str(record["session_id"]) != str(session["id"]):
+            return {**answer, "state": "refused", "reason": "receipt_mismatch"}
+        accepted = _append_job_receipts(record, key, session, said)
+        if accepted:
+            answer["receipts"] = list(record.get("receipts") or [])
+            answer["job_state"] = record.get("job_state")
+    if said in ("working", "replied") and not accepted:  # nothing advances, and no answer is given, without an accepted receipt
+        return {**answer, "state": "refused", "reason": "receipt_unconfirmed"}
     if said in REPLY_REFUSED:
         return {**answer, "state": "refused", "reason": REPLY_REFUSED[said]}
     if said.startswith("failed_"):
@@ -1052,10 +1160,7 @@ def run(op, args, state):
     if named and live is None:  # the named window is not live: the next idle window of its surface and program takes it
         fell = _fall_back(agent, ticket, text, key, args, state, "window_not_live")
         if fell is not None:
-            if len(seen) >= SEEN_MAX:
-                seen.pop(next(iter(seen)))
-            seen[key] = fell
-            return fell
+            return _remember_dispatch(seen, key, ticket, agent, fell, state)
         # Jim, Dec 24 2026 ("Implement this"): for Duet a closed chat means any Claude or any Codex, never a refusal
         if client == "duet":
             agent = "codex" if "-cx" in agent else "claude"
@@ -1073,10 +1178,7 @@ def run(op, args, state):
                 out = _fall_back(agent, ticket, text, key, args, state, why) or out
         if out.get("reason") == "window_busy":
             return out  # not remembered: the same key, sent again when a window is free, really tries again
-        if len(seen) >= SEEN_MAX:
-            seen.pop(next(iter(seen)))
-        seen[key] = out
-        return out
+        return _remember_dispatch(seen, key, ticket, agent, out, state)
     if agent in PROGRAMS:  # a new window: nobody has the name yet, so Concord has no one to hand it to
         reply = {"ok": True, "data": {"state": "not_delivered", "reason": "agent_offline"}}
     else:
@@ -1117,9 +1219,14 @@ def run(op, args, state):
                 out["surface"] = began["surface"]
                 named = began.get("agent") or agent
                 out["window"] = named
-                if not _live_and_readable(named, ticket, state):
+                session_row = _live_and_readable(named, ticket, key, state)
+                if not session_row:
                     # the Mac said started, but the live list does not show a readable window: never `started` without it (one ask, no retry)
                     out["start_unconfirmed"] = named
+                else:
+                    out["_receipt_session"] = session_row
+                    if session_row.get("screen") == "working":
+                        out["_receipt_reply_state"] = "working"
             elif began and began["state"] == "delivered":
                 _rerouted(agent, began, out)
                 out["delivered_to_live_session"] = True
@@ -1152,10 +1259,7 @@ def run(op, args, state):
     out = _one_state(out)
     if out.get("reason") == "window_busy":
         return out
-    if len(seen) >= SEEN_MAX:
-        seen.pop(next(iter(seen)))
-    seen[key] = out
-    return out
+    return _remember_dispatch(seen, key, ticket, agent, out, state)
 
 
 def _one_state(out):

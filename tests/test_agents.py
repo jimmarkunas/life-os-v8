@@ -81,6 +81,21 @@ class Connector(unittest.TestCase):
         self.assertIn("VSC-CC1", refused["hookSpecificOutput"]["permissionDecisionReason"])
         self.assertIn("task-1", refused["hookSpecificOutput"]["permissionDecisionReason"])
 
+    def test_a_refused_edit_leaves_a_receipt_and_is_refused_even_when_none_can_be_written(self):
+        self.ready()
+        self.event("SessionStart", "D", "claude")
+        edit = {"tool_name": "Edit", "tool_input": {"file_path": str(agents.STATE / "worktree-a" / "module.py")}}
+        receipt = agents.STATE / "fired" / "claude-EditRefused.json"
+        self.assertIsNone(self.event("PreToolUse", "C", "claude", **edit))
+        self.assertFalse(receipt.exists())
+
+        self.assertEqual(self.event("PreToolUse", "D", "claude", **edit)["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertEqual((sorted(agents.store.read(receipt)), agents.store.read(receipt)["session"]), (["at", "session"], "D"))
+
+        receipt.unlink()
+        receipt.mkdir()
+        self.assertEqual(self.event("PreToolUse", "D", "claude", **edit)["hookSpecificOutput"]["permissionDecision"], "deny")
+
     def test_a_chat_can_edit_its_own_claimed_file_again(self):
         self.ready()
         path = str(agents.STATE / "worktree-a" / "module.py")

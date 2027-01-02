@@ -989,32 +989,8 @@ def _v8_words(host, question, allowed, n, records, until):
 
 
 def _fuse(meaning, words, n):
-    """One ranking of the sections of two: by meaning and by words, joined by reciprocal rank fusion (a section's places in each add
-    1 / (RRF + place), a place by meaning BY_MEANING times over). The words reorder what meaning has near and add what it has not; a
-    section meaning places is never pushed out of the pool by one only the words place. A section that both give is shown by both of
-    its passages: the one nearest to the question by vector, and the one with most of its words when that is another of the same
-    section (neither can be known to hold the answer); a section only the words give, by theirs. The score stays on the scale of meaning
-    that every later step compares (NEAR, the far cut of _turns, the memories): the k-th place takes the k-th score of the meaning
-    ranking, so that the order fusion made is the order those steps see. Without a meaning ranking the words' own scores stand."""
-    joined = {}
-    for weight, ranking in ((BY_MEANING, meaning), (1, words)):
-        for place, p in enumerate(ranking, 1):
-            held = joined.setdefault(p["_id"], [0.0, None, None])
-            held[0] += weight / (RRF + place)
-            held[1 if weight == BY_MEANING else 2] = p
-    fused = []
-    for _, near, said in sorted(joined.values(), key=lambda x: -x[0])[:n]:
-        p = near or said
-        if near and said and said["text"] not in near["text"]:
-            p["text"] = said["text"] if near["text"] in said["text"] else f"{near['text']}\n…\n{said['text']}"
-            p["more"] = near["more"] or said["more"]
-        fused.append(p)
-    seats = sorted((p["score"] for p in meaning), reverse=True)
-    for place, p in enumerate(fused):
-        p.pop("_id", None)
-        if seats:
-            p["score"] = seats[min(place, len(seats) - 1)]
-    return fused
+    """Diagnostic S1: bypass fusion and preserve the meaning ranking unchanged."""
+    return meaning[:n]
 
 
 def _by(until, read, source):

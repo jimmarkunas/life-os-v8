@@ -44,6 +44,134 @@ class Connector(unittest.TestCase):
     def state(self, task):
         return agents.reply(task)[0].split()[0]
 
+    def test_a_refused_call_is_kept_in_fixed_words_told_once_and_never_pushed_on(self):  # APP-CC2's release install, Jan 2
+        self.event("SessionStart", "C", "claude")
+        self.send("task-1", name="vsc-cc1")
+        agents.take("task-1", "C")
+        refused = {"tool_name": "Bash", "tool_input": {"command": "install --token s3cret"}, "reason": "[Undermining Oversight] run install --token s3cret",
+                   "tool_use_id": "toolu_1"}
+        for _ in range(2):
+            self.assertIsNone(self.event("PermissionDenied", "C", "claude", **refused))
+        said = agents.reply("task-1")[0]
+        self.assertTrue(said.startswith("blocked vsc-cc1 task-1\nBLOCKED: auto mode refused a shell command."), said)
+        self.assertNotIn("s3cret", said + "".join(path.read_text() for path in agents.STATE.rglob("*.json") if path.parent.name == "blocked"))
+        with mock.patch.object(agents.outside, "edge", return_value=({}, "")) as edge:
+            for _ in range(2):
+                agents.post("room", "reader")
+        self.assertEqual(edge.call_count, 1)
+        self.assertNotIn("s3cret", edge.call_args[1]["text"])
+        self.assertIsNone(self.event("Stop", "C", "claude", last_assistant_message="the install was refused"))  # no "continue"
+        self.event("UserPromptSubmit", "C", "claude", prompt="continue")  # changes nothing that was refused
+        self.assertIsNone(self.event("Stop", "C", "claude", last_assistant_message="still refused"))
+        answer = agents.gateway("v1 reply vsc-cc1 task-1", "")[0]
+        self.assertIn("\nreply_state=replied\n", answer)
+        self.assertIn("The task is not finished.\nBLOCKED: auto mode refused a shell command", answer)
+
+    def test_a_gateway_or_sandbox_refusal_and_a_waiting_question_show_in_the_reply(self):
+        self.event("SessionStart", "C", "claude")
+        self.send("task-1", name="vsc-cc1")
+        agents.take("task-1", "C")
+        said = lambda: agents.reply("task-1")[0]
+        self.event("PostToolUseFailure", "C", "claude", tool_name="Bash", error="exit 1: test_access_denied failed")
+        self.assertTrue(said().startswith("taken "), said())
+        self.event("PermissionRequest", "C", "claude", tool_name="Bash", tool_input={"command": "x s3cret"})
+        self.assertIn("\nYOUR STEP: a shell command waits for Jim's answer.", said())
+        self.event("PostToolUse", "C", "claude", tool_name="Bash", tool_response="done")
+        self.assertTrue(said().startswith("taken "), said())
+        self.event("PostToolUseFailure", "C", "claude", tool_name="mcp__lifeos-buzz__buzz_read", error='{"error": "access_denied", "detail": "s3cret"}')
+        self.assertIn("\nBLOCKED: the Edge Gateway refused a connector call (access_denied).", said())
+        self.event("PostToolUseFailure", "C", "claude", tool_name="Write", error="<sandbox_violations>/s3cret</sandbox_violations>")
+        self.assertIn("\nBLOCKED: the sandbox or the system refused a file change.", said())
+        self.event("PostToolUseFailure", "C", "claude", tool_name="mcp__x__send", error="approval_required")
+        self.assertIn("\nYOUR STEP: a provider refused a connector call (approval_required).", said())
+        records = [path.read_text() for path in (agents.STATE / "blocked").glob("*.json")]
+        self.assertEqual((len(records), "s3cret" in said() + "".join(records), list(agents.unsent())), (4, False, []))  # none told at once
+
+    def ready(self):
+        self.event("SessionStart", "C", "claude")
+        self.send("task-1", name="vsc-cc1")
+        agents.take("task-1", "C")
+
+    def test_an_ordinary_permission_denied_is_not_a_refusal(self):
+        self.ready()
+        for tool, error in (("Bash", "git@example.com: Permission denied (publickey)."), ("Bash", "rm: x: Operation not permitted"), ("Edit", "EACCES: permission denied")):
+            self.event("PostToolUseFailure", "C", "claude", tool_name=tool, error=error)
+        self.assertTrue(agents.reply("task-1")[0].startswith("taken "), agents.reply("task-1")[0])
+
+    def test_no_bracket_text_of_a_refusal_is_kept(self):
+        self.ready()
+        self.event("PermissionDenied", "C", "claude", tool_name="Bash", tool_input={"command": "x"}, reason="[Acme merger plan] no")
+        self.assertNotIn("merger", agents.reply("task-1")[0] + "".join(path.read_text() for path in (agents.STATE / "blocked").glob("*.json")))
+
+    def test_a_refused_call_tried_again_goes_to_jim(self):
+        self.ready()
+        call = {"tool_name": "Bash", "tool_input": {"command": "install --token s3cret", "description": "one"}}
+        again = lambda command="install --token s3cret": self.event("PreToolUse", "C", "claude", tool_name="Bash",
+                                                                   tool_input={"command": command, "description": "two"})
+        self.assertIsNone(again())
+        self.event("PermissionDenied", "C", "claude", **call)
+        self.event("UserPromptSubmit", "C", "claude", prompt="continue")
+        self.assertEqual(again()["hookSpecificOutput"]["permissionDecision"], "ask")
+        self.assertIsNone(again("ls"))
+        self.assertNotIn("s3cret", "".join(path.read_text() for path in agents.STATE.rglob("*.json") if path.parent.name in ("watch", "blocked")))
+        self.event("PostToolUse", "C", "claude", **call)  # Jim allowed it and it ran
+        self.assertIsNone(again())
+
+    def test_the_proof_of_a_hook_is_not_written_on_every_call(self):
+        self.ready()
+        path = agents.STATE / "fired" / "claude-PostToolUse.json"
+        self.event("PostToolUse", "C", "claude", tool_name="Read")
+        first = path.read_text()
+        self.event("PostToolUse", "C", "claude", tool_name="Read")
+        self.assertEqual(path.read_text(), first)
+
+    def test_hooks_that_fire_together_write_the_proof_once(self):
+        self.ready()
+        path = agents.STATE / "fired" / "claude-PostToolUse.json"
+        real, writes, meet = agents.store.write, [], threading.Barrier(2, timeout=1)
+
+        def slow(target, record):  # the second hook has looked at the file before the first has written it
+            if target == path:
+                writes.append(1)
+                try:
+                    meet.wait()
+                except threading.BrokenBarrierError:
+                    pass
+            real(target, record)
+
+        with mock.patch.object(agents.store, "write", slow):
+            hooks = [threading.Thread(target=self.event, args=("PostToolUse", "C", "claude"), kwargs={"tool_name": "Read"}) for _ in range(2)]
+            for one in hooks:
+                one.start()
+            for one in hooks:
+                one.join()
+        self.assertEqual(len(writes), 1)
+        self.assertTrue(path.is_file())
+
+    def test_a_receipt_that_cannot_be_written_does_not_stop_the_event(self):
+        self.event("SessionStart", "C", "claude")
+        self.send("task-1", name="vsc-cc1")
+        agents.take("task-1", "C")
+        (agents.STATE / "fired" / "claude-PermissionDenied.json").mkdir(parents=True)
+        self.event("PermissionDenied", "C", "claude", tool_name="Bash", reason="x")
+        self.assertTrue(agents.reply("task-1")[0].startswith("blocked "))
+
+    def test_a_stop_sends_a_task_on_twice_in_its_life_and_then_reports_it(self):
+        self.event("SessionStart")
+        self.send("task-1")
+        agents.take("task-1", "A")
+        unfinished = lambda: bool(self.event("Stop", last_assistant_message="not yet"))
+        records = lambda: [agents.store.read(path) for path in (agents.STATE / "blocked").glob("*.json")]
+        self.assertEqual((unfinished(), records()), (True, []))
+        self.assertEqual((unfinished(), [(one["posted"], one["over"]) for one in records()]), (False, [(False, False)]))
+        with mock.patch.object(agents, "TWICE", 60):  # the task is handed out again, twice: one more "continue", then none
+            self.event("UserPromptSubmit", prompt="go on")
+            self.assertTrue(records()[0]["over"])  # a new prompt takes back what was not told yet
+            for expected in (True, False):
+                self.assertTrue(agents.take("task-1", "A"))
+                self.assertEqual(unfinished(), expected)
+                self.event("UserPromptSubmit", prompt="go on")
+
     def test_one_owner_no_duplicates_and_done_only_when_the_chat_says_so(self):
         self.event("SessionStart")
         self.assertEqual(self.send("task-1"), "sent vsc-cx1 task-1")

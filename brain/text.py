@@ -51,7 +51,7 @@ QUESTIONS = 8  # in one call at most: on the server twelve took 2.7 of the clien
 SEARCHES, WAIT = QUESTIONS, 60.0  # searches that run at once, as many as one model call holds; seconds one waits for its turn
 QUEUE, WORKERS = 100, 2 * SEARCHES  # searches that may wait; threads at most in one source, also those a caller gave up on
 LIMITS = {"tickets": 4.0, "pages": 4.0, "memory": 4.0, "graph": 6.0, "notion": 6.0, "index": 6.0}  # seconds one source may take from its own start, inside END; a source not named has END
-POOL, RRF = 3, 60  # sections each ranking, by meaning and by words, gives the fusion, as multiples of the answer; reciprocal rank fusion's constant
+POOL, RRF, BY_MEANING = 3, 60, 2  # sections each ranking, by meaning and by words, gives the fusion, as multiples of the answer; reciprocal rank fusion's constant; how many times a place by meaning counts against one by words
 SETTLED = 120  # seconds after its last edit from which a page's edit time, which Notion gives by the minute, tells every later edit
 # the questions that wait for the model; hash of a memory's text -> its vector
 _MODEL, _BUSY, _ASKING, _VECTORS = threading.Condition(), [False], [], OrderedDict()
@@ -990,18 +990,25 @@ def _v8_words(host, question, allowed, n, records, until):
 
 def _fuse(meaning, words, n):
     """One ranking of the sections of two: by meaning and by words, joined by reciprocal rank fusion (a section's places in each add
-    1 / (RRF + place)). A section that both give once, by its passage of the ranking that placed it nearer. The score stays on the scale of
-    meaning that every later step compares (NEAR, the far cut of _turns, the memories): the k-th place takes the k-th score of the meaning
+    1 / (RRF + place), a place by meaning BY_MEANING times over). The words reorder what meaning has near and add what it has not; a
+    section meaning places is never pushed out of the pool by one only the words place. A section that both give is shown by both of
+    its passages: the one nearest to the question by vector, and the one with most of its words when that is another of the same
+    section (neither can be known to hold the answer); a section only the words give, by theirs. The score stays on the scale of meaning
+    that every later step compares (NEAR, the far cut of _turns, the memories): the k-th place takes the k-th score of the meaning
     ranking, so that the order fusion made is the order those steps see. Without a meaning ranking the words' own scores stand."""
     joined = {}
-    for ranking in (meaning, words):
+    for weight, ranking in ((BY_MEANING, meaning), (1, words)):
         for place, p in enumerate(ranking, 1):
-            share = 1 / (RRF + place)
-            held = joined.setdefault(p["_id"], [0.0, share, p])
-            held[0] += share
-            if share > held[1]:
-                held[1], held[2] = share, p
-    fused = [p for _, _, p in sorted(joined.values(), key=lambda x: -x[0])][:n]
+            held = joined.setdefault(p["_id"], [0.0, None, None])
+            held[0] += weight / (RRF + place)
+            held[1 if weight == BY_MEANING else 2] = p
+    fused = []
+    for _, near, said in sorted(joined.values(), key=lambda x: -x[0])[:n]:
+        p = near or said
+        if near and said and said["text"] not in near["text"]:
+            p["text"] = said["text"] if near["text"] in said["text"] else f"{near['text']}\n…\n{said['text']}"
+            p["more"] = near["more"] or said["more"]
+        fused.append(p)
     seats = sorted((p["score"] for p in meaning), reverse=True)
     for place, p in enumerate(fused):
         p.pop("_id", None)

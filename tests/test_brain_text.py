@@ -1198,6 +1198,17 @@ class Text(unittest.TestCase):
         found = text._v7_words(self.host, ask, {"Personal"}, 5, time.monotonic() + 5)
         self.assertEqual([(p["heading"], p["score"]) for p in found], [("Stripes", 1.0)])  # 3 of 3 words, not 1 of 3 of the first passage
 
+    def test_v7_word_candidate_cap_applies_after_workspace_ownership_filter(self):
+        owned = ("1" * 32, "2" * 32)
+        eligible = "3" * 32
+        for page in owned:
+            self.v7_page(page, "", "quartz zebra stripe quartz zebra stripe")
+        self.v7_page(eligible, "", "quartz")
+        held = mock.Mock(listed={f"notion:{page}": ("Personal", "text") for page in owned}, docs={}, shut=set())
+        with mock.patch.object(text, "_held", return_value=held), mock.patch.object(text, "ROWS", 2):
+            got = text._v7_words(self.host, "quartz zebra stripe", {"Personal"}, 1, time.monotonic() + 5)
+        self.assertEqual([p["ref"] for p in got], [f"notion:{eligible}"])
+
     def test_words_that_fail_leave_the_meaning_ranking_and_name_the_lane_and_both_failing_raises(self):
         with mock.patch.object(text, "_v7_words", side_effect=OSError("down")):
             got = text.brain_search(self.host, "pat", "a kite needs wind")
@@ -1211,15 +1222,19 @@ class Text(unittest.TestCase):
         meaning = lambda: [p("a", 0.9, "a-meaning"), p("b", 0.8, "b"), p("c", 0.7, "c-meaning"), p("e", 0.6, "e")]
         words = lambda: [p("d", 1.0, "d"), p("c", 1.0, "c-words"), p("a", 0.5, "a-meaning")]
         got = text._fuse(meaning(), words(), 3)
-        self.assertEqual([x["ref"] for x in got], ["a", "c", "b"])
+        self.assertEqual([x["ref"] for x in got], ["a", "b", "c"])
         self.assertEqual([x["score"] for x in got], [0.9, 0.8, 0.7])
-        self.assertEqual([x["text"] for x in got], ["a-meaning", "c-meaning\n…\nc-words", "b"])
-        self.assertEqual([x["ref"] for x in text._turns([], got, 3)], ["a", "c", "b"])
-        self.assertEqual([x["ref"] for x in text._fuse(meaning(), words(), 5)], ["a", "c", "b", "e", "d"])
-        self.assertEqual(text._fuse(meaning(), words(), 5)[1]["text"], "c-meaning\n…\nc-words")
+        self.assertEqual([x["text"] for x in got], ["a-meaning", "b", "c-meaning\n…\nc-words"])
+        self.assertEqual([x["ref"] for x in text._turns([], got, 3)], ["a", "b", "c"])
+        self.assertEqual([x["ref"] for x in text._fuse(meaning(), words(), 5)], ["a", "b", "c", "e", "d"])
+        self.assertEqual(text._fuse(meaning(), words(), 5)[2]["text"], "c-meaning\n…\nc-words")
         four = text._fuse(meaning(), words(), 4)
-        self.assertEqual([x["ref"] for x in text._turns([], four, 4)], ["a", "c", "b", "d"])
+        self.assertEqual([x["ref"] for x in text._turns([], four, 4)], ["a", "b", "c", "d"])
         self.assertEqual(next(x["score"] for x in four if x["ref"] == "d"), 0.6)
+        many = [p(str(n), 1.0 - n / 100, f"meaning-{n}") for n in range(24)]
+        result = text._fuse(many, [p("23", 1.0, "word-23"), p("0", 0.5, "meaning-0")], 24)
+        self.assertEqual([x["ref"] for x in text._turns([], result, 8)[:8]], [str(n) for n in range(8)])
+        self.assertIn("word-23", next(x["text"] for x in result if x["ref"] == "23"))
         only = text._fuse([], words(), 2)
         self.assertEqual([(x["ref"], x["score"]) for x in only], [("d", 1.0), ("c", 1.0)])
 

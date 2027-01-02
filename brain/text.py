@@ -995,7 +995,8 @@ def _fuse(meaning, words, n):
     its passages: the one nearest to the question by vector, and the one with most of its words when that is another of the same
     section (neither can be known to hold the answer); a section only the words give, by theirs. The score stays on the scale of meaning
     that every later step compares (NEAR, the far cut of _turns, the memories): the k-th place takes the k-th score of the meaning
-    ranking, so that the order fusion made is the order those steps see. Without a meaning ranking the words' own scores stand."""
+    ranking, so that the order fusion made is the order those steps see; the far cut also reads a passage's own score, kept as
+    `_meant`. Without a meaning ranking the words' own scores stand."""
     joined = {}
     for weight, ranking in ((BY_MEANING, meaning), (1, words)):
         for place, p in enumerate(ranking, 1):
@@ -1010,9 +1011,12 @@ def _fuse(meaning, words, n):
             p["more"] = near["more"] or said["more"]
         fused.append(p)
     seats = sorted((p["score"] for p in meaning), reverse=True)
+    own_score = {id(p) for p in meaning}
     for place, p in enumerate(fused):
         p.pop("_id", None)
         if seats:
+            if id(p) in own_score:
+                p["_meant"] = p["score"]  # its own closeness, for the far cut of _turns
             p["score"] = seats[min(place, len(seats) - 1)]
     return fused
 
@@ -1441,7 +1445,10 @@ def _turns(own, rest, n, asked=()):
     for p in (p for p in [*own, *rest] if p.get("basis") != "superseded"):
         nearest[document(p)] = max(p["score"], nearest.get(document(p), p["score"]))
     least = min(heapq.nlargest(n, nearest.values())) - NEAR if len(nearest) >= n else 0
-    far = [p for p in own[1:] if p.get("basis") != "superseded" and p["score"] < least]
+    # far only when both its place and its own meaning say so: a place the words gave another passage is no sign of distance
+    far = [p for p in own[1:] if p.get("basis") != "superseded" and max(p["score"], p.get("_meant", 0)) < least]
+    for p in (*records, *own, *rest):
+        p.pop("_meant", None)
     own = [p for p in own if not any(p is x for x in far)]
     every = [p for pair in itertools.zip_longest(own, rest) for p in sorted((x for x in pair if x), key=near)] + far
     history = [p for p in every if p.get("basis") == "superseded"]  # takes no document's place and no memory's

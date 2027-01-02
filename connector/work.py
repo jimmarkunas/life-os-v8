@@ -1,5 +1,6 @@
 """Tasks: give one to a chat, take it, answer it, and the hooks by which the chats themselves move it."""
 
+import hashlib
 import json
 import os
 import re
@@ -409,6 +410,80 @@ def taken_by(session):
                  if task.get("session") == session and task.get("state") == "taken"), (None, {}))
 
 
+def file_claim_path(path):
+    """The existing connector state file for one resolved absolute file path."""
+    key = hashlib.sha256(path.encode()).hexdigest()
+    return store.STATE / "file-claims" / f"{key}.json"
+
+
+def edit_path(event):
+    """The absolute target of a Claude file-edit tool, or empty for any other or malformed call."""
+    tool, asked = str(event.get("tool_name") or ""), event.get("tool_input")
+    if not isinstance(asked, dict):
+        return ""
+    field = "notebook_path" if tool == "NotebookEdit" else "file_path" if tool in ("Edit", "Write") else ""
+    raw = asked.get(field) if field else None
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    try:
+        path = Path(raw).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return ""
+    return str(path) if path.is_absolute() else ""
+
+
+def file_claim_live(record):
+    """A task claim lives only while its task is taken and open; a chat claim only while that chat is live."""
+    session = str(record.get("session") or "")
+    if not session:
+        return False
+    task_id = str(record.get("task") or "")
+    if task_id:
+        task = store.read(task_path(task_id)) if store.TASK.fullmatch(task_id) else {}
+        return task.get("session") == session and task.get("state") == "taken" and is_open(task)
+    return naming.live(naming.chat_of(session))
+
+
+def guard_file_edit(kind, session, event):
+    """Claim a Claude edit target, or refuse it when another live task/chat owns that real path. Fail open on hook errors."""
+    if kind != "claude":
+        return None
+    path = edit_path(event)
+    if not path:
+        return None
+    try:
+        target = file_claim_path(path)
+        with store.locked():
+            old = store.read(target)
+            if old.get("path") == path and old.get("session") != session and file_claim_live(old):
+                name = str(old.get("name") or "another chat")
+                if not store.NAME.fullmatch(name):
+                    name = "another chat"
+                task = str(old.get("task") or "")
+                suffix = f" (task {task})" if store.TASK.fullmatch(task) else ""
+                return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                               "permissionDecisionReason": f"File is claimed by {name.upper()}{suffix}."}}
+            _, task = taken_by(session)
+            chat = naming.chat_of(session)
+            name = task.get("name") or chat.get("name") or ""
+            store.write(target, {"path": path, "session": session, "name": name,
+                                 "task": task.get("task", ""), "claimed_at": time.time()})
+    except Exception:  # noqa: BLE001
+        return None  # unavailable claim state never blocks the edit
+    return None
+
+
+def release_file_claims(session, task=""):
+    """Release claims at the matching task's closing mark, or all claims when its chat ends. The caller holds the store lock."""
+    for path in (store.STATE / "file-claims").glob("*.json"):
+        record = store.read(path)
+        if record.get("session") == session and (not task or record.get("task") == task):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass  # claim cleanup is auxiliary; the task/chat lifecycle must continue
+
+
 def tool_event(session, what, event):
     """A call that was refused, failed, waits for Jim's answer or ran. Nothing here answers the chat, so no decision and no retry."""
     tool = str(event.get("tool_name") or "")
@@ -474,7 +549,7 @@ def hook(kind, event, me):
         except OSError:
             pass  # a receipt that cannot be written never stops the event itself
     if what == "PreToolUse":
-        return blocked.guard(session, event)
+        return blocked.guard(session, event) or guard_file_edit(kind, session, event)
     if what in ("PermissionDenied", "PermissionRequest", "PostToolUse", "PostToolUseFailure"):  # also a subagent's: its call is its chat's
         tool_event(session, what, event)
         return None
@@ -571,6 +646,7 @@ def hook(kind, event, me):
                            last_turn_at=time.time(), prompted_by_task=False, asking="")
                 if ended:
                     blocked.resolved(session)
+                    release_file_claims(session, task["task"])
                     new.update(state="answered", answer=ended[2][:store.TEXT_MAX], last_words=None, denied="", flow_due=task["ticket"].startswith(store.DELIVERED) and bool(task.get("flow") or marked(BUILT, ended[2])))
                 elif (not task.get("denied") and (task.get("prompted_by_task") or task.get("asked_continue"))  # never after a refusal
                       and not background_running(naming.chat_of(session), me) and not (app and naming.starter(session) in (None, ""))):

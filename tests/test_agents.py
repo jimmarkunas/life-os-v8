@@ -67,6 +67,82 @@ class Connector(unittest.TestCase):
         self.assertIn("\nreply_state=replied\n", answer)
         self.assertIn("The task is not finished.\nBLOCKED: auto mode refused a shell command", answer)
 
+    def test_an_edit_to_another_chats_claimed_file_is_refused_with_its_holder(self):
+        self.ready()
+        self.event("SessionStart", "D", "claude")
+        path = str(agents.STATE / "worktree-a" / "module.py")
+        self.assertIsNone(self.event("PreToolUse", "C", "claude", tool_name="Edit", tool_input={"file_path": path}))
+
+        refused = self.event("PreToolUse", "D", "claude", tool_name="Write", tool_input={"file_path": path})
+
+        self.assertEqual(refused["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("VSC-CC1", refused["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertIn("task-1", refused["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_a_chat_can_edit_its_own_claimed_file_again(self):
+        self.ready()
+        path = str(agents.STATE / "worktree-a" / "module.py")
+        self.assertIsNone(self.event("PreToolUse", "C", "claude", tool_name="Edit", tool_input={"file_path": path}))
+        self.assertIsNone(self.event("PreToolUse", "C", "claude", tool_name="Edit", tool_input={"file_path": path}))
+
+    def test_a_chat_can_edit_a_different_file(self):
+        self.ready()
+        self.event("SessionStart", "D", "claude")
+        first = str(agents.STATE / "worktree-a" / "module.py")
+        second = str(agents.STATE / "worktree-a" / "other.py")
+        self.assertIsNone(self.event("PreToolUse", "C", "claude", tool_name="Edit", tool_input={"file_path": first}))
+        self.assertIsNone(self.event("PreToolUse", "D", "claude", tool_name="Edit", tool_input={"file_path": second}))
+        other_worktree = str(agents.STATE / "worktree-b" / "module.py")
+        self.assertIsNone(self.event("PreToolUse", "D", "claude", tool_name="Edit", tool_input={"file_path": other_worktree}))
+        self.assertIsNone(self.event("PreToolUse", "D", "claude", tool_name="Bash", tool_input={"command": "edit"}))
+
+    def test_a_symlink_to_a_claimed_file_uses_the_real_path(self):
+        self.ready()
+        self.event("SessionStart", "D", "claude")
+        root = agents.STATE / "worktree-a"
+        root.mkdir()
+        real = root / "module.py"
+        alias = root / "alias.py"
+        alias.symlink_to(real)
+        self.assertIsNone(self.event("PreToolUse", "C", "claude", tool_name="Edit", tool_input={"file_path": str(real)}))
+
+        refused = self.event("PreToolUse", "D", "claude", tool_name="Edit", tool_input={"file_path": str(alias)})
+
+        self.assertEqual(refused["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_a_completed_task_releases_its_file_claim(self):
+        self.ready()
+        self.event("SessionStart", "D", "claude")
+        path = str(agents.STATE / "worktree-a" / "module.py")
+        self.assertIsNone(self.event("PreToolUse", "C", "claude", tool_name="Edit", tool_input={"file_path": path}))
+        self.event("Stop", "C", "claude", last_assistant_message="Complete.\n[done task-1]")
+
+        self.assertIsNone(self.event("PreToolUse", "D", "claude", tool_name="Edit", tool_input={"file_path": path}))
+
+    def test_ending_a_chat_releases_its_chat_scoped_file_claim(self):
+        self.event("SessionStart", "C", "claude")
+        self.event("SessionStart", "D", "claude")
+        path = str(agents.STATE / "worktree-a" / "module.py")
+        self.assertIsNone(self.event("PreToolUse", "C", "claude", tool_name="Edit", tool_input={"file_path": path}))
+        self.event("SessionEnd", "C", "claude")
+
+        self.assertIsNone(self.event("PreToolUse", "D", "claude", tool_name="Edit", tool_input={"file_path": path}))
+
+    def test_a_dead_chat_does_not_keep_its_file_claim(self):
+        self.ready()
+        self.event("SessionStart", "D", "claude")
+        path = str(agents.STATE / "worktree-a" / "module.py")
+        self.assertIsNone(self.event("PreToolUse", "C", "claude", tool_name="Edit", tool_input={"file_path": path}))
+
+        with mock.patch.object(agents.naming, "live", return_value=False):
+            self.assertIsNone(self.event("PreToolUse", "D", "claude", tool_name="Edit", tool_input={"file_path": path}))
+
+    def test_an_edit_hook_error_never_blocks_the_edit(self):
+        self.ready()
+        path = str(agents.STATE / "worktree-a" / "module.py")
+        with mock.patch.object(agents.store, "locked", side_effect=OSError("state unavailable")):
+            self.assertIsNone(self.event("PreToolUse", "C", "claude", tool_name="Edit", tool_input={"file_path": path}))
+
     def test_a_gateway_or_sandbox_refusal_and_a_waiting_question_show_in_the_reply(self):
         self.event("SessionStart", "C", "claude")
         self.send("task-1", name="vsc-cc1")

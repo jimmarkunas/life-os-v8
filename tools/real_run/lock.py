@@ -3,7 +3,7 @@
   lock.py check <folder that runs> <new folder> [gateway|refresh]   # only says what `switch` would decide
   lock.py staged   # the newest staged release folder, when it waits for a run, or nothing; run.sh asks it inside UNIT until it answers nothing
   lock.py verdict <folder>   # PASS, FAIL or NONE: what VERDICTS says of exactly this folder; anyone may ask, it changes nothing
-  lock.py switch gateway|refresh <new folder> [signed approval]   # the whole step: decide, arm the way back, switch, restart, look at the health, undo when it is bad
+  lock.py switch gateway|refresh <new folder> [TICKET]   # the whole step: decide, arm the way back, switch, restart, look at the health, undo when it is bad
   lock.py confirm <new folder>                  # the last step of a gateway release: still healthy, Hermes too, so the armed way back is called off
   lock.py back gateway|refresh <folder that runs>   # to the folder before it, without asking for a run; the armed way back does this by itself
 
@@ -12,10 +12,10 @@ last run of run.sh on the new folder must have passed within FRESH, and the hist
 of the gateway folder with the same brain counts; another changed file that its brain uses is refused. The folder that ran before is always let back.
 
 A gateway switch to a folder that allows more than the running one, or changes that in a way that cannot be compared (ACCESS, and any file with
-"credential" in its name), also needs Jim's signed approval: `yes: TICKET release gateway COMMIT scope SHA256 Personal until ...`, given as the file
-that holds the signed event (`approval_verified.approval.signed` of the ticket's read). The lock checks the signature against the server's
-LIFEOS_APPROVAL_PUBLIC_KEY itself and uses each approval once. It cannot see the ticket's scope, nor a later message that takes the approval back:
-the gateway's read does, just before.
+"credential" in its name), also needs Jim's signed approval of a ticket: `yes: TICKET release gateway COMMIT scope SHA256 Personal until ...`, its id
+on the ticket. The switch names that TICKET, and the lock asks the running release's own code (ASK, with the gateway's settings, as the gateway's
+user) whether that approval holds now: signed by him, not run out or taken back, of this ticket. It must name this very commit and the hash of the
+ticket's Done when list as it is now, and it is used once.
 
 HOME belongs to root alone: questions.json is the agreed private set, runs.jsonl every run ever started and how it ended (only added to), compare.jsonl
 the same for runs of the live folder, which nothing reads to decide, before-*.json
@@ -55,12 +55,17 @@ TURN = Path("/run/lock/lifeos-buzz-release.lock")  # the one that V7's release s
 GATEWAY, HERMES = "lifeos-buzz-mcp", ("hermes-eval-backend", "hermes-eval-buzz")
 UNIT = "lifeos-real-run.service"  # deploy/ of life-os-v8
 TRIES = 2  # runs on one folder within FRESH: a FAIL is tried once more, not forever
-CONFIG = Path("/etc/lifeos-buzz-mcp/config.env")  # the gateway's settings, root's
+SERVICE = Path("/etc/systemd/system/lifeos-buzz-mcp.service")
 ACCESS = ("lifeos/platform/mcp_access.json", "lifeos/platform/capability_catalog.json")  # who may do what, as gateway/release.py names them
-APPROVAL = re.compile(r"[ \t]*yes: [A-Z][A-Z0-9]+-\d+ release gateway (?P<revision>[0-9a-f]{40}) scope [0-9a-f]{64} Personal "
-                      r"until (?P<until>\d{4}-\d\d-\d\dT\d\d:\d\dZ)[ \t]*", re.IGNORECASE)
-P, N = 2**256 - 2**32 - 977, 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141  # secp256k1, for BIP 340 signatures
-G = (0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798, 0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8)
+# run by the live release, never the new one: its gateway's own read of the ticket, with the check of the approval named on it
+ASK = """import json, os, sys
+from lifeos.buzz.mcp import credentials, from_env
+from lifeos.platform.jira import jira_ticket
+env, state = credentials(os.environ), {}
+jira_ticket.wire(env, state)
+state["relay"] = next(relay for relay in from_env(env)[0].values() if "buzz-production" in relay.keys)
+print(json.dumps(jira_ticket.run("jira_ticket", {"ticket": sys.argv[1], "done_when": "yes"}, state)))
+"""
 UNTIL = date(2027, 3, 31)  # Jim: "Yes real-data runs", Jan 1 2027 (LOS8-59); after this day the server starts none
 
 
@@ -315,68 +320,41 @@ def permissions(now, new):
     return found
 
 
-def add_points(one, other):
-    if one is None or other is None:
-        return other if one is None else one
-    if one[0] == other[0] and one[1] != other[1]:
-        return None
-    slope = (3 * one[0] * one[0] * pow(2 * one[1], -1, P) if one == other else (other[1] - one[1]) * pow(other[0] - one[0], -1, P)) % P
-    x = (slope * slope - one[0] - other[0]) % P
-    return x, (slope * (one[0] - x) - one[1]) % P
+def ask_gateway(folder, ticket):
+    """The running release's answer about this ticket, got as the gateway itself gets it."""
+    units = [SERVICE, *sorted(Path(f"{SERVICE}.d").glob("*.conf"))]
+    given = [line for unit in units for line in roots(unit).read_text().splitlines() if re.match(r"(EnvironmentFile|Environment|LoadCredential(Encrypted)?)=", line)]
+    command = ["systemd-run", "--pipe", "--wait", "--collect", "--quiet", "-p", "User=buzz-mcp", "-p", "Group=buzz-mcp", *(w for line in given for w in ("-p", line)),
+               "-p", f"WorkingDirectory={folder}", "-E", f"PYTHONPATH={folder}", "-E", "PYTHONDONTWRITEBYTECODE=1", "-p", "ProtectSystem=strict",
+               "-p", "NoNewPrivileges=yes", "-p", "RuntimeMaxSec=60", "/usr/bin/python3", "-s", "-B", "-c", ASK, ticket]
+    return json.loads(subprocess.run(command, capture_output=True, timeout=90, check=True).stdout)
 
 
-def times(k, point):
-    result = None
-    while k:
-        if k & 1:
-            result = add_points(result, point)
-        point, k = add_points(point, point), k >> 1
-    return result
-
-
-def signature_of(key, message, signature):
-    """Whether this BIP 340 signature of the 32 bytes `message` is of the public key `key`."""
-    x = int(key, 16)
-    y = pow((x**3 + 7) % P, (P + 1) // 4, P)
-    if x >= P or pow(y, 2, P) != (x**3 + 7) % P:
-        return False
-    r, s = int.from_bytes(signature[:32], "big"), int.from_bytes(signature[32:], "big")
-    tag = hashlib.sha256(b"BIP0340/challenge").digest()
-    e = int.from_bytes(hashlib.sha256(tag + tag + signature[:32] + bytes.fromhex(key) + message).digest(), "big") % N
-    point = add_points(times(s, G), times(N - e, (x, P - y if y & 1 else y)))
-    return len(signature) == 64 and s < N and point is not None and not point[1] & 1 and point[0] == r
-
-
-def approved(found, new, given):
-    """Use up Jim's signed approval of releasing exactly this folder, or refuse."""
+def approved(found, now, new, ticket):
+    """Use up Jim's signed approval of releasing exactly this folder for exactly this ticket, or refuse."""
     why = f"it changes who may do what ({', '.join(found)}), and"
-    if not given:
-        refuse(f"{why} no signed approval of Jim's was given: switch gateway <folder> <signed approval>")
-    key = re.search(r"^LIFEOS_APPROVAL_PUBLIC_KEY=([0-9a-f]{64})\s*$", roots(CONFIG).read_text(), re.MULTILINE)
-    if not key:
-        refuse(f"{why} the server has no approval key set")
+    if not re.fullmatch(r"[A-Z][A-Z0-9]+-\d+", ticket):
+        refuse(f"{why} no ticket with Jim's approval was named: switch gateway <folder> <TICKET>")
     try:
-        event = json.loads(Path(given).read_text())
-        body = json.dumps([0, event["pubkey"], event["created_at"], event["kind"], event["tags"], event["content"]], ensure_ascii=False, separators=(",", ":"))
-        ident = hashlib.sha256(body.encode()).hexdigest()
-        signed = event["id"] == ident and event["pubkey"] == key[1] and event["kind"] == 9 and signature_of(key[1], bytes.fromhex(ident), bytes.fromhex(event["sig"]))
-        words = APPROVAL.fullmatch(event["content"])
-        until = words and datetime.strptime(words["until"].upper(), "%Y-%m-%dT%H:%MZ").replace(tzinfo=timezone.utc)
-    except (OSError, ValueError, KeyError, TypeError):
-        refuse(f"{why} the signed approval cannot be read")
-    if not signed:
-        refuse(f"{why} that approval is not signed with Jim's key")
-    if not words or words["revision"].lower() != new.name:
-        refuse(f"{why} that approval is not of releasing {new.name} to the gateway")
-    if now_utc() >= until:
-        refuse(f"{why} that approval has run out")
+        answer = ask_gateway(now, ticket)
+        said, listed = answer["approval_verified"], answer["done_when"]
+        words = said.get("approval") if said["proven"] else None
+        if not words:
+            refuse(f"{why} {ticket} has no signed approval that holds ({said['reason'] or 'it names no release'})")
+        wrong = [name for name, value in (("action", "release"), ("target", "gateway"), ("revision", new.name), ("scope", listed["sha256"]),
+                                          ("workspace", "Personal")) if not value or words[name] != value]
+        ident = words["event"]
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        refuse(f"{why} the gateway could not be asked about {ticket}")
+    if wrong:
+        refuse(f"{why} the approval on {ticket} is not of this: {', '.join(wrong)} differ")
     used = roots(HOME) / "spent.jsonl"
     if used.exists() and ident in used.read_text():
         refuse(f"{why} that approval was already used")
-    add({"event": ident, "folder": new.name, "at": now_utc().isoformat()}, used)
+    add({"event": ident, "ticket": ticket, "folder": new.name, "at": now_utc().isoformat()}, used)
 
 
-def switch(place, new, given=""):
+def switch(place, new, ticket=""):
     link = LINKS[place]
     with turn():
         now, new, before = link.resolve(strict=True), Path(new).resolve(strict=True), roots(HOME) / f"before-{place}.json"
@@ -389,7 +367,7 @@ def switch(place, new, given=""):
         held = json.loads(roots(before).read_text()) if before.exists() else None
         why = "this folder ran before" if held == {"folder": str(new), "sha256": whole(files(new))} else decide(place, now, new)
         if place == "gateway" and why != "this folder ran before" and (found := permissions(now, new)):
-            approved(found, new, given)  # one try for each approval
+            approved(found, now, new, ticket)  # one try for each approval
             why += ", with Jim's signed approval"
         if place == "gateway":
             arm(new)

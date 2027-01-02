@@ -5,7 +5,7 @@ Jim writes the message in his own Buzz app, which signs it with his key. Two for
 `yes: TICKET ACTION TARGET REVISION scope SCOPE WORKSPACE until YYYY-MM-DDTHH:MMZ` approves that one action on that
 target at that full 40-character revision, for the ticket scope whose Done when list has the sha256 SCOPE, until that UTC time.
 A proof of the second form returns those words and the message's id. This only proves them: before the action, the Mac connector's `spend`
-compares every word with it and uses the approval up; tools/real_run/lock.py checks the signed message itself.
+compares every word with it and uses the approval up; so does tools/real_run/lock.py.
 A later message of his that names the ticket and is not an approval of it takes all earlier ones back.
 """
 
@@ -173,5 +173,4 @@ def verify(relay, public_key, ticket, event_id_, now=None):
             return {"proven": False, "reason": "withdrawn"}
     except Exception:  # noqa: BLE001 - no relay details can become ticket output
         return {"proven": False, "reason": "unreadable"}
-    return {"proven": True, "reason": None, **({"approval": {**{k: v for k, v in scoped[0].items() if k != "ticket"}, "event": event["id"],
-                                          "signed": {k: found[event_id_][k] for k in ("id", "pubkey", "created_at", "kind", "tags", "content", "sig")}}} if scoped else {})}
+    return {"proven": True, "reason": None, **({"approval": {**{k: v for k, v in scoped[0].items() if k != "ticket"}, "event": event["id"]}} if scoped else {})}

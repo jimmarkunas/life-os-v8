@@ -125,6 +125,29 @@ class Connector(unittest.TestCase):
         self.event("PostToolUse", "C", "claude", tool_name="Read")
         self.assertEqual(path.read_text(), first)
 
+    def test_hooks_that_fire_together_write_the_proof_once(self):
+        self.ready()
+        path = agents.STATE / "fired" / "claude-PostToolUse.json"
+        real, writes, meet = agents.store.write, [], threading.Barrier(2, timeout=1)
+
+        def slow(target, record):  # the second hook has looked at the file before the first has written it
+            if target == path:
+                writes.append(1)
+                try:
+                    meet.wait()
+                except threading.BrokenBarrierError:
+                    pass
+            real(target, record)
+
+        with mock.patch.object(agents.store, "write", slow):
+            hooks = [threading.Thread(target=self.event, args=("PostToolUse", "C", "claude"), kwargs={"tool_name": "Read"}) for _ in range(2)]
+            for one in hooks:
+                one.start()
+            for one in hooks:
+                one.join()
+        self.assertEqual(len(writes), 1)
+        self.assertTrue(path.is_file())
+
     def test_a_receipt_that_cannot_be_written_does_not_stop_the_event(self):
         self.event("SessionStart", "C", "claude")
         self.send("task-1", name="vsc-cc1")

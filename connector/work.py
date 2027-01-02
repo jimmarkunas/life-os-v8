@@ -459,7 +459,13 @@ def hook(kind, event, me):
         try:
             proof = store.STATE / "fired" / f"{kind}-{what}.json"
             if not proof.is_file() or time.time() - proof.stat().st_mtime > PROOF_AGAIN:  # most events only look
-                store.write(proof, {"at": time.time(), "session": session})
+                claim = store.locked(f"fired-{kind}-{what}.lock", wait=False)  # hooks that fire together: the one that holds this writes, the rest leave it to it
+                if claim:
+                    try:
+                        if not proof.is_file() or time.time() - proof.stat().st_mtime > PROOF_AGAIN:  # looked at again: the one before may have written it
+                            store.write(proof, {"at": time.time(), "session": session})
+                    finally:
+                        claim.close()
         except OSError:
             pass  # a receipt that cannot be written never stops the event itself
     if what == "PreToolUse":

@@ -129,6 +129,14 @@ class Connector(unittest.TestCase):
         self.assertTrue(agents.reply("task-1")[0].startswith("taken "), agents.reply("task-1")[0])
         self.assertFalse(list(agents.unsent()))
 
+    def test_a_call_refused_for_two_reasons_is_clear_once_it_has_run(self):
+        self.ready()
+        call = {"tool_name": "Bash", "tool_input": {"command": "one"}}
+        self.event("PostToolUseFailure", "C", "claude", error="<sandbox_violations>x</sandbox_violations>", **call)
+        self.event("PermissionDenied", "C", "claude", **call)
+        self.event("PostToolUse", "C", "claude", **call)
+        self.assertTrue(agents.reply("task-1")[0].startswith("taken "), agents.reply("task-1")[0])
+
     def test_a_call_that_nothing_waits_on_reads_no_record(self):
         self.ready()
         self.event("PermissionDenied", "C", "claude", tool_name="Bash", tool_input={"command": "one"})

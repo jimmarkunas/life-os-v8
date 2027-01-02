@@ -26,7 +26,7 @@ def kind_of(tool):
 
 
 def call_mark(session, tool, asked):
-    """The file that stands for one refused call. It holds the id of its record; only a hash of the call names it; a new description is the same call."""
+    """The file that stands for one refused call. It holds the ids of its records, one a line; only a hash of the call names it; a new description is the same call."""
     what = {key: value for key, value in asked.items() if key not in ("description", "timeout")} if isinstance(asked, dict) else asked
     return store.STATE / "refused" / hashlib.sha256(json.dumps([session, tool, what], sort_keys=True).encode()).hexdigest()[:32]
 
@@ -37,13 +37,15 @@ def waiting(session, tool):
 
 
 def lift(session, mark, task):
-    """A refused call ran after all. Its record is over once no other refused call shares it. -> the line of what is still refused
+    """A refused call ran after all. Each of its records is over once no other refused call shares it. -> the line of what is still refused
     for this task, or "". The caller holds the lock."""
-    key = mark.read_text()
+    keys = mark.read_text().split()
     mark.unlink()
-    path = store.STATE / "blocked" / f"{key}.json"
-    if key and path.is_file() and not any(other.read_text() == key for other in mark.parent.glob("*")):
-        store.write(path, dict(store.read(path), over=True))
+    shared = {key for other in mark.parent.glob("*") for key in other.read_text().split()}
+    for key in set(keys) - shared:
+        path = store.STATE / "blocked" / f"{key}.json"
+        if path.is_file():
+            store.write(path, dict(store.read(path), over=True))
     left = [record for record in map(store.read, (store.STATE / "blocked").glob("*.json"))
             if record.get("session") == session and record.get("task") == task and record.get("refused") and not record.get("over")]
     return block_line(max(left, key=lambda record: record["at"])) if left else ""

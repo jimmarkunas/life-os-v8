@@ -449,7 +449,8 @@ def tool_event(session, what, event):
                                     tool if what == "PermissionRequest" else "", what != "PermissionRequest")
         flag = asked if what == "PermissionRequest" else mark
         flag.parent.mkdir(parents=True, exist_ok=True)
-        flag.write_text(record["id"])
+        had = flag.read_text().split() if flag == mark and flag.exists() else []  # one call can be refused for more than one reason
+        flag.write_text("\n".join(dict.fromkeys([*had, record["id"]])))
         if path:
             shown = {"asking": blocked.block_line(record), "asking_tool": tool} if what == "PermissionRequest" else {"denied": blocked.block_line(record)}
             store.write(path, dict(task, **shown))

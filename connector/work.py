@@ -437,7 +437,7 @@ def tool_event(session, what, event):
         else:
             return
         record = blocked.note_block(session, chat["name"], task, found[1], recovery, call, wait, found[0],
-                                    tool if what == "PermissionRequest" else "")
+                                    tool if what == "PermissionRequest" else "", what != "PermissionRequest")
         if path:
             shown = {"asking": blocked.block_line(record), "asking_tool": tool} if what == "PermissionRequest" else {"denied": blocked.block_line(record)}
             store.write(path, dict(task, **shown))
@@ -449,7 +449,10 @@ def hook(kind, event, me):
     if not session:
         return None
     if re.fullmatch(r"[A-Za-z]{1,40}", str(what)):  # the proof that a configured hook really fires (AD-40)
-        store.write(store.STATE / "fired" / f"{kind}-{what}.json", {"at": time.time(), "session": session})
+        try:
+            store.write(store.STATE / "fired" / f"{kind}-{what}.json", {"at": time.time(), "session": session})
+        except OSError:
+            pass  # a receipt that cannot be written never stops the event itself
     if what in ("PermissionDenied", "PermissionRequest", "PostToolUse", "PostToolUseFailure"):  # also a subagent's: its call is its chat's
         tool_event(session, what, event)
         return None
@@ -470,12 +473,12 @@ def hook(kind, event, me):
                                              log=str(event.get("transcript_path") or chat.get("log", ""))))
         if what == "UserPromptSubmit":
             with store.locked():
-                blocked.resolved(session)
+                blocked.resolved(session, prompted=True)
                 for path in store.task_files():
                     task = store.read(path)
                     if task.get("session") == session and task.get("state") == "taken":
                         store.write(path, dict(task, asked_continue=False, last_turn_at=time.time(),
-                                         prompted_by_task=False, denied="", asking=""))
+                                         prompted_by_task=False, asking=""))  # a refusal stays until the task ends
     first = app and what == "UserPromptSubmit" and not naming.named(session)
     for _ in range(20 if first else 0):  # the app may still be writing who started this chat
         if by is not None:

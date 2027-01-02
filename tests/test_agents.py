@@ -61,6 +61,11 @@ class Connector(unittest.TestCase):
         self.assertEqual(edge.call_count, 1)
         self.assertNotIn("s3cret", edge.call_args[1]["text"])
         self.assertIsNone(self.event("Stop", "C", "claude", last_assistant_message="the install was refused"))  # no "continue"
+        self.event("UserPromptSubmit", "C", "claude", prompt="continue")  # changes nothing that was refused
+        self.assertIsNone(self.event("Stop", "C", "claude", last_assistant_message="still refused"))
+        answer = agents.gateway("v1 reply vsc-cc1 task-1", "")[0]
+        self.assertIn("\nreply_state=replied\n", answer)
+        self.assertIn("The task is not finished.\nBLOCKED: auto mode refused a shell command", answer)
 
     def test_a_gateway_or_sandbox_refusal_and_a_waiting_question_show_in_the_reply(self):
         self.event("SessionStart", "C", "claude")
@@ -81,6 +86,14 @@ class Connector(unittest.TestCase):
         self.assertIn("\nYOUR STEP: a provider refused a connector call (approval_required).", said())
         records = [path.read_text() for path in (agents.STATE / "blocked").glob("*.json")]
         self.assertEqual((len(records), "s3cret" in said() + "".join(records), list(agents.unsent())), (4, False, []))  # none told at once
+
+    def test_a_receipt_that_cannot_be_written_does_not_stop_the_event(self):
+        self.event("SessionStart", "C", "claude")
+        self.send("task-1", name="vsc-cc1")
+        agents.take("task-1", "C")
+        (agents.STATE / "fired" / "claude-PermissionDenied.json").mkdir(parents=True)
+        self.event("PermissionDenied", "C", "claude", tool_name="Bash", reason="x")
+        self.assertTrue(agents.reply("task-1")[0].startswith("blocked "))
 
     def test_a_stop_sends_a_task_on_twice_in_its_life_and_then_reports_it(self):
         self.event("SessionStart")

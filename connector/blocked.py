@@ -49,7 +49,7 @@ def block_line(record):
     return f"{record['state']}: {record['reason']}. Recovery: {record['recovery']}."
 
 
-def note_block(session, actor, task, reason, recovery, call="", wait=0, state="BLOCKED", asks=""):
+def note_block(session, actor, task, reason, recovery, call="", wait=0, state="BLOCKED", asks="", refused=False):
     """One record for this chat, task and reason; the same again only counts up, so Jim hears it once. The caller holds the lock."""
     key = hashlib.sha256(f"{session} {task.get('task', '')} {reason}".encode()).hexdigest()[:24]
     path, now = store.STATE / "blocked" / f"{key}.json", time.time()
@@ -57,17 +57,18 @@ def note_block(session, actor, task, reason, recovery, call="", wait=0, state="B
     again = {} if had.get("over") else had  # solved and refused anew is news
     record = {"id": key, "session": session, "actor": actor, "task": task.get("task", ""), "ticket": task.get("ticket", ""),
               "stage": (task.get("flow") or {}).get("stage", ""), "state": state, "reason": reason, "recovery": recovery, "asks": asks,
-              "call": call if CALL.fullmatch(call) else "", "first": again.get("first", now), "at": now, "count": again.get("count", 0) + 1,
+              "call": call if CALL.fullmatch(call) else "", "refused": refused, "first": again.get("first", now), "at": now, "count": again.get("count", 0) + 1,
               "due": again.get("due", now + wait), "posted": again.get("posted", False), "over": False}
     store.write(path, record)
     return record
 
 
-def resolved(session):
-    """This chat got a new prompt: whatever still waits to be told about it is not news any more. The caller holds the lock."""
+def resolved(session, prompted=False):
+    """This chat ended its task, or got a new prompt: what still waits to be told about it is not news any more. A prompt changes nothing that was
+    refused, so a task's refusal is still told. The caller holds the lock."""
     for path in (store.STATE / "blocked").glob("*.json"):
         record = store.read(path)
-        if record.get("session") == session and not record.get("over"):
+        if record.get("session") == session and not record.get("over") and not (prompted and record.get("refused") and record.get("task")):
             store.write(path, dict(record, over=True))
 
 

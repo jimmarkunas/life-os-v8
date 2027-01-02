@@ -172,8 +172,10 @@ def gateway(command, text):
     if said:
         state = {"answered": "replied", "stopped": "replied", "never_taken": "replied",
                  "sent": "working", "taken": "working", "working": "working", "ended": "working",
-                 "refused": "dispatch_not_found"}.get(said.split()[0], "no_reply_yet")
+                 "blocked": "replied", "refused": "dispatch_not_found"}.get(said.split()[0], "no_reply_yet")  # replied: nobody waits on for a refused call
         body = said if said.startswith("never_taken ") else said.split("\n", 1)[1] if "\n" in said else ""
+        if said.startswith("blocked "):
+            body = f"The task is not finished.\n{body}"
         parts = said.split()
         at = parts[3][3:] if state == "replied" and parts[0] == "stopped" and len(parts) > 3 and parts[3].startswith("at=") else "-"
         return f"{row}\nreply_state={state}" + (f"\nat={at}\n{body}" if state == "replied" else ""), 0

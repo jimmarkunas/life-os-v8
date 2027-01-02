@@ -293,6 +293,15 @@ class Connector(unittest.TestCase):
         self.assertIsNone(self.event("Stop", last_assistant_message="complete\n[done task-1]"))
         self.assertEqual(agents.reply("task-1")[0], "answered vsc-cx1 task-1\ncomplete")
 
+    def test_a_compaction_leaves_a_working_chat_in_its_turn(self):
+        self.event("SessionStart")
+        self.event("UserPromptSubmit", prompt="go")
+        before = agents.window("vsc-cx1")
+        said = self.event("SessionStart", source="compact")
+        self.assertIn("You are VSC-CX1.", str(said))
+        self.assertEqual(agents.window("vsc-cx1"), before)
+        self.assertIsNone(self.event("SessionStart", "B", source="compact"))  # a chat with no name is not taken for a new one
+
     def long_task(self):
         """A Codex chat at work on a task, with its transcript. -> a function: the state `at` seconds later, last written `quiet` before that."""
         log = agents.STATE / "transcript.jsonl"

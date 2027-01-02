@@ -1424,6 +1424,21 @@ class Connector(unittest.TestCase):
                 self.assertIs(agents.running({"files": [{"path": path}], "changedFiles": 1}, revision)[0], want)
         self.assertIsNone(agents.running({"files": [{"path": "smoke/app.py"}], "changedFiles": 2}, revision)[0])
 
+    def test_an_install_of_a_later_main_counts_for_a_merge_that_a_newer_change_wrote_over(self):
+        home, revision, path = agents.STATE / "home", "b" * 40, "connector/agents.py"
+        (home / ".lifeos" / "bin").mkdir(parents=True)
+        with zipfile.ZipFile(home / ".lifeos" / "bin" / "v8_agents.py", "w") as parts:
+            parts.writestr(path, "x\n")
+        installed = "587be6b4c3f93f93c489c0111bba5596147a26cb"  # git's checksum of "x"
+        for main, before, want in ((installed, "d" * 40, True), ("e" * 40, "d" * 40, False),  # the installed file is no one of main's
+                                   (installed, installed, False), (None, "d" * 40, None)):  # it is as before this merge; main cannot be read
+            trees = {revision: {path: "c" * 40}, "main": {path: main} if main else None, f"{revision}%5E1": {path: before}}
+            with self.subTest(main=main, before=before), mock.patch.object(agents.Path, "home", return_value=home), \
+                 mock.patch.object(agents, "tree", trees.get), mock.patch.object(agents, "ran", return_value=""):
+                there, said = agents.running({"files": [{"path": path}], "changedFiles": 1}, revision)
+                self.assertIs(there, want, said)
+                self.assertEqual("changed again since" in said, want is True)
+
     def test_a_change_is_live_only_where_every_place_that_runs_its_files_holds_their_content(self):
         revision, later = "b" * 40, "c" * 40
         load, todo, fixer = "brain/load.py", "gateway/files/lifeos/platform/todoist_governed.py", "notion/fixer.py"  # as pull requests 154 and 145

@@ -526,11 +526,12 @@ def guard_file_edit(kind, session, event):
     return None
 
 
-def release_file_claims(session, task=""):
-    """Release claims at the matching task's closing mark, or all claims when its chat ends. The caller holds the store lock."""
+def release_file_claims(session, task="", chat_only=False):
+    """Release task claims at their closing mark or taskless claims when the chat turn stops. The caller holds the store lock."""
     for path in (store.STATE / "file-claims").glob("*.json"):
         record = store.read(path)
-        if record.get("session") == session and (not task or record.get("task") == task):
+        matches = not record.get("task") if chat_only else not task or record.get("task") == task
+        if record.get("session") == session and matches:
             try:
                 path.unlink(missing_ok=True)
             except OSError:
@@ -719,6 +720,8 @@ def hook(kind, event, me):
                               f"If it finishes later, you get the answer. Its last words:\n\n{turn_words or '(none)'}"
                               + (f"\n\n{new['denied']}" if new.get("denied") else ""))
                     notices.append((new, notice))
+            if not block:
+                release_file_claims(session, chat_only=True)
             if block and (chat := naming.chat_of(session)):
                 store.write(naming.record_of(chat), dict(chat, turn=True, last_turn_at=time.time()))
         for task, notice in notices:

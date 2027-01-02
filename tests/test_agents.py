@@ -129,6 +129,14 @@ class Connector(unittest.TestCase):
 
         self.assertIsNone(self.event("PreToolUse", "D", "claude", tool_name="Edit", tool_input={"file_path": path}))
 
+    def test_a_taskless_file_claim_releases_when_its_chat_turn_stops(self):
+        self.app_chats()
+        path = str(agents.STATE / "worktree-a" / "module.py")
+        self.assertIsNone(self.event("PreToolUse", "one", "claude", tool_name="Edit", tool_input={"file_path": path}))
+        self.event("Stop", "one", "claude", last_assistant_message="Done editing.")
+
+        self.assertIsNone(self.event("PreToolUse", "two", "claude", tool_name="Edit", tool_input={"file_path": path}))
+
     def test_a_dead_chat_does_not_keep_its_file_claim(self):
         self.event("SessionStart", "C", "claude")
         self.event("SessionStart", "D", "claude")
@@ -156,6 +164,7 @@ class Connector(unittest.TestCase):
         patch = ("*** Begin Patch\n*** Update File: free.py\n*** Move to: moved.py\n@@\n-old\n+new\n"
                  "*** Add File: new.py\n+created\n*** End Patch")
 
+        # Codex 0.180.0 ApplyPatchHandler emits tool_name=apply_patch and tool_input.command=args.patch.
         refused = self.event("PreToolUse", "D", "codex", cwd=str(root), tool_name="apply_patch", tool_input={"command": patch})
 
         self.assertEqual(refused["hookSpecificOutput"]["permissionDecision"], "deny")

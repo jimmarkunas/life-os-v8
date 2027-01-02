@@ -44,7 +44,7 @@ def running(pr, revision):
     names = [name for name in names if not NOT_RUN.fullmatch(name)]
     if not names:
         return False, "nothing in this change runs anywhere, so no running revision can prove it"
-    proofs = []
+    proofs, newer = [], []  # newer: Mac files that a later merge changed again before they were installed
     after = tree(revision)
     if after is None:
         return None, "GitHub could not be read for the changed files"
@@ -64,8 +64,13 @@ def running(pr, revision):
         except zipfile.BadZipFile:
             return False, f"the installed {program} is from before the connector had parts"
         now = "gone" if body is None else hashlib.sha1(b"blob %d\0" % len(body) + body).hexdigest()  # git's own checksum of a file
-        if now != after.get(name, "gone"):
-            return False, f"the installed {program} is not the one of {revision[:12]}"
+        if now != after.get(name, "gone"):  # main holds this merge, so what main has now counts too, unless it is as before it
+            last, before = tree("main"), tree(f"{revision}%5E1")
+            if last is None or before is None:
+                return None, "GitHub could not be read for the changed files"
+            if now != last.get(name, "gone") or now == before.get(name, "gone"):
+                return False, f"the installed {program} is not the one of {revision[:12]}"
+            newer.append(name)
         proofs.append(f"{program} on the Mac, sha256 {hashlib.sha256(whole).hexdigest()}")
     if any(proof.startswith(PACKED) for proof in proofs) and store.ran([sys.executable, "-I", str(Path.home() / ".lifeos" / "bin" / PACKED), "list"], 20) is None:
         return None, f"the installed {PACKED} does not answer"
@@ -89,7 +94,8 @@ def running(pr, revision):
         if back := [name for name, now in other.items() if now == before.get(name, "gone")]:
             return False, f"{place} runs {live}, where {', '.join(back)} is as it was before {revision[:12]}"
         proofs.append(f"{place}, release {live}" + (f" (changed again since, so test that this change still works there: {', '.join(other)})" if other else ""))
-    return True, "; ".join(dict.fromkeys(proofs))
+    again = f" (changed again since, so test that this change still works there: {', '.join(newer)})" if newer else ""
+    return True, "; ".join(dict.fromkeys(proofs)) + again
 
 
 def standing(place, revision):

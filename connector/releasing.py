@@ -98,6 +98,12 @@ def running(pr, revision):
     return True, "; ".join(dict.fromkeys(proofs)) + again
 
 
+def nothing_runs(pr):
+    """Whether GitHub listed every changed file and none of them runs anywhere: nothing to release and no running revision to wait for."""
+    names = [one["path"] for one in pr.get("files") or []]
+    return bool(names) and len(names) == pr.get("changedFiles") and all(NOT_RUN.fullmatch(name) for name in names)
+
+
 def standing(place, revision):
     """-> the commit that a place runs, how it stands to this one in GitHub's word (ahead: it holds it and more), and "" or why that is not known."""
     live, _, why = on_server(place, [])

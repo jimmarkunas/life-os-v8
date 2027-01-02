@@ -1348,6 +1348,21 @@ class Connector(unittest.TestCase):
                 agents.advance()
                 self.assertIn("review-7-aaaaaaaaaaaa-1", self.tasks())
 
+    def test_a_merged_change_that_runs_nowhere_is_closed_once_mains_checks_are_green(self):
+        for files, checks, want in ((["tests/x.py", "docs/a.md", "AGENTS.md"], "success", "close"), (["tests/x.py"], "failure", None), (["tests/x.py"], None, None),
+                                    (["tests/x.py", "tools/real_run/lock.py"], "success", None), (["tests/x.py", "unlisted"], "success", None)):
+            with self.subTest(files=files, checks=checks):
+                self.setUp()
+                self.built()
+                self.verdict("clean")
+                listed = [{"path": name} for name in files if name != "unlisted"]
+                self.pr.update(state="MERGED", mergeCommit={"oid": self.MERGE}, files=listed, changedFiles=len(files))
+                self.runs = (False, "nothing in this change runs anywhere, so no running revision can prove it")
+                runs = [{"conclusion": checks, "status": "completed"}] if checks else [{"conclusion": None, "status": "in_progress"}]
+                with mock.patch.object(agents, "github_field", lambda *_: runs):
+                    self.ends("land-7-aaaaaaaaaaaa-1", "A", "Merged.")
+                self.assertEqual([name.split("-")[0] for name in self.tasks() if name.startswith(("close", "release", "realrun"))], [want] if want else [])
+
     def test_nothing_is_closed_before_the_merged_revision_runs(self):
         with mock.patch.object(agents, "hand", side_effect=agents.hand) as hand:
             self.built()

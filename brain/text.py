@@ -989,8 +989,8 @@ def _v8_words(host, question, allowed, n, records, until):
 
 
 def _fuse(meaning, words, n):
-    """Diagnostic S1: bypass fusion and preserve the meaning ranking unchanged."""
-    return meaning[:n]
+    """Diagnostic S1: preserve meaning order when present, with word-only fallback."""
+    return (meaning or words)[:n]
 
 
 def _by(until, read, source):

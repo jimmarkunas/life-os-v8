@@ -943,11 +943,17 @@ def _v7_words(host, question, allowed, n, until):
                 allowed_page[page] = V7_WS in allowed and not _is_list(page) and _owner(parents, marked, page, held)[0] == "v7"
             return allowed_page[page]
 
-        rows = db.execute("SELECT p.id, p.page, w.title, w.heading, w.text FROM words w JOIN passage p ON p.id = w.rowid WHERE words MATCH ? AND p.page IN (SELECT id FROM page) ORDER BY rank LIMIT ?", (match, ROWS)).fetchall()
+        # Apply workspace/ownership before the candidate cap. Otherwise a large
+        # run of stronger matches on V8-owned or held pages can consume ROWS and
+        # hide eligible V7 pages before `keep` sees them.
+        db.create_function("keep_v7_page", 1, keep)
+        rows = db.execute("SELECT p.id, p.page, w.title, w.heading, w.text FROM words w JOIN passage p ON p.id = w.rowid "
+                          "WHERE words MATCH ? AND p.page IN (SELECT id FROM page) AND keep_v7_page(p.page) "
+                          "ORDER BY rank LIMIT ?", (match, ROWS)).fetchall()
         best = {}
         for ident, page, title, heading, body in rows:
             key, score = (page, heading), _word_score(body, terms)
-            if score and (key not in best or score > best[key][0]) and keep(page):
+            if score and (key not in best or score > best[key][0]):
                 best[key] = (score, ident, page, title, heading)
         found = []
         for score, ident, page, title, heading in sorted(best.values(), key=lambda b: -b[0])[:n]:
@@ -989,7 +995,7 @@ def _v8_words(host, question, allowed, n, records, until):
 
 
 def _fuse(meaning, words, n):
-    """Blend meaning and word ranks, joining dual hits' passages and reserving a meaning-scale word seat.
+    """Blend meaning and word ranks, joining dual hits' passages and reserving a word seat.
 
     Keep each meaning hit's original score in _meant for _turns; the displayed score follows its seat.
     """
@@ -1009,7 +1015,9 @@ def _fuse(meaning, words, n):
     protected_count = min(len(meaning), max(1, n - 1)) if n else 0
     protected = {p["_id"] for p in meaning[:protected_count]}
     ranked_by_id = dict(ranked)
-    fused = [p for key, p in ranked if key in protected][:n]
+    # Keep the meaning lane's order intact. A promoted dual hit used to shift
+    # every later meaning result, including the user's last visible seat.
+    fused = [ranked_by_id[p["_id"]] for p in meaning if p["_id"] in protected and p["_id"] in ranked_by_id][:n]
     selected = {key for key, _ in ranked if key in protected}
     meaning_ids = {p["_id"] for p in meaning}
     word_addition = next((p["_id"] for p in words if p["_id"] not in protected and p["_id"] in meaning_ids), None)
@@ -1017,8 +1025,9 @@ def _fuse(meaning, words, n):
         word_addition = next((p["_id"] for p in words if p["_id"] not in protected), None)
     if word_addition is not None and word_addition not in selected and len(fused) < n:
         addition = ranked_by_id[word_addition]
-        if word_addition in meaning_ids and fused:
-            fused.insert(1, addition)
+        if word_addition in meaning_ids and word_addition == words[0]["_id"]:
+            # The words' first answer must be seen, also with half the seats taken by his documents, so it stands half way down.
+            fused.insert(max(1, (n + 1) // 2 - 1), addition)
         else:
             fused.append(addition)
         selected.add(word_addition)

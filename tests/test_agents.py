@@ -1479,7 +1479,8 @@ class Connector(unittest.TestCase):
         no = lambda reason: {"proven": False, "reason": reason}
         for proof, word in ((no("no_event"), "names no signed approval"), (no("not_his_key"), "not signed with Jim's"), (no("not_exact"), "does not say exactly yes"),
                             (no("other_ticket"), "about another ticket"), (no("withdrawn"), "takes it back"), (no("unreadable"), "could not check it"), (no(["x"]), "could not check it"),
-                            (None, "could not check it"), ({"proven": "yes"}, "could not check it"), (no("no_key_set"), ""), ({"proven": True, "reason": None}, "")):  # fmt: skip
+                            (None, "could not check it"), ({"proven": "yes"}, "could not check it"), (no("no_key_set"), ""), ({"proven": True, "reason": None}, ""),
+                            ({"proven": True, "reason": None, "approval": {"action": "release"}}, "another action")):  # fmt: skip
             with self.subTest(proof=proof):
                 self.setUp()
                 self.approval = proof

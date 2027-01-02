@@ -19,7 +19,7 @@ NO_LIST = {"no_heading": "it has no heading Done when", "two_headings": "it has 
 NOT_PROVEN = {  # the Edge Gateway's reasons (approval_event.py); any other answer, or none, is as unreadable
     "no_event": "it names no signed approval message that can be found", "not_his_key": "its approval message is not signed with Jim's approval key",
     "not_exact": "its approval message does not say exactly yes and the ticket", "other_ticket": "its approval message is about another ticket",
-    "withdrawn": "a later message of Jim's takes it back"}
+    "withdrawn": "a later message of Jim's takes it back", "expired": "its approval has run out"}
 SHIPPED = re.compile(r"\[release ([0-9]+) ([0-9a-f]{12}) (live|failed|not started)\]")
 CLOSED = re.compile(r"\[ticket ([A-Z][A-Z0-9]{1,9}-[0-9]{1,6}) ([A-Za-z][A-Za-z ]{1,30})\]")
 BLOCKED = re.compile(r"\[blocked ([^\]\n]{1,300})\]")
@@ -265,8 +265,8 @@ def approved(key, seen, remarks):
     """Why this record does not show a signed approval of Jim's, or "". While the server has no key of his to check with, that is only a remark."""
     proof = seen.get("approval_verified")
     proof = proof if isinstance(proof, dict) else {}
-    if proof.get("proven") is True:
-        return ""
+    if proof.get("proven") is True:  # an approval of one action on one revision is not an approval to start the work
+        return f"the approval of {key} is not proven to be Jim's: it approves another action than starting the work" if "approval" in proof else ""
     if proof.get("reason") == "no_key_set":
         remarks.append(f"the approval of {key} is not proven to be Jim's: no approval key is set yet")
         return ""

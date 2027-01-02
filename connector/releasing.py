@@ -177,7 +177,7 @@ def live_truth(pr, revision):
     main = main.get("sha") if isinstance(main, dict) else None
     if not re.fullmatch(r"[0-9a-f]{40}", str(main or "")):
         main = None
-    merged = bool(pr.get("mergeCommit", {}).get("oid") == revision)
+    merged = bool((pr.get("mergeCommit") or {}).get("oid") == revision)
     staged = server(shlex.join(["python3", "-I", "-B", LOCK, "status", FOLDERS[LIVE_GATEWAY].format(revision)]))
     try:
         lifecycle = json.loads(staged or "")
@@ -186,11 +186,35 @@ def live_truth(pr, revision):
     except (ValueError, TypeError, AttributeError):
         lifecycle = None
     verified, evidence = running(pr, revision) if merged else (False, "candidate is not merged")
+    live, live_why = live_gateway()
+    artifact = artifact_manifest(LIVE_GATEWAY, live) if live else None
     return {"revision": revision, "main": main, "divergence": (outside.github_field(f"compare/{revision}...{main}", "status") if main else None),
+            "runtime_revision": live or None,
+            "runtime_divergence": outside.github_field(f"compare/{live}...{main}", "status") if live and main else None,
+            "artifact_manifest": artifact, "runtime_read_error": live_why,
             "merged": merged, "staged": bool(lifecycle and lifecycle.get("staged")),
             "started": bool(lifecycle and lifecycle.get("started")), "rejected": bool(lifecycle and lifecycle.get("rejected")),
             "released": bool(lifecycle and lifecycle.get("released")), "live_verified": bool(verified and lifecycle and lifecycle.get("live_verified")),
             "evidence": evidence if verified else ""}
+
+
+def artifact_manifest(place, revision):
+    """Actual file paths and SHA-256 values read from one deployed artifact, or None when the manifest is incomplete."""
+    if place not in FOLDERS or not re.fullmatch(r"[0-9a-f]{40}", str(revision or "")):
+        return None
+    folder = FOLDERS[place].format(revision)
+    said = server(f"cd {shlex.quote(folder)} && find . -type f ! -path '*/__pycache__/*' -exec sha256sum -- {{}} + | LC_ALL=C sort")
+    files = []
+    for line in (said or "").splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64})  (\./[A-Za-z0-9_./-]+)", line)
+        if not match:
+            return None
+        files.append({"path": match.group(2)[2:], "sha256": match.group(1)})
+    if not files:
+        return None
+    files.sort(key=lambda one: one["path"])
+    manifest = json.dumps(files, sort_keys=True, separators=(",", ":")).encode()
+    return {"file_count": len(files), "sha256": hashlib.sha256(manifest).hexdigest(), "files": files}
 
 
 def widened(live, revision):

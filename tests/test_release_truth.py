@@ -54,13 +54,17 @@ class Lifecycle(unittest.TestCase):
         pr = {"mergeCommit": {"oid": revision}}
         lifecycle = {"commit": revision, "staged": True, "started": True, "rejected": False, "released": False, "live_verified": False}
         with mock.patch.object(releasing.outside, "github_field", side_effect=lambda path, _field: {"git/ref/heads/main": {"sha": main},
-                                                                                                    f"compare/{revision}...{main}": "behind"}.get(path)), \
+                                                                                                    f"compare/{revision}...{main}": "behind",
+                                                                                                    f"compare/{'c' * 40}...{main}": "behind"}.get(path)), \
              mock.patch.object(releasing, "server", return_value=__import__("json").dumps(lifecycle)), \
-             mock.patch.object(releasing, "running", return_value=(False, "candidate is not live")):
+             mock.patch.object(releasing, "running", return_value=(False, "candidate is not live")), \
+             mock.patch.object(releasing, "live_gateway", return_value=("c" * 40, "")), \
+             mock.patch.object(releasing, "artifact_manifest", return_value={"file_count": 1, "sha256": "d" * 64, "files": []}):
             got = releasing.live_truth(pr, revision)
         self.assertEqual((got["revision"], got["main"], got["divergence"]), (revision, main, "behind"))
         self.assertEqual((got["merged"], got["staged"], got["started"], got["rejected"], got["released"], got["live_verified"]),
                          (True, True, True, False, False, False))
+        self.assertEqual((got["runtime_revision"], got["runtime_divergence"], got["artifact_manifest"]["file_count"]), ("c" * 40, "behind", 1))
 
 
 if __name__ == "__main__":

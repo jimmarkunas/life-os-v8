@@ -1,13 +1,12 @@
-"""What a change to a file touches, in two short lists. Reads only; standard library only.
+"""What a change to a file touches, in two complete lists. Reads only; standard library only.
 
   python3 scripts/impact.py <repository folder> <file> [<file> ...]
 
 Change or check now: the files that import it, the files that run or ship it (workflows, deploy files, release lists; also
 by a stage name, `python -m runner stage`), the JSON lists that hold an operation it defines, and the module its functions are
-handed to. For a workflow: what it runs, the config.txt beside that, and the JSON lists that hold it. At most 10, files named together on the command line
-first. Tests to run: at most 5, tests that import it directly first. Each line gives its reason; each list says how many more
-were left out. A registry or a document is never named because it mentions a Python file, and a test is never named for a long
-chain of imports before the near ones. A link that leads out of the folder is not read."""
+handed to. For a workflow: what it runs, the config.txt beside that, and the JSON lists that hold it. Every candidate and test
+is listed with its reason; none is hidden behind a count. A registry or a document is never named because it mentions a Python
+file, and a test is never named for a long chain of imports before the near ones. A link that leads out of the folder is not read."""
 
 import argparse
 import ast
@@ -15,8 +14,7 @@ import pathlib
 import re
 import sys
 
-FIRST_MAX, TESTS_MAX = 10, 5
-NOT_SEEN = "files found only by a pattern at run time (glob), names built at run time, stages started from inside Python"
+NOT_SEEN = "files found only by a run-time pattern (glob); paths or names assembled at run time; tests connected only by run-time loading or behavior"
 SKIP = {".git", ".claude", ".worktrees", "node_modules", "venv", ".venv", "__pycache__", "site-packages", "build", "dist", ".tox"}
 SHIP_DIRS = (".github/", "deploy/", "gateway/")  # where a file is run or shipped from
 SHIP_SUFFIX = {".yml", ".yaml", ".sh", ".service", ".timer", ".txt", ".toml", ".cfg"}
@@ -123,12 +121,18 @@ class Repo:
         return out
 
     def importers(self, target):
-        """{file: names used}: every Python file that imports `target` directly (or names it, for a file that is not Python)."""
+        """{file: names used}: Python files that import or name `target` directly."""
         if not target.endswith(".py"):  # a script or data file: a Python file that names its path or file name
             base = target.rsplit("/", 1)[-1]
             needles = [n for n in (target, base) if len(n) >= 8]
             return {f: 1 for f in self.py if any(n in _read(self.root, f) for n in needles)}
-        return {f: u[target] for f in self.py if f != target for u in [self.uses(f)] if target in u}
+        base = target.rsplit("/", 1)[-1]
+        needles = (target, base)
+        out = {f: u[target] for f in self.py if f != target for u in [self.uses(f)] if target in u}
+        for f in self.py:
+            if f != target and f not in out and any(n in _read(self.root, f) for n in needles):
+                out[f] = 0
+        return out
 
     def handed(self, target):
         """{file: the file that does it}: modules that are given `target` or a function of it in a call, to use later."""
@@ -211,7 +215,7 @@ class Repo:
 
 
 def impact(root, targets):
-    """-> {first: [(file, reason)], tests: [(file, reason)], first_left, tests_left}."""
+    """-> {first: [(file, reason)], tests: [(file, reason)]}."""
     repo = Repo(pathlib.Path(root).resolve())
     targets = [t for t in dict.fromkeys(targets)]
     missing = [t for t in targets if t not in set(repo.files)]
@@ -241,7 +245,7 @@ def impact(root, targets):
     for f, hits in direct.items():
         if f in together:
             continue
-        verb = "imports" if hits[0][0].endswith(".py") else "names"
+        verb = "imports" if hits[0][0].endswith(".py") and hits[0][1] else "names"
         names, used = ", ".join(t.rsplit("/", 1)[-1] for t, _ in hits[:3]), sum(n for _, n in hits)
         if _is_test(f):
             if many and len(hits) > 1:  # a test of all the files named here is part of the same change
@@ -260,7 +264,7 @@ def impact(root, targets):
             rank = (-len(hits), 0 if stem in stems else 1, -sum(n for _, n in hits))
             tests[f] = (
                 rank,
-                ("imports " if hits[0][0].endswith(".py") else "names ")
+                ("imports " if hits[0][0].endswith(".py") and hits[0][1] else "names ")
                 + ", ".join(t.rsplit("/", 1)[-1] for t, _ in hits[:3])
                 + " directly",
             )
@@ -271,10 +275,8 @@ def impact(root, targets):
                 tests[f] = ((1, 1, -len(via)), "imports " + via[0].rsplit("/", 1)[-1] + ", which uses a changed file")
     ordered = sorted(tests.items(), key=lambda kv: (kv[1][0], kv[0]))
     return {
-        "first": [(f, v[1]) for f, v in shown[:FIRST_MAX]],
-        "first_left": max(0, len(shown) - FIRST_MAX),
-        "tests": [(f, v[1]) for f, v in ordered[:TESTS_MAX]],
-        "tests_left": max(0, len(ordered) - TESTS_MAX),
+        "first": [(f, v[1]) for f, v in shown],
+        "tests": [(f, v[1]) for f, v in ordered],
     }
 
 
@@ -284,14 +286,12 @@ def main(argv=None):
     ap.add_argument("files", nargs="+", help="file paths relative to the folder")
     args = ap.parse_args(argv)
     out = impact(args.root, args.files)
-    for title, key, left in (("change or check now", "first", "first_left"), ("tests to run", "tests", "tests_left")):
+    for title, key in (("change or check now", "first"), ("tests to run", "tests")):
         print(f"{title}:")
         for f, why in out[key]:
             print(f"  {f}: {why}")
         if not out[key]:
             print("  none")
-        if out[left]:
-            print(f"  ... {out[left]} more left out")
     print("Not seen: " + NOT_SEEN)
     return 0
 

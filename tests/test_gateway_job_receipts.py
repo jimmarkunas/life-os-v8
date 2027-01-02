@@ -1,6 +1,11 @@
+import importlib.util
 import unittest
+from pathlib import Path
 
-from connector import job_receipts
+PATH = Path(__file__).parents[1] / "gateway/files/lifeos/platform/job_receipts.py"
+SPEC = importlib.util.spec_from_file_location("gateway_job_receipts", PATH)
+job_receipts = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(job_receipts)
 
 
 EXPECTED = {
@@ -101,7 +106,6 @@ class JobReceipts(unittest.TestCase):
                 event.update(changes)
                 history, outcome = add([], event)
                 self.assertEqual((history, outcome), ([], "invalid_receipt"))
-
 
 if __name__ == "__main__":
     unittest.main()

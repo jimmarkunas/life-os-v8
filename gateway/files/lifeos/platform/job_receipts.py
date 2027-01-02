@@ -1,9 +1,9 @@
-"""Pure transitions for authenticated receipts on an existing connector task record.
+"""Pure transitions for correlated receipts on an existing gateway task record.
 
-The hook or delivery adapter must authenticate the receipt before calling this
-module. This module checks its exact task, recipient and session correlation,
-then accepts only the next state. It does not persist records or infer delivery
-from a successful send call.
+The caller must validate the Mac session evidence before calling this module.
+This module checks its exact task, recipient and session correlation, then
+accepts only the next state. It does not persist records or infer delivery from
+a successful send call.
 """
 
 import math

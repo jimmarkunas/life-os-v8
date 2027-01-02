@@ -1,14 +1,28 @@
-"""Prove a Jira approval against a signed Buzz event and the server's pinned public key."""
+"""Prove a Jira approval against a signed Buzz event and the server's pinned public key.
 
+Jim writes the message in his own Buzz app, which signs it with his key. Two forms, one line each:
+`yes: TICKET` approves starting the ticket, nothing else.
+`yes: TICKET ACTION TARGET REVISION scope SCOPE WORKSPACE until YYYY-MM-DDTHH:MMZ` approves that one action on that
+target at that full 40-character revision, for the ticket scope whose Done when list has the sha256 SCOPE, until that UTC time.
+A proof of the second form returns those words and the message's id. This only proves them: before the action, the Mac connector's `spend`
+compares every word with it and uses the approval up; so does tools/real_run/lock.py.
+A later message of his that names the ticket and is not an approval of it takes all earlier ones back.
+"""
+
+from datetime import datetime, timezone
 import hashlib
 import json
 import re
+import time
 from lifeos.buzz import nip98
 
 PUBLIC_KEY_SETTING = "LIFEOS_APPROVAL_PUBLIC_KEY"
 EVENT_ID = re.compile(r"^[0-9a-f]{64}$")
 HEX = re.compile(r"^[0-9a-f]+$")
 P, N = nip98.P, nip98.N
+SCOPED = re.compile(r"[ \t]*yes: (?P<ticket>[A-Z][A-Z0-9]+-\d+) (?P<action>merge|release|install|grant|run) (?P<target>[A-Za-z0-9][A-Za-z0-9._/-]{0,99}) "
+                    r"(?P<revision>[0-9a-f]{40}) scope (?P<scope>[0-9a-f]{64}) (?P<workspace>Personal|Bytalos|TGP) "
+                    r"until (?P<expires>\d{4}-\d\d-\d\dT\d\d:\d\dZ)[ \t]*", re.IGNORECASE)
 
 
 def event_id(text):
@@ -69,6 +83,28 @@ def _approval_ticket(content):
     return match.group(1).upper() if match else None
 
 
+def _scoped(content):
+    """The words of a scoped approval with its end in seconds, or None when it is not exactly that form."""
+    match = SCOPED.fullmatch(content)
+    if not match:
+        return None
+    words = match.groupdict()
+    try:
+        ends = datetime.strptime(words["expires"].upper(), "%Y-%m-%dT%H:%MZ").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return None
+    words.update({k: words[k].lower() for k in ("action", "revision", "scope")}, ticket=words["ticket"].upper(), expires=words["expires"].upper())
+    words["workspace"] = {"personal": "Personal", "bytalos": "Bytalos", "tgp": "TGP"}[words["workspace"].lower()]
+    return words, ends
+
+
+def _takes_back(content, ticket):
+    """A message that names the ticket and does not approve it."""
+    scoped = _scoped(content)
+    approves = scoped[0]["ticket"] if scoped else _approval_ticket(content)
+    return approves != ticket.upper() and bool(re.search(rf"(?<![A-Z0-9-]){re.escape(ticket)}(?![A-Z0-9-])", content, re.IGNORECASE))
+
+
 def _signed(event, key):
     return event["pubkey"] == key and _signature(event["pubkey"], event["id"], event["sig"])
 
@@ -90,21 +126,17 @@ def _later_withdrawal(relay, key, ticket, approved):
             return True
         if event["created_at"] == approved["created_at"]:
             # Same-second ordering is not reliable, even when the event id sorts first.
-            if (_signature(key, event["id"], event["sig"])
-                    and _approval_ticket(event["content"]) != ticket.upper()
-                    and re.search(rf"(?<![A-Z0-9-]){re.escape(ticket)}(?![A-Z0-9-])",
-                                  event["content"], re.IGNORECASE)):
+            if _signature(key, event["id"], event["sig"]) and _takes_back(event["content"], ticket):
                 return True
             continue
         if event["created_at"] > approved["created_at"] and _signature(key, event["id"], event["sig"]):
-            if _approval_ticket(event["content"]) != ticket.upper() and re.search(
-                    rf"(?<![A-Z0-9-]){re.escape(ticket)}(?![A-Z0-9-])", event["content"], re.IGNORECASE):
+            if _takes_back(event["content"], ticket):
                 return True
     return False
 
 
-def verify(relay, public_key, ticket, event_id_):
-    """Return only a fixed proof state and refusal reason; never return event content."""
+def verify(relay, public_key, ticket, event_id_, now=None):
+    """Return a fixed proof state and refusal reason, and of a scoped approval its fixed words; never any other event content."""
     if not isinstance(public_key, str) or not public_key.strip():
         return {"proven": False, "reason": "no_key_set"}
     key = public_key.strip().lower()
@@ -128,14 +160,17 @@ def verify(relay, public_key, ticket, event_id_):
         return {"proven": False, "reason": "unreadable"}
     if not _signed(event, key):
         return {"proven": False, "reason": "not_his_key"}
-    approval_ticket = _approval_ticket(event["content"])
+    scoped = _scoped(event["content"])
+    approval_ticket = scoped[0]["ticket"] if scoped else _approval_ticket(event["content"])
     if approval_ticket is None:
         return {"proven": False, "reason": "not_exact"}
     if approval_ticket.casefold() != ticket.casefold():
         return {"proven": False, "reason": "other_ticket"}
+    if scoped and (time.time() if now is None else now) >= scoped[1]:
+        return {"proven": False, "reason": "expired"}
     try:
         if _later_withdrawal(relay, key, ticket, event):
             return {"proven": False, "reason": "withdrawn"}
     except Exception:  # noqa: BLE001 - no relay details can become ticket output
         return {"proven": False, "reason": "unreadable"}
-    return {"proven": True, "reason": None}
+    return {"proven": True, "reason": None, **({"approval": {**{k: v for k, v in scoped[0].items() if k != "ticket"}, "event": event["id"]}} if scoped else {})}

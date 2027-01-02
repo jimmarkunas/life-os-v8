@@ -9,6 +9,10 @@ import zoneinfo
 
 from connector import naming, outside, releasing, store, work
 
+NOT_PROVEN = {  # the Edge Gateway's reasons (approval_event.py), for `spend`; any other answer is no proof
+    "no_event": "it names no signed approval message that can be found", "not_his_key": "its approval message is not signed with Jim's approval key",
+    "not_exact": "its approval message is not one of the two exact forms", "other_ticket": "its approval message is about another ticket",
+    "withdrawn": "a later message of Jim's takes it back", "expired": "its approval has run out", "no_key_set": "no approval key is set yet"}
 VERDICT = re.compile(r"\[verdict ([0-9]+) ([0-9a-f]{12}) (clean|problems|held)\]")
 SHIPPED = re.compile(r"\[release ([0-9]+) ([0-9a-f]{12}) (live|failed|not started)\]")
 CLOSED = re.compile(r"\[ticket ([A-Z][A-Z0-9]{1,9}-[0-9]{1,6}) ([A-Za-z][A-Za-z ]{1,30})\]")
@@ -182,6 +186,36 @@ def tell_buzz():
         if not outside.edge("message", channel=ROOM, recipient=READER, text=text, idempotency_key=key)[1]:
             with store.locked():
                 store.write(work.task_path(task["task"]), dict(store.read(work.task_path(task["task"])), posted=stuck["how"]))
+
+
+def spend(key, action, target, revision, workspace):
+    """Why this action may not happen on a signed approval of Jim's, or "" after using that approval up: it allows one try, also one that fails.
+    `yes: TICKET` binds no action, so it never passes here. The scope is the ticket's Done when list as it reads now."""
+    seen, why = outside.ticket_now(key, done_when="yes")
+    if why:
+        return why
+    proof = seen.get("approval_verified")
+    proof = proof if isinstance(proof, dict) else {}
+    if proof.get("proven") is not True:
+        return NOT_PROVEN.get(str(proof.get("reason")), "no approval of Jim's is proven")
+    words = proof.get("approval")
+    if not isinstance(words, dict) or not words.get("event"):
+        return "its approval only starts the work: it names no action"
+    wanted = {"action": action, "target": target, "scope": (seen.get("done_when") or {}).get("sha256"), "workspace": workspace}
+    differs = [name for name, one in wanted.items() if not one or words.get(name) != one]
+    if not re.fullmatch(r"[0-9a-f]{40}", revision) or words.get("revision") != revision:  # the whole revision, never its start
+        differs.append("revision")
+    if differs:
+        return f"its approval is for another {', '.join(differs)}"
+    path = store.STATE / "released.json"
+    with store.locked("advance"):  # the lock under which the line writes this record
+        record = store.read(path)
+        if path.exists() and not record:
+            return "the record of used approvals could not be read"
+        if words["event"] in (used := record.get("spent") or {}):
+            return "its approval was already used"
+        store.write(path, {**record, "spent": {**used, words["event"]: f"{key} {action} {target} {revision}"}})
+    return ""
 
 
 def not_ready(key, starting=True, closing=False):

@@ -11,6 +11,8 @@
                                               The gateway's key may ask for it too (`advance`); nothing runs it on a timer
   agents.py again TASK                        look once more at a stage that stopped, when its cause is gone: the next event reads all its evidence anew.
                                               After a verdict held for Jim's decision it starts that check once more, as a new task
+  agents.py spend TICKET ACTION TARGET REVISION WORKSPACE
+                                              use Jim's signed approval of exactly that action, once; not reachable with the Edge Gateway's key
   agents.py wait                              a Claude chat's own background hook (not in Orca): sleeps until a task comes, then wakes it
 
 A task goes sent -> taken -> answered, and only the chat moves it: it takes the task itself, and it answers by ending its message
@@ -222,6 +224,9 @@ def _main(argv):
         said, code = naming.record_layout(sys.stdin.read(4000))
     elif argv[:1] == ["again"] and len(argv) == 2:  # on the Mac only: the Edge Gateway's key cannot reach it
         said, code = delivery.again(argv[1])
+    elif argv[:1] == ["spend"] and len(argv) == 6:  # on the Mac only, right before an action that needs Jim's yes
+        why = delivery.spend(*argv[1:])
+        said, code = (f"refused {why}", 3) if why else ("approved_once", 0)
     elif argv[:1] == ["reply"] and len(argv) == 2:
         said, code = work.reply(argv[1])
     else:

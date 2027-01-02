@@ -239,6 +239,24 @@ class TicketRecord(unittest.TestCase):
         self.assertEqual(call(pubkey, bad_signature["id"], Relay([bad_signature])), {"proven": False, "reason": "not_his_key"})
         self.assertEqual(call(pubkey, approval["id"], Relay([approval])), {"proven": True, "reason": None})
 
+    def test_a_scoped_approval_proves_its_own_words_until_it_runs_out_or_he_takes_it_back(self):
+        line = f"yes: LOS8-41 release gateway {'a' * 40} scope {'b' * 64} Personal until 2099-01-01T00:00Z"
+        event = signed_event(line)
+        key = event["pubkey"]
+
+        def ask(content, *later):
+            first = signed_event(content)
+            return approval_result(content, "LOS8-41", key, [first, *later])
+
+        self.assertEqual(ask(line), {"proven": True, "reason": None, "approval": {
+            "action": "release", "target": "gateway", "revision": "a" * 40, "scope": "b" * 64, "workspace": "Personal", "expires": "2099-01-01T00:00Z", "event": event["id"]}})
+        self.assertEqual(ask(line.replace("a" * 40, "a" * 12)), {"proven": False, "reason": "not_exact"})
+        self.assertEqual(ask(line.replace("2099", "2020")), {"proven": False, "reason": "expired"})
+        self.assertEqual(ask(line.replace(" scope " + "b" * 64, "")), {"proven": False, "reason": "not_exact"})
+        self.assertEqual(ask(line.replace("LOS8-41", "LOS8-42")), {"proven": False, "reason": "other_ticket"})
+        self.assertTrue(ask("yes: LOS8-41", signed_event(line, created=2))["proven"])  # another approval takes nothing back
+        self.assertEqual(ask(line, signed_event("no: LOS8-41", created=2)), {"proven": False, "reason": "withdrawn"})
+
     def test_client_buzz_read_passes_done_when_through_the_gateway_registry_and_keeps_open_steps(self):
         ticket, ops = load(), load_ops()
         frozen = {

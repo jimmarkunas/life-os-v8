@@ -1,7 +1,8 @@
 #!/usr/bin/python3 -I
 """Put the connector that is merged on main on this Mac, or put the one before it back. Installed as ~/.lifeos/bin/install-connector.
 
-  install-connector               the newest commit of main, only when all its checks are green
+  install-connector TICKET        the newest commit of main, only when all its checks are green and the installed connector's `spend` finds Jim's
+                                  signed approval of exactly `yes: TICKET install connector COMMIT ... Personal ...`, which this uses up
   install-connector --rollback    the file that the last install replaced
 
 A sandboxed Claude window may run this one file outside its sandbox. So it must be run from ~/.lifeos/bin, where such a window cannot change it,
@@ -14,6 +15,7 @@ import io
 import json
 import os
 import pwd
+import re
 import subprocess
 import sys
 import zipfile
@@ -88,7 +90,19 @@ def draft(name, body):
     return new
 
 
-def swap(body):
+def approve(ticket, commit):
+    """Jim's signed approval of this very commit, asked of the connector that is installed now; anything but its yes stops the install."""
+    try:
+        done = subprocess.run(["/usr/bin/python3", "-I", str(BIN / "v8_agents.py"), "spend", ticket, "install", "connector", commit, "Personal"],
+                              cwd="/", env=CLEAN, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        raise Refused("the approval could not be checked") from None
+    if done.returncode or done.stdout.strip() != "approved_once":
+        said = done.stdout.strip().splitlines()
+        raise Refused("no signed approval of Jim's for this install" + (f": {said[0][:200]}" if said and said[0].startswith("refused ") else ""))
+
+
+def swap(body, approved=lambda: None):
     """Install this file and keep the one before it. It is tried under another name first: a hook may start the live one at any moment."""
     live = BIN / "v8_agents.py"
     now = live.read_bytes()
@@ -98,6 +112,7 @@ def swap(body):
     try:
         if not works(new):
             raise Refused("the new file does not work; nothing changed")
+        approved()  # the last thing before the change: a file that does not work uses nothing up
         os.replace(draft("v8_agents.py.previous", now), BIN / "v8_agents.py.previous")
         os.replace(new, live)
     finally:
@@ -109,15 +124,17 @@ def main(argv):
     try:
         with open(BIN / ".install-connector.lock", "w") as turn:
             fcntl.flock(turn, fcntl.LOCK_EX)
+            approved = lambda: None  # the way back asks for nothing
             if argv == ["--rollback"]:
                 if not (BIN / "v8_agents.py.previous").exists():
                     raise Refused("there is no earlier file")
                 body, what, word = (BIN / "v8_agents.py.previous").read_bytes(), "the earlier file", "restored"
-            elif not argv:
+            elif len(argv) == 1 and re.fullmatch(r"[A-Z][A-Z0-9]{1,9}-[0-9]{1,6}", argv[0]):
                 (what, body), word = merged(), "installed"
+                approved = lambda: approve(argv[0], what)
             else:
-                raise Refused("usage: install-connector [--rollback]")
-            word = word if swap(body) else "unchanged"
+                raise Refused("usage: install-connector TICKET | --rollback")
+            word = word if swap(body, approved) else "unchanged"
     except (Refused, OSError, ValueError, KeyError) as error:
         print(f"refused: {error}")
         return 2

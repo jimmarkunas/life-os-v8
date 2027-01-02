@@ -3,13 +3,19 @@
   lock.py check <folder that runs> <new folder> [gateway|refresh]   # only says what `switch` would decide
   lock.py staged   # the newest staged release folder, when it waits for a run, or nothing; run.sh asks it inside UNIT until it answers nothing
   lock.py verdict <folder>   # PASS, FAIL or NONE: what VERDICTS says of exactly this folder; anyone may ask, it changes nothing
-  lock.py switch gateway|refresh <new folder>   # the whole step: decide, arm the way back, switch, restart, look at the health, undo when it is bad
+  lock.py switch gateway|refresh <new folder> [TICKET]   # the whole step: decide, arm the way back, switch, restart, look at the health, undo when it is bad
   lock.py confirm <new folder>                  # the last step of a gateway release: still healthy, Hermes too, so the armed way back is called off
   lock.py back gateway|refresh <folder that runs>   # to the folder before it, without asking for a run; the armed way back does this by itself
 
 It compares two folders, never commits. When no file of brain/, and no file that the brain uses, differs, nothing more is asked. Otherwise the
 last run of run.sh on the new folder must have passed within FRESH, and the history here must say so. For the refresh, which no run starts, the run
 of the gateway folder with the same brain counts; another changed file that its brain uses is refused. The folder that ran before is always let back.
+
+A gateway switch to a folder that allows more than the running one, or changes that in a way that cannot be compared (ACCESS, and any file with
+"credential" in its name), also needs Jim's signed approval of a ticket: `yes: TICKET release gateway COMMIT scope SHA256 Personal until ...`, its id
+on the ticket. The switch names that TICKET, and the lock asks the running release's own code (ASK, with the gateway's settings, as the gateway's
+user) whether that approval holds now: signed by him, not run out or taken back, of this ticket. It must name this very commit and the hash of the
+ticket's Done when list as it is now, and it is used once.
 
 HOME belongs to root alone: questions.json is the agreed private set, runs.jsonl every run ever started and how it ended (only added to), compare.jsonl
 the same for runs of the live folder, which nothing reads to decide, before-*.json
@@ -49,6 +55,17 @@ TURN = Path("/run/lock/lifeos-buzz-release.lock")  # the one that V7's release s
 GATEWAY, HERMES = "lifeos-buzz-mcp", ("hermes-eval-backend", "hermes-eval-buzz")
 UNIT = "lifeos-real-run.service"  # deploy/ of life-os-v8
 TRIES = 2  # runs on one folder within FRESH: a FAIL is tried once more, not forever
+SERVICE = Path("/etc/systemd/system/lifeos-buzz-mcp.service")
+ACCESS = ("lifeos/platform/mcp_access.json", "lifeos/platform/capability_catalog.json")  # who may do what, as gateway/release.py names them
+# run by the live release, never the new one: its gateway's own read of the ticket, with the check of the approval named on it
+ASK = """import json, os, sys
+from lifeos.buzz.mcp import credentials, from_env
+from lifeos.platform.jira import jira_ticket
+env, state = credentials(os.environ), {}
+jira_ticket.wire(env, state)
+state["relay"] = next(relay for relay in from_env(env)[0].values() if "buzz-production" in relay.keys)
+print(json.dumps(jira_ticket.run("jira_ticket", {"ticket": sys.argv[1], "done_when": "yes"}, state)))
+"""
 UNTIL = date(2027, 3, 31)  # Jim: "Yes real-data runs", Jan 1 2027 (LOS8-59); after this day the server starts none
 
 
@@ -269,7 +286,75 @@ def arm(new):
         refuse("the way back could not be armed, so nothing was switched")
 
 
-def switch(place, new):
+def adds(before, after, key=""):
+    """Whether `after` allows more than `before`, or changes it where that cannot be told: connector/releasing.py's `more`, as yes or no."""
+    if before == after or key == "revoked" and after is True:
+        return False
+    if key == "expires" and isinstance(before, str) and isinstance(after, str) and len(before) == len(after) and after < before:
+        return False
+    if isinstance(before, dict) and isinstance(after, dict):
+        return any(name not in before or name not in after or adds(before[name], after[name], name) for name in {*before, *after} - {"summary"})
+    if not (isinstance(before, list) and isinstance(after, list)):
+        return True
+
+    def named(row):
+        return str(row.get("id") or row.get("name") or [row.get(key) for key in ("principal", "tool", "action", "alias")]) if isinstance(row, dict) else str(row)
+    for row in (row for row in after if row not in before):
+        same = [one for one in before if named(one) == named(row)]
+        if len(same) != 1 or not isinstance(row, dict) or adds(same[0], row):
+            return True
+    return False
+
+
+def permissions(now, new):
+    """The files by which the new folder may allow more than the running one."""
+    was, will = files(now), files(new)
+    found = [name for name in sorted({*was, *will}) if "credential" in name.lower() and was.get(name) != will.get(name)]
+    for name in ACCESS:
+        if was.get(name) != will.get(name):
+            try:
+                more = adds(*(json.loads((Path(folder) / name).read_text()) for folder in (now, new)))
+            except (OSError, ValueError):
+                more = True
+            found += [name] if more else []
+    return found
+
+
+def ask_gateway(folder, ticket):
+    """The running release's answer about this ticket, got as the gateway itself gets it."""
+    units = [SERVICE, *sorted(Path(f"{SERVICE}.d").glob("*.conf"))]
+    given = [line for unit in units for line in roots(unit).read_text().splitlines() if re.match(r"(EnvironmentFile|Environment|LoadCredential(Encrypted)?)=", line)]
+    command = ["systemd-run", "--pipe", "--wait", "--collect", "--quiet", "-p", "User=buzz-mcp", "-p", "Group=buzz-mcp", *(w for line in given for w in ("-p", line)),
+               "-p", f"WorkingDirectory={folder}", "-E", f"PYTHONPATH={folder}", "-E", "PYTHONDONTWRITEBYTECODE=1", "-p", "ProtectSystem=strict",
+               "-p", "NoNewPrivileges=yes", "-p", "RuntimeMaxSec=60", "/usr/bin/python3", "-s", "-B", "-c", ASK, ticket]
+    return json.loads(subprocess.run(command, capture_output=True, timeout=90, check=True).stdout)
+
+
+def approved(found, now, new, ticket):
+    """Use up Jim's signed approval of releasing exactly this folder for exactly this ticket, or refuse."""
+    why = f"it changes who may do what ({', '.join(found)}), and"
+    if not re.fullmatch(r"[A-Z][A-Z0-9]+-\d+", ticket):
+        refuse(f"{why} no ticket with Jim's approval was named: switch gateway <folder> <TICKET>")
+    try:
+        answer = ask_gateway(now, ticket)
+        said, listed = answer["approval_verified"], answer["done_when"]
+        words = said.get("approval") if said["proven"] else None
+        if not words:
+            refuse(f"{why} {ticket} has no signed approval that holds ({said['reason'] or 'it names no release'})")
+        wrong = [name for name, value in (("action", "release"), ("target", "gateway"), ("revision", new.name), ("scope", listed["sha256"]),
+                                          ("workspace", "Personal")) if not value or words[name] != value]
+        ident = words["event"]
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        refuse(f"{why} the gateway could not be asked about {ticket}")
+    if wrong:
+        refuse(f"{why} the approval on {ticket} is not of this: {', '.join(wrong)} differ")
+    used = roots(HOME) / "spent.jsonl"
+    if used.exists() and ident in used.read_text():
+        refuse(f"{why} that approval was already used")
+    add({"event": ident, "ticket": ticket, "folder": new.name, "at": now_utc().isoformat()}, used)
+
+
+def switch(place, new, ticket=""):
     link = LINKS[place]
     with turn():
         now, new, before = link.resolve(strict=True), Path(new).resolve(strict=True), roots(HOME) / f"before-{place}.json"
@@ -281,6 +366,9 @@ def switch(place, new):
             roots(path)
         held = json.loads(roots(before).read_text()) if before.exists() else None
         why = "this folder ran before" if held == {"folder": str(new), "sha256": whole(files(new))} else decide(place, now, new)
+        if place == "gateway" and why != "this folder ran before" and (found := permissions(now, new)):
+            approved(found, now, new, ticket)  # one try for each approval
+            why += ", with Jim's signed approval"
         if place == "gateway":
             arm(new)
         keep(before, {"folder": str(now), "sha256": whole(files(now))})
@@ -529,7 +617,7 @@ if __name__ == "__main__":
         staged()
     elif job == "verdict" and len(rest) == 1:
         verdict(*rest)
-    elif job in JOBS and len(rest) == JOBS[job][1]:
+    elif job in JOBS and (len(rest) == JOBS[job][1] or job == "switch" and len(rest) == 3):
         for path in [HERE, *(HERE / name for name in PARTS), *HERE.parents]:
             roots(path)  # a lock that an agent can edit is none
         JOBS[job][0](*rest)

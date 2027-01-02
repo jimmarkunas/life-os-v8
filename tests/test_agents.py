@@ -1263,6 +1263,29 @@ class Connector(unittest.TestCase):
                 self.says_why(word)
                 self.assertEqual((len(self.tasks()), len(agents.due())), (3, waits))
 
+    def test_a_signed_approval_is_used_once_and_only_for_exactly_what_it_names(self):
+        words = {"action": "release", "target": "gateway", "revision": "a" * 40, "scope": "f" * 64, "workspace": "Personal", "event": "e" * 64}
+        self.built()  # puts the made-up Edge Gateway in place
+
+        def says(proof, scope="f" * 64):
+            self.jira["LOS8-9"] = {"status": "Agent Go", "approval_verified": proof, "done_when": {"count": 2, "sha256": scope}}
+
+        signed = {"proven": True, "reason": None, "approval": words}
+        says(signed)
+        wanted = ["LOS8-9", "release", "gateway", "a" * 40, "Personal"]
+        for at, other, name in ((1, "merge", "action"), (2, "refresh", "target"), (3, "a" * 39 + "b", "revision"), (3, "a" * 12, "revision"), (4, "TGP", "workspace")):
+            self.assertIn(name, agents.spend(*wanted[:at], other, *wanted[at + 1:]))
+        says(signed, "0" * 64)
+        self.assertIn("scope", agents.spend(*wanted))
+        for proof, why in (({"proven": True, "reason": None}, "only starts the work"), ({"proven": False, "reason": "no_key_set"}, "no approval key")):
+            says(proof)
+            self.assertIn(why, agents.spend(*wanted))
+        says(signed)
+        self.assertEqual(agents.spend(*wanted), "")  # none of the refusals above used it up
+        self.assertIn("already used", agents.spend(*wanted))
+        (agents.STATE / "released.json").write_text("{")
+        self.assertIn("could not be read", agents.spend(*wanted))
+
     def test_what_runs_is_read_from_the_installed_file_and_the_health_answer(self):
         home, revision, other = agents.STATE / "home", "b" * 40, "c" * 40
         (home / ".lifeos" / "bin").mkdir(parents=True)

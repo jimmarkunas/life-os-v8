@@ -47,9 +47,9 @@ def asked_edge(operation, asked):
         return {}, "the Edge Gateway did not answer"
 
 
-def ticket_now(key):
+def ticket_now(key, **asked):
     """Jira's own record of one ticket, read now. -> the record and "", or {} and why it does not count."""
-    seen, why = edge("jira_ticket", ticket=key)
+    seen, why = edge("jira_ticket", ticket=key, **asked)
     if why:
         return {}, f"{key} could not be read in Jira ({why})"
     source = seen.get("provenance") or {}

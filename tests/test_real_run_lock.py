@@ -91,6 +91,55 @@ class Lock(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, why):
             call(*args, **more)
 
+    def test_a_release_that_allows_more_needs_jims_approval_of_this_ticket_its_scope_and_that_folder_once(self):
+        path, row = "lifeos/platform/mcp_access.json", {"principal": "a", "tool": "read"}
+        (self.old / path).write_text(json.dumps({"grants": [row]}))
+        self.switch(self.release("gateway", "fewer", **{path: json.dumps({"grants": []})}))  # less asks for nothing
+        new = self.release("gateway", "c" * 40, **{path: json.dumps({"grants": [row, {"principal": "b", "tool": "write"}]})})
+        self.refused("no ticket", self.switch, new)
+        words = {"action": "release", "target": "gateway", "revision": "c" * 40, "scope": "d" * 64, "workspace": "Personal", "event": "e1"}
+        answers, asked = {}, []
+
+        def gateway(folder, ticket):
+            asked.append((folder.name, ticket))
+            said, scope = answers.get(ticket, ({"proven": False, "reason": "other_ticket"}, "d" * 64))
+            return {"approval_verified": said, "done_when": {"count": 1, "sha256": scope}}
+
+        def holds(ticket="LOS8-14", scope="d" * 64, **changed):
+            answers[ticket] = ({"proven": True, "reason": None, "approval": words | changed}, scope)
+
+        def switch(ticket):
+            with contextlib.redirect_stdout(io.StringIO()):
+                lock.switch("gateway", new, ticket)
+
+        with mock.patch.object(lock, "ask_gateway", gateway):
+            self.refused("other_ticket", switch, "OTHER-999")  # an approval that is not this ticket's
+            for changed, why in (({"scope": "f" * 64}, "scope"), ({"revision": "c" * 39 + "d"}, "revision"), ({"action": "run"}, "action")):
+                holds(**changed)
+                self.refused(why, switch, "LOS8-14")
+            holds(scope="f" * 64)  # the ticket asks for something else since he approved it
+            self.refused("scope", switch, "LOS8-14")
+            answers["LOS8-14"] = ({"proven": True, "reason": None}, "d" * 64)  # `yes: TICKET` alone
+            self.refused("no signed approval", switch, "LOS8-14")
+            holds()
+            switch("LOS8-14")
+            self.assertEqual((self.links["gateway"].resolve(), asked[-1]), (new, ("fewer", "LOS8-14")))  # the live release was asked, not the new one
+            self.links["gateway"].unlink()
+            self.links["gateway"].symlink_to("releases/fewer")
+            (self.home / "before-gateway.json").unlink()
+            self.refused("already used", switch, "LOS8-14")
+
+    def test_the_gateway_is_asked_with_its_own_settings_and_as_its_user(self):
+        unit = self.top / "lifeos-buzz-mcp.service"
+        unit.write_text("[Service]\nUser=other\nEnvironmentFile=/e\nLoadCredentialEncrypted=a:/a.cred\nExecStart=/x\n")
+        with mock.patch.object(lock, "SERVICE", unit), mock.patch.object(lock.subprocess, "run", return_value=mock.Mock(stdout=b'{"a": 1}')) as run:
+            self.assertEqual(lock.ask_gateway(self.old, "LOS8-14"), {"a": 1})
+        command = run.call_args[0][0]
+        self.assertEqual(command[-2:], [lock.ASK, "LOS8-14"])
+        self.assertTrue({"User=buzz-mcp", "EnvironmentFile=/e", "LoadCredentialEncrypted=a:/a.cred", f"PYTHONPATH={self.old}"} <= set(command))
+        self.assertFalse({"User=other", "ExecStart=/x"} & set(command))
+        compile(lock.ASK, "ASK", "exec")
+
     def test_only_a_change_of_what_the_brain_uses_needs_a_run(self):
         self.switch(self.release("gateway", "mail", **{"lifeos/buzz/mail.py": "C = 2"}))
         for name, path in (("brain", "vendor/brain/text.py"), ("package", "lifeos/__init__.py"), ("reader", "lifeos/platform/reader.py")):

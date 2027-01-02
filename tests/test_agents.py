@@ -62,6 +62,26 @@ class Connector(unittest.TestCase):
         self.assertNotIn("s3cret", edge.call_args[1]["text"])
         self.assertIsNone(self.event("Stop", "C", "claude", last_assistant_message="the install was refused"))  # no "continue"
 
+    def test_a_gateway_or_sandbox_refusal_and_a_waiting_question_show_in_the_reply(self):
+        self.event("SessionStart", "C", "claude")
+        self.send("task-1", name="vsc-cc1")
+        agents.take("task-1", "C")
+        said = lambda: agents.reply("task-1")[0]
+        self.event("PostToolUseFailure", "C", "claude", tool_name="Bash", error="exit 1: test_access_denied failed")
+        self.assertTrue(said().startswith("taken "), said())
+        self.event("PermissionRequest", "C", "claude", tool_name="Bash", tool_input={"command": "x s3cret"})
+        self.assertIn("\nYOUR STEP: a shell command waits for Jim's answer.", said())
+        self.event("PostToolUse", "C", "claude", tool_name="Bash", tool_response="done")
+        self.assertTrue(said().startswith("taken "), said())
+        self.event("PostToolUseFailure", "C", "claude", tool_name="mcp__lifeos-buzz__buzz_read", error='{"error": "access_denied", "detail": "s3cret"}')
+        self.assertIn("\nBLOCKED: the Edge Gateway refused a connector call (access_denied).", said())
+        self.event("PostToolUseFailure", "C", "claude", tool_name="Write", error="EPERM: Operation not permitted, open '/s3cret'")
+        self.assertIn("\nBLOCKED: the sandbox or the system refused a file change.", said())
+        self.event("PostToolUseFailure", "C", "claude", tool_name="mcp__x__send", error="approval_required")
+        self.assertIn("\nYOUR STEP: a provider refused a connector call (approval_required).", said())
+        records = [path.read_text() for path in (agents.STATE / "blocked").glob("*.json")]
+        self.assertEqual((len(records), "s3cret" in said() + "".join(records), list(agents.unsent())), (4, False, []))  # none told at once
+
     def test_a_stop_sends_a_task_on_twice_in_its_life_and_then_reports_it(self):
         self.event("SessionStart")
         self.send("task-1")

@@ -1,4 +1,4 @@
-"""A call that was refused, or a task that cannot go on: kept the moment it happens, and told to Buzz once. Fixed words only, never the call,
+"""A call that was refused or waits for an answer, or a task that cannot go on: kept the moment it happens, and told to Buzz once. Fixed words only, never the call,
 its arguments or what a provider said."""
 
 import hashlib
@@ -12,27 +12,51 @@ CALL = re.compile(r"[A-Za-z0-9_-]{1,80}")
 KINDS = {"Bash": "shell command", "Edit": "file change", "Write": "file change", "NotebookEdit": "file change", "Read": "file read",
          "WebFetch": "web request", "WebSearch": "web request", "Agent": "agent start"}
 GIVE_UP = 86400  # seconds a message that Buzz refuses is tried
+# A failed call counts as a refusal only by these words, and only the word found is kept. The first group needs Jim himself.
+JIM = "approval_required|delete_needs_approval|bulk_needs_approval|not_consented|consent_revoked"
+CODE = re.compile(r"(?<![a-z_])(" + JIM + r"|(?:[a-z]+_){0,3}(?:denied|not_granted|not_allowed|not_authorized)|unauthorized|forbidden|write_disabled|"
+                  r"operation_disabled|insufficient_scope|permission denied)(?![a-z_])", re.IGNORECASE)
+GATEWAY = re.compile(r"mcp__(?:claude_ai_)?(?:lifeos|LIFE_OS|concord)")
+SANDBOX = re.compile(r"<sandbox_violations>|Operation not permitted|[Pp]ermission denied")
+HTTP = re.compile(r"\bHTTP (40[13])\b")  # all a shell command's output says of a provider: its own text may name anything, a test "x_denied" too
+
+
+def kind_of(tool):
+    return KINDS.get(tool) or ("connector call" if tool.startswith("mcp__") else "tool call")
 
 
 def refusal(tool, said):
     """-> the fixed reason of a refused call, from the tool's name and the rule's label alone."""
-    kind = KINDS.get(tool) or ("connector call" if tool.startswith("mcp__") else "tool call")
+    kind = kind_of(tool)
     label = LABEL.match(str(said or "").strip())
     return f"auto mode refused a {kind}" + (f" {label[0]}" if label else "")
 
 
+def failure(tool, error):
+    """-> (state, fixed reason) when a failed call was refused by the gateway, a provider or the sandbox, else None: an ordinary error is not one."""
+    text, kind = str(error or ""), kind_of(tool)
+    if tool in ("Bash", "Edit", "Write", "NotebookEdit") and SANDBOX.search(text):
+        return "BLOCKED", f"the sandbox or the system refused a {kind}"
+    found = HTTP.search(text) if tool == "Bash" else CODE.search(text) if tool.startswith("mcp__") else None
+    if not found:
+        return None
+    who = "the Edge Gateway" if GATEWAY.match(tool) else "a provider"
+    word = f"HTTP {found[1]}" if tool == "Bash" else found[1].lower()
+    return ("YOUR STEP" if re.fullmatch(JIM, word) else "BLOCKED"), f"{who} refused a {kind} ({word})"
+
+
 def block_line(record):
-    return f"BLOCKED: {record['reason']}. Recovery: {record['recovery']}."
+    return f"{record['state']}: {record['reason']}. Recovery: {record['recovery']}."
 
 
-def note_block(session, actor, task, reason, recovery, call="", wait=0):
+def note_block(session, actor, task, reason, recovery, call="", wait=0, state="BLOCKED", asks=""):
     """One record for this chat, task and reason; the same again only counts up, so Jim hears it once. The caller holds the lock."""
     key = hashlib.sha256(f"{session} {task.get('task', '')} {reason}".encode()).hexdigest()[:24]
     path, now = store.STATE / "blocked" / f"{key}.json", time.time()
     had = store.read(path)
     again = {} if had.get("over") else had  # solved and refused anew is news
     record = {"id": key, "session": session, "actor": actor, "task": task.get("task", ""), "ticket": task.get("ticket", ""),
-              "stage": (task.get("flow") or {}).get("stage", ""), "reason": reason, "recovery": recovery,
+              "stage": (task.get("flow") or {}).get("stage", ""), "state": state, "reason": reason, "recovery": recovery, "asks": asks,
               "call": call if CALL.fullmatch(call) else "", "first": again.get("first", now), "at": now, "count": again.get("count", 0) + 1,
               "due": again.get("due", now + wait), "posted": again.get("posted", False), "over": False}
     store.write(path, record)
@@ -44,6 +68,14 @@ def resolved(session):
     for path in (store.STATE / "blocked").glob("*.json"):
         record = store.read(path)
         if record.get("session") == session and not record.get("over"):
+            store.write(path, dict(record, over=True))
+
+
+def answered(session, tool=None):
+    """The chat's question was answered, or its turn ended: nothing asks for Jim any more. The caller holds the lock."""
+    for path in (store.STATE / "blocked").glob("*.json"):
+        record = store.read(path)
+        if record.get("session") == session and record.get("asks") and tool in (None, record["asks"]) and not record.get("over"):
             store.write(path, dict(record, over=True))
 
 

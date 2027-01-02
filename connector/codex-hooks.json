@@ -1,0 +1,26 @@
+{
+  "hooks": {
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ ! -f \"$HOME/.lifeos/bin/v8_agents.py\" ] || /usr/bin/python3 -I \"$HOME/.lifeos/bin/v8_agents.py\" hook codex",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ ! -f \"$HOME/.lifeos/bin/v8_agents.py\" ] || /usr/bin/python3 -I \"$HOME/.lifeos/bin/v8_agents.py\" hook codex",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

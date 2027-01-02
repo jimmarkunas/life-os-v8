@@ -15,7 +15,8 @@
 
 A task goes sent -> taken -> answered, and only the chat moves it: it takes the task itself, and it answers by ending its message
 with [done TASK]. An unmarked turn keeps its last words and can be continued; an idle task is stopped after 45 minutes, and any
-taken task after 2 days.
+taken task after 2 days. A Stop sends the chat on at most once a prompt and twice in the task's life, and never after a refused call; what cannot
+go on, and every call Claude Code's auto mode refused (its PermissionDenied hook), is kept in fixed words and told to Buzz once (blocked.py).
 A text with the line "Reply to: VSC-CC1" gets its answer handed to that chat, which wakes up with it. Only documented features are used: hooks (both), asyncRewake (Claude), `codex queue` (Codex) and `orca agent send` (Orca).
 Names (Jim, Dec 24 2026). A VS Code window has one Claude and one Codex, and both have that window's number: VSC-CC2 and VSC-CX2 are the second window.
 Orca has as many as the work needs: ORCA-CC1, ORCA-CC2, ORCA-CX1 ... The Claude Mac app has two: APP-CC1 and APP-CC2. A closed chat's number is used again,
@@ -40,7 +41,7 @@ import subprocess
 import sys
 import time
 
-from connector import awake, delivery, naming, store, work
+from connector import awake, blocked, delivery, naming, store, work
 
 CONTRACT = "1"  # the version of what the Edge Gateway and this file say to each other; the Edge Gateway's half is CONTRACT in life-os-v7 lifeos/platform/agent_start.py
 START_BY = 20  # seconds the gateway has for its answer, less a margin
@@ -187,7 +188,8 @@ def _main(argv):
         except Exception as error:  # the chat matters more than its name
             print(f"v8 connector: {type(error).__name__}", file=sys.stderr)
             return 0
-        if argv[0] == "hook" and event.get("hook_event_name") in ("Stop", "SessionStart") and delivery.due():  # a task ended, or a chat came free
+        what = event.get("hook_event_name")
+        if argv[0] == "hook" and (what == "PermissionDenied" or what in ("Stop", "SessionStart") and (delivery.due() or any(blocked.unsent()))):  # something to do now
             try:  # a program of its own that ends by itself: a hook has 10 seconds
                 subprocess.Popen([sys.executable, "-I", os.path.abspath(sys.argv[0]), "advance"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL, start_new_session=True)
@@ -209,6 +211,7 @@ def _main(argv):
         print("\n".join(rows().values()))
         return 0
     if argv == ["advance"]:
+        blocked.post(delivery.ROOM, delivery.READER)  # first: a refusal does not wait for the delivery line
         delivery.advance()
         return 0
     if argv == ["gateway"]:

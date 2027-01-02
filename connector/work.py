@@ -10,7 +10,7 @@ import time
 from contextlib import nullcontext
 from pathlib import Path
 
-from connector import naming, store
+from connector import blocked, naming, store
 
 WAKE_BY = 600  # seconds a Claude chat has to begin a task it took
 ORCA = "/usr/local/bin/orca"
@@ -24,6 +24,8 @@ TAKE_BY = 3600  # seconds a chat has to take a task; later it is refused, so a c
 TWICE = 3  # seconds in which a second hook for the same prompt is the same delivery
 DONE_BY = 24 * 3600  # seconds a taken task holds its chat
 IDLE = 45 * 60  # under naming.ACTIVE, so a chat still in its turn is not idle
+CONTINUES = 2  # times in a task's whole life that a Stop sends its chat on, whatever restarts in between
+AGAIN = 300  # seconds an unfinished task may rest before Buzz hears it: a new prompt in that chat takes the report back
 BUILT = re.compile(r"\[built ([0-9]+) ([0-9a-f]{12})[0-9a-f]*\]")
 
 
@@ -354,10 +356,12 @@ def reply(task):
         return "refused no_such_task", 8
     if found["state"] == "answered":
         return f"answered {found['name']} {task}\n{found['answer']}{trail(found)}", 0
+    if found["state"] == "taken" and found.get("denied") and is_open(found):  # not "working": the Edge Gateway reads this as no reply yet
+        return f"blocked {found['name']} {task}\n{found['denied']}", 0
     if found["state"] == "stopped":
         stamp = store.stamp(found.get("stopped_at") or found.get("last_turn_at") or found.get("taken") or found.get("sent") or time.time())
         why = "2 days" if found.get("stopped_at", 0) - found.get("taken", 0) >= store.TAKEN_MAX else "45 idle minutes"
-        return f"stopped {found['name']} {task} at={stamp}\nTask stopped after {why}. Last words:\n{found.get('last_words') or '(none)'}", 0
+        return f"stopped {found['name']} {task} at={stamp}\nTask stopped after {why}. Last words:\n{found.get('last_words') or '(none)'}" + (f"\n{found['denied']}" if found.get("denied") else ""), 0
     if found["state"] == "taken" and found.get("last_words") is not None and is_open(found):
         state = "working" if naming.turning(naming.chat_of(found.get("session", ""))) else "ended"
         stamp = store.stamp(found.get("last_turn_at") or time.time())
@@ -396,10 +400,33 @@ def misplaced_mark(said, task):
     return len(lines) - 1, task, "\n".join([*lines[:-1], found[1]]) + "\n\n(Its closing mark was not on a line of its own; the task was ended all the same.)"
 
 
+def denied(session, event):
+    """Claude Code's PermissionDenied: its auto mode check refused a call. Never answered with a retry."""
+    with store.locked():
+        chat = naming.chat_of(session)
+        if not chat.get("name"):
+            return
+        path, task = next(((path, task) for path in store.task_files() for task in [store.read(path)]
+                           if task.get("session") == session and task.get("state") == "taken"), (None, {}))
+        name = chat["name"].upper()
+        record = blocked.note_block(session, chat["name"], task, blocked.refusal(str(event.get("tool_name") or ""), event.get("reason")),
+                              f"Jim allows that call in {name}, or the agent goes on by another allowed way; the same call is not tried again",
+                              str(event.get("tool_use_id") or ""))
+        if path:
+            store.write(path, dict(task, denied=blocked.block_line(record)))
+
+
 def hook(kind, event, me):
     """One lifecycle event from the chat itself. -> what to print, usually nothing."""
     session, what = str(event.get("session_id") or ""), event.get("hook_event_name")
-    if not session or event.get("agent_id"):  # a subagent is not a chat of its own
+    if not session:
+        return None
+    if re.fullmatch(r"[A-Za-z]{1,40}", str(what)):  # the proof that a configured hook really fires (AD-40)
+        store.write(store.STATE / "fired" / f"{kind}-{what}.json", {"at": time.time(), "session": session})
+    if what == "PermissionDenied":  # also a subagent's: its refusal is its chat's
+        denied(session, event)
+        return None
+    if event.get("agent_id"):  # a subagent is not a chat of its own
         return None
     desktop = kind == "claude" and os.environ.get("CLAUDE_CODE_ENTRYPOINT") == "claude-desktop"
     app = desktop and not os.environ.get("ORCA_AGENT_SESSION_ID")
@@ -416,11 +443,12 @@ def hook(kind, event, me):
                                              log=str(event.get("transcript_path") or chat.get("log", ""))))
         if what == "UserPromptSubmit":
             with store.locked():
+                blocked.resolved(session)
                 for path in store.task_files():
                     task = store.read(path)
                     if task.get("session") == session and task.get("state") == "taken":
                         store.write(path, dict(task, asked_continue=False, last_turn_at=time.time(),
-                                         prompted_by_task=False))
+                                         prompted_by_task=False, denied=""))
     first = app and what == "UserPromptSubmit" and not naming.named(session)
     for _ in range(20 if first else 0):  # the app may still be writing who started this chat
         if by is not None:
@@ -489,16 +517,22 @@ def hook(kind, event, me):
                 new = dict(task, turns=task.get("turns", 0) + 1, last_words=turn_words,
                            last_turn_at=time.time(), prompted_by_task=False)
                 if ended:
-                    new.update(state="answered", answer=ended[2][:store.TEXT_MAX], last_words=None, flow_due=task["ticket"].startswith(store.DELIVERED) and bool(task.get("flow") or marked(BUILT, ended[2])))
-                elif (not task.get("asked_continue") and task.get("prompted_by_task")
+                    blocked.resolved(session)
+                    new.update(state="answered", answer=ended[2][:store.TEXT_MAX], last_words=None, denied="", flow_due=task["ticket"].startswith(store.DELIVERED) and bool(task.get("flow") or marked(BUILT, ended[2])))
+                elif (not task.get("denied") and (task.get("prompted_by_task") or task.get("asked_continue"))  # never after a refusal
                       and not background_running(naming.chat_of(session), me) and not (app and naming.starter(session) in (None, ""))):
-                    new["asked_continue"] = True
-                    block.append(task["task"])
+                    if task.get("prompted_by_task") and not task.get("asked_continue") and task.get("continues", 0) < CONTINUES:
+                        new.update(asked_continue=True, continues=task.get("continues", 0) + 1)
+                        block.append(task["task"])
+                    elif (chat := naming.chat_of(session)) and time.time() - task.get("last_turn_at", 0) >= TWICE:  # not the same Stop's second hook
+                        blocked.note_block(session, chat["name"], task, "the chat ended its turn again without finishing the task",
+                                     f"send {chat['name'].upper()} the task's next step, or give the task to another chat", wait=AGAIN)
                 store.write(path, new)
                 if task.get("reply_to"):
                     notice = (f"{task['name'].upper()} answered your task {task['task']}:\n\n{new['answer']}" if ended else
                               f"{task['name'].upper()} ended its turn on your task {task['task']} without finishing it. "
-                              f"If it finishes later, you get the answer. Its last words:\n\n{turn_words or '(none)'}")
+                              f"If it finishes later, you get the answer. Its last words:\n\n{turn_words or '(none)'}"
+                              + (f"\n\n{new['denied']}" if new.get("denied") else ""))
                     notices.append((new, notice))
             if block and (chat := naming.chat_of(session)):
                 store.write(naming.record_of(chat), dict(chat, turn=True, last_turn_at=time.time()))

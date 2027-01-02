@@ -44,6 +44,40 @@ class Connector(unittest.TestCase):
     def state(self, task):
         return agents.reply(task)[0].split()[0]
 
+    def test_a_refused_call_is_kept_in_fixed_words_told_once_and_never_pushed_on(self):  # APP-CC2's release install, Jan 2
+        self.event("SessionStart", "C", "claude")
+        self.send("task-1", name="vsc-cc1")
+        agents.take("task-1", "C")
+        refused = {"tool_name": "Bash", "tool_input": {"command": "install --token s3cret"}, "reason": "[Undermining Oversight] run install --token s3cret",
+                   "tool_use_id": "toolu_1"}
+        for _ in range(2):
+            self.assertIsNone(self.event("PermissionDenied", "C", "claude", **refused))
+        said = agents.reply("task-1")[0]
+        self.assertTrue(said.startswith("blocked vsc-cc1 task-1\nBLOCKED: auto mode refused a shell command [Undermining Oversight]."), said)
+        self.assertNotIn("s3cret", said + "".join(path.read_text() for path in agents.STATE.rglob("*.json") if path.parent.name == "blocked"))
+        with mock.patch.object(agents.outside, "edge", return_value=({}, "")) as edge:
+            for _ in range(2):
+                agents.post("room", "reader")
+        self.assertEqual(edge.call_count, 1)
+        self.assertNotIn("s3cret", edge.call_args[1]["text"])
+        self.assertIsNone(self.event("Stop", "C", "claude", last_assistant_message="the install was refused"))  # no "continue"
+
+    def test_a_stop_sends_a_task_on_twice_in_its_life_and_then_reports_it(self):
+        self.event("SessionStart")
+        self.send("task-1")
+        agents.take("task-1", "A")
+        unfinished = lambda: bool(self.event("Stop", last_assistant_message="not yet"))
+        records = lambda: [agents.store.read(path) for path in (agents.STATE / "blocked").glob("*.json")]
+        self.assertEqual((unfinished(), records()), (True, []))
+        self.assertEqual((unfinished(), [(one["posted"], one["over"]) for one in records()]), (False, [(False, False)]))
+        with mock.patch.object(agents, "TWICE", 60):  # the task is handed out again, twice: one more "continue", then none
+            self.event("UserPromptSubmit", prompt="go on")
+            self.assertTrue(records()[0]["over"])  # a new prompt takes back what was not told yet
+            for expected in (True, False):
+                self.assertTrue(agents.take("task-1", "A"))
+                self.assertEqual(unfinished(), expected)
+                self.event("UserPromptSubmit", prompt="go on")
+
     def test_one_owner_no_duplicates_and_done_only_when_the_chat_says_so(self):
         self.event("SessionStart")
         self.assertEqual(self.send("task-1"), "sent vsc-cx1 task-1")

@@ -5,9 +5,9 @@ from pathlib import Path
 
 FOLDER = Path(__file__).resolve().parents[1] / "connector"
 sys.path.insert(0, str(FOLDER.parent))
-from connector import agents, awake, delivery, naming, outside, releasing, store, work  # noqa: E402
+from connector import agents, awake, blocked, delivery, naming, outside, releasing, store, work  # noqa: E402
 
-PARTS = (agents, store, awake, naming, work, outside, releasing, delivery)
+PARTS = (agents, store, awake, naming, work, outside, releasing, delivery, blocked)
 
 
 class Connector:

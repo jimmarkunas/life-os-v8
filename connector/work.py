@@ -513,6 +513,10 @@ def guard_file_edit(kind, session, event):
                     name = "another chat"
                 task = str(old.get("task") or "")
                 suffix = f" (task {task})" if store.TASK.fullmatch(task) else ""
+                try:  # Codex has no event for a refused call, so the refusal is recorded here, under a name no native event has
+                    store.write(store.STATE / "fired" / f"{kind}-EditRefused.json", {"at": time.time(), "session": session})
+                except Exception:  # noqa: BLE001
+                    pass  # a receipt that cannot be written never turns the refusal into an allow
                 return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                                "permissionDecisionReason": f"File is claimed by {name.upper()}{suffix}."}}
             _, task = taken_by(session)

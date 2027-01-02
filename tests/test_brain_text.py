@@ -1255,6 +1255,14 @@ class Text(unittest.TestCase):
         gone = row("near", 0.5, basis="superseded")
         self.assertIn(gone, text._turns([row("near", 0.71), gone], rest, 4))  # a replaced version is still told
 
+    def test_a_listed_section_near_in_meaning_is_not_cut_as_far_for_the_place_the_words_gave_it(self):
+        row = lambda ref, score: {"_id": ref, "ref": ref, "source": "notion", "score": score, "text": ref, "more": False}
+        meaning = [row("answer", 0.95), row("second", 0.89), row("kite", 0.6), row("reel", 0.59)]
+        own = text._fuse([dict(p) for p in meaning], [dict(p) for p in meaning[2:]], 24)  # the words give the two far ones
+        got = text._turns(own, [row(f"page{n}", 0.88 - n / 1000) for n in range(10)], 8)
+        self.assertTrue({"answer", "second"} <= {p["ref"] for p in got[:8]}, [p["ref"] for p in got[:8]])
+        self.assertFalse([p for p in got if "_meant" in p])
+
     def test_old_values_take_no_place_and_a_record_keeps_its_own(self):
         row = lambda ref, score, source="jira", **more: {"ref": ref, "source": source, "score": score, **more}
         own = [row("a", 0.9, basis="superseded"), row("a", 0.8), row("b", 0.4)]

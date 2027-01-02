@@ -1,5 +1,6 @@
 """Tasks: give one to a chat, take it, answer it, and the hooks by which the chats themselves move it."""
 
+import hashlib
 import json
 import os
 import re
@@ -409,6 +410,145 @@ def taken_by(session):
                  if task.get("session") == session and task.get("state") == "taken"), (None, {}))
 
 
+def file_claim_path(path):
+    """The existing connector state file for one resolved absolute file path."""
+    key = hashlib.sha256(path.encode()).hexdigest()
+    return store.STATE / "file-claims" / f"{key}.json"
+
+
+def in_git_worktree(path):
+    """Whether a resolved target is below a normal or linked Git worktree root."""
+    try:
+        resolved = Path(path).resolve(strict=False)
+        return resolved.is_absolute() and any(
+            (parent / ".git").is_dir() or (parent / ".git").is_file() for parent in resolved.parents
+        )
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def edit_path(event):
+    """The absolute target of a Claude file-edit tool, or empty for any other or malformed call."""
+    tool, asked = str(event.get("tool_name") or ""), event.get("tool_input")
+    if not isinstance(asked, dict):
+        return ""
+    field = "notebook_path" if tool == "NotebookEdit" else "file_path" if tool in ("Edit", "Write") else ""
+    raw = asked.get(field) if field else None
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    try:
+        path = Path(raw).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return ""
+    return str(path) if path.is_absolute() else ""
+
+
+def codex_patch_paths(event):
+    """Resolved targets in Codex's v0.180.0 apply_patch command payload, including move destinations."""
+    asked = event.get("tool_input")
+    if not isinstance(asked, dict):
+        return []
+    patch, cwd = asked.get("command"), event.get("cwd")
+    if not isinstance(patch, str):
+        return []
+    lines = patch.splitlines()
+    if not lines or lines[0] != "*** Begin Patch" or lines[-1] != "*** End Patch":
+        return []
+    paths = []
+    try:
+        base = Path(cwd).expanduser() if isinstance(cwd, str) and cwd.strip() else None
+        for line in lines:
+            match = re.fullmatch(r"\*\*\* (?:Add|Update|Delete) File: (.+?)\s*", line)
+            if not match:
+                match = re.fullmatch(r"\*\*\* Move to: (.+?)\s*", line)
+            if not match:
+                continue
+            raw = match.group(1).strip()
+            if not raw or "\x00" in raw:
+                return []
+            path = Path(raw).expanduser()
+            if not path.is_absolute():
+                if base is None:
+                    return []
+                path = base / path
+            path = path.resolve(strict=False)
+            if not path.is_absolute():
+                return []
+            resolved = str(path)
+            if resolved not in paths:
+                paths.append(resolved)
+    except (OSError, RuntimeError, ValueError):
+        return []
+    return paths
+
+
+def file_claim_live(record):
+    """A task claim lives only while its task is taken and open; a chat claim only while that chat is live."""
+    session = str(record.get("session") or "")
+    if not session:
+        return False
+    task_id = str(record.get("task") or "")
+    if task_id:
+        task = store.read(task_path(task_id)) if store.TASK.fullmatch(task_id) else {}
+        return task.get("session") == session and task.get("state") == "taken" and is_open(task)
+    return naming.live(naming.chat_of(session))
+
+
+def guard_file_edit(kind, session, event):
+    """Claim Claude edit targets and Codex apply_patch paths, or refuse a live conflicting owner. Fail open on hook errors."""
+    tool = str(event.get("tool_name") or "")
+    paths = ([edit_path(event)] if kind == "claude" else codex_patch_paths(event) if kind == "codex" and tool == "apply_patch" else [])
+    paths = [path for path in paths if path and in_git_worktree(path)]
+    if not paths:
+        return None
+    try:
+        with store.locked():
+            existing = [(path, file_claim_path(path), store.read(file_claim_path(path))) for path in paths]
+            conflict = next((old for path, _, old in existing
+                             if old.get("path") == path and old.get("session") != session and file_claim_live(old)), None)
+            if conflict:
+                old = conflict
+                name = str(old.get("name") or "another chat")
+                if not store.NAME.fullmatch(name):
+                    name = "another chat"
+                task = str(old.get("task") or "")
+                suffix = f" (task {task})" if store.TASK.fullmatch(task) else ""
+                return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                               "permissionDecisionReason": f"File is claimed by {name.upper()}{suffix}."}}
+            _, task = taken_by(session)
+            chat = naming.chat_of(session)
+            name = task.get("name") or chat.get("name") or ""
+            record = {"session": session, "name": name, "task": task.get("task", ""), "claimed_at": time.time()}
+            try:
+                for path, target, _ in existing:
+                    store.write(target, {**record, "path": path})
+            except Exception:
+                for _, target, old in existing:
+                    try:
+                        if old:
+                            store.write(target, old)
+                        else:
+                            target.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                raise
+    except Exception:  # noqa: BLE001
+        return None  # unavailable claim state never blocks the edit
+    return None
+
+
+def release_file_claims(session, task="", chat_only=False):
+    """Release task claims at their closing mark or taskless claims when the chat turn stops. The caller holds the store lock."""
+    for path in (store.STATE / "file-claims").glob("*.json"):
+        record = store.read(path)
+        matches = not record.get("task") if chat_only else not task or record.get("task") == task
+        if record.get("session") == session and matches:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass  # claim cleanup is auxiliary; the task/chat lifecycle must continue
+
+
 def tool_event(session, what, event):
     """A call that was refused, failed, waits for Jim's answer or ran. Nothing here answers the chat, so no decision and no retry."""
     tool = str(event.get("tool_name") or "")
@@ -475,7 +615,7 @@ def hook(kind, event, me):
         except OSError:
             pass  # a receipt that cannot be written never stops the event itself
     if what == "PreToolUse":
-        return blocked.guard(session, event)
+        return blocked.guard(session, event) or guard_file_edit(kind, session, event)
     if what in ("PermissionDenied", "PermissionRequest", "PostToolUse", "PostToolUseFailure"):  # also a subagent's: its call is its chat's
         tool_event(session, what, event)
         return None
@@ -575,6 +715,7 @@ def hook(kind, event, me):
                            last_turn_at=time.time(), prompted_by_task=False, asking="")
                 if ended:
                     blocked.resolved(session)
+                    release_file_claims(session, task["task"])
                     new.update(state="answered", answer=ended[2][:store.TEXT_MAX], last_words=None, denied="", flow_due=task["ticket"].startswith(store.DELIVERED) and bool(task.get("flow") or marked(BUILT, ended[2])))
                 elif (not task.get("denied") and (task.get("prompted_by_task") or task.get("asked_continue"))  # never after a refusal
                       and not background_running(naming.chat_of(session), me) and not (app and naming.starter(session) in (None, ""))):
@@ -591,6 +732,8 @@ def hook(kind, event, me):
                               f"If it finishes later, you get the answer. Its last words:\n\n{turn_words or '(none)'}"
                               + (f"\n\n{new['denied']}" if new.get("denied") else ""))
                     notices.append((new, notice))
+            if not block:
+                release_file_claims(session, chat_only=True)
             if block and (chat := naming.chat_of(session)):
                 store.write(naming.record_of(chat), dict(chat, turn=True, last_turn_at=time.time()))
         for task, notice in notices:

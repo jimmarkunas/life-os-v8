@@ -28,6 +28,8 @@ class Connector(unittest.TestCase):
         self.addCleanup(env.stop)
         os.environ.pop("ORCA_AGENT_SESSION_ID", None)
         os.environ.pop("CLAUDE_CODE_ENTRYPOINT", None)
+        for root in (Path(folder.name) / "worktree-a", Path(folder.name) / "worktree-b"):
+            (root / ".git").mkdir(parents=True)
         for target, name, value in ((agents, "STATE", Path(folder.name)), (agents, "ORCA_FOLDERS", Path(folder.name) / "orca"), (agents, "APP_FILES", Path(folder.name) / "app"), (agents, "TWICE", 0), (agents.subprocess, "run", self.queue), (agents.subprocess, "Popen", mock.Mock()),
                                     (agents, "ps", lambda field, pid: self.table[field])):
             patch = mock.patch.object(target, name, value)
@@ -66,6 +68,158 @@ class Connector(unittest.TestCase):
         answer = agents.gateway("v1 reply vsc-cc1 task-1", "")[0]
         self.assertIn("\nreply_state=replied\n", answer)
         self.assertIn("The task is not finished.\nBLOCKED: auto mode refused a shell command", answer)
+
+    def test_an_edit_to_another_chats_claimed_file_is_refused_with_its_holder(self):
+        self.ready()
+        self.event("SessionStart", "D", "claude")
+        path = str(agents.STATE / "worktree-a" / "module.py")
+        self.assertIsNone(self.event("PreToolUse", "C", "claude", tool_name="Edit", tool_input={"file_path": path}))
+
+        refused = self.event("PreToolUse", "D", "claude", tool_name="Write", tool_input={"file_path": path})
+
+        self.assertEqual(refused["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("VSC-CC1", refused["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertIn("task-1", refused["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_a_chat_can_edit_its_own_claimed_file_again(self):
+        self.ready()
+        path = str(agents.STATE / "worktree-a" / "module.py")
+        self.assertIsNone(self.event("PreToolUse", "C", "claude", tool_name="Edit", tool_input={"file_path": path}))
+        self.assertIsNone(self.event("PreToolUse", "C", "claude", tool_name="Edit", tool_input={"file_path": path}))
+
+    def test_a_chat_can_edit_a_different_file(self):
+        self.ready()
+        self.event("SessionStart", "D", "claude")
+        first = str(agents.STATE / "worktree-a" / "module.py")
+        second = str(agents.STATE / "worktree-a" / "other.py")
+        self.assertIsNone(self.event("PreToolUse", "C", "claude", tool_name="Edit", tool_input={"file_path": first}))
+        self.assertIsNone(self.event("PreToolUse", "D", "claude", tool_name="Edit", tool_input={"file_path": second}))
+        other_worktree = str(agents.STATE / "worktree-b" / "module.py")
+        self.assertIsNone(self.event("PreToolUse", "D", "claude", tool_name="Edit", tool_input={"file_path": other_worktree}))
+        self.assertIsNone(self.event("PreToolUse", "D", "claude", tool_name="Bash", tool_input={"command": "edit"}))
+
+    def test_a_symlink_to_a_claimed_file_uses_the_real_path(self):
+        self.ready()
+        self.event("SessionStart", "D", "claude")
+        root = agents.STATE / "worktree-a"
+        root.mkdir(exist_ok=True)
+        real = root / "module.py"
+        alias = root / "alias.py"
+        alias.symlink_to(real)
+        self.assertIsNone(self.event("PreToolUse", "C", "claude", tool_name="Edit", tool_input={"file_path": str(real)}))
+
+        refused = self.event("PreToolUse", "D", "claude", tool_name="Edit", tool_input={"file_path": str(alias)})
+
+        self.assertEqual(refused["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_a_completed_task_releases_its_file_claim(self):
+        self.ready()
+        self.event("SessionStart", "D", "codex")
+        path = str(agents.STATE / "worktree-a" / "module.py")
+        self.assertIsNone(self.event("PreToolUse", "C", "claude", tool_name="Edit", tool_input={"file_path": path}))
+        self.event("Stop", "C", "claude", last_assistant_message="Complete.\n[done task-1]")
+
+        patch = "*** Begin Patch\n*** Delete File: module.py\n*** End Patch"
+        self.assertIsNone(self.event("PreToolUse", "D", "codex", cwd=str(Path(path).parent), tool_name="apply_patch", tool_input={"command": patch}))
+
+    def test_ending_a_chat_releases_its_chat_scoped_file_claim(self):
+        self.event("SessionStart", "C", "claude")
+        self.event("SessionStart", "D", "claude")
+        path = str(agents.STATE / "worktree-a" / "module.py")
+        self.assertIsNone(self.event("PreToolUse", "C", "claude", tool_name="Edit", tool_input={"file_path": path}))
+        self.event("SessionEnd", "C", "claude")
+
+        self.assertIsNone(self.event("PreToolUse", "D", "claude", tool_name="Edit", tool_input={"file_path": path}))
+
+    def test_a_taskless_file_claim_releases_when_its_chat_turn_stops(self):
+        self.app_chats()
+        path = str(agents.STATE / "worktree-a" / "module.py")
+        self.assertIsNone(self.event("PreToolUse", "one", "claude", tool_name="Edit", tool_input={"file_path": path}))
+        self.event("Stop", "one", "claude", last_assistant_message="Done editing.")
+
+        self.assertIsNone(self.event("PreToolUse", "two", "claude", tool_name="Edit", tool_input={"file_path": path}))
+
+    def test_file_claims_ignore_targets_outside_a_git_worktree(self):
+        self.event("SessionStart", "C", "claude")
+        self.event("SessionStart", "D", "claude")
+        path = str(agents.STATE / "shared" / "notes.txt")
+
+        self.assertIsNone(self.event("PreToolUse", "C", "claude", tool_name="Edit", tool_input={"file_path": path}))
+        self.assertIsNone(self.event("PreToolUse", "D", "claude", tool_name="Edit", tool_input={"file_path": path}))
+        self.assertFalse((agents.STATE / "file-claims").exists())
+
+    def test_a_dead_chat_does_not_keep_its_file_claim(self):
+        self.event("SessionStart", "C", "claude")
+        self.event("SessionStart", "D", "claude")
+        path = str(agents.STATE / "worktree-a" / "module.py")
+        self.assertIsNone(self.event("PreToolUse", "C", "claude", tool_name="Edit", tool_input={"file_path": path}))
+
+        with mock.patch.object(agents.naming, "live", side_effect=lambda chat: bool(chat) and chat.get("session") != "C"):
+            self.assertIsNone(self.event("PreToolUse", "D", "claude", tool_name="Edit", tool_input={"file_path": path}))
+
+    def test_an_edit_hook_error_never_blocks_the_edit(self):
+        self.ready()
+        path = str(agents.STATE / "worktree-a" / "module.py")
+        with mock.patch.object(agents.store, "locked", side_effect=OSError("state unavailable")):
+            self.assertIsNone(self.event("PreToolUse", "C", "claude", tool_name="Edit", tool_input={"file_path": path}))
+
+    def test_codex_apply_patch_denies_when_any_target_is_claimed_and_claims_none(self):
+        self.ready()
+        self.event("SessionStart", "D", "codex")
+        self.event("SessionStart", "E", "claude")
+        root = agents.STATE / "worktree-a"
+        held = root / "moved.py"
+        free = root / "free.py"
+        new = root / "new.py"
+        self.assertIsNone(self.event("PreToolUse", "C", "claude", tool_name="Edit", tool_input={"file_path": str(held)}))
+        patch = ("*** Begin Patch\n*** Update File: free.py\n*** Move to: moved.py\n@@\n-old\n+new\n"
+                 "*** Add File: new.py\n+created\n*** End Patch")
+
+        # Codex 0.180.0 ApplyPatchHandler emits tool_name=apply_patch and tool_input.command=args.patch.
+        refused = self.event("PreToolUse", "D", "codex", cwd=str(root), tool_name="apply_patch", tool_input={"command": patch})
+
+        self.assertEqual(refused["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("VSC-CC1", refused["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertIn("task-1", refused["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertIsNone(self.event("PreToolUse", "E", "claude", tool_name="Edit", tool_input={"file_path": str(free)}))
+        self.assertIsNone(self.event("PreToolUse", "E", "claude", tool_name="Edit", tool_input={"file_path": str(new)}))
+
+    def test_codex_claim_is_shared_with_claude_and_same_chat_can_edit_again(self):
+        self.ready()
+        self.event("SessionStart", "D", "codex")
+        root = agents.STATE / "worktree-a"
+        path = root / "module.py"
+        patch = "*** Begin Patch\n*** Update File: module.py\n@@\n-before\n+after\n*** End Patch"
+
+        self.assertIsNone(self.event("PreToolUse", "D", "codex", cwd=str(root), tool_name="apply_patch", tool_input={"command": patch}))
+        self.assertIsNone(self.event("PreToolUse", "D", "codex", cwd=str(root), tool_name="apply_patch", tool_input={"command": patch}))
+        other_patch = "*** Begin Patch\n*** Add File: other.py\n+other\n*** End Patch"
+        self.assertIsNone(self.event("PreToolUse", "D", "codex", cwd=str(root), tool_name="apply_patch", tool_input={"command": other_patch}))
+
+        refused = self.event("PreToolUse", "C", "claude", tool_name="Edit", tool_input={"file_path": str(path)})
+
+        self.assertEqual(refused["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("VSC-CX1", refused["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_codex_apply_patch_is_refused_for_a_claude_claim_and_shell_writes_are_out_of_scope(self):
+        self.ready()
+        self.event("SessionStart", "D", "codex")
+        path = agents.STATE / "worktree-a" / "module.py"
+        self.assertIsNone(self.event("PreToolUse", "C", "claude", tool_name="Edit", tool_input={"file_path": str(path)}))
+        patch = "*** Begin Patch\n*** Delete File: module.py\n*** End Patch"
+
+        refused = self.event("PreToolUse", "D", "codex", cwd=str(path.parent), tool_name="apply_patch", tool_input={"command": patch})
+
+        self.assertEqual(refused["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIsNone(self.event("PreToolUse", "D", "codex", tool_name="Bash", tool_input={"command": f"echo x > {path}"}))
+
+    def test_codex_apply_patch_hook_error_does_not_block(self):
+        self.event("SessionStart", "D", "codex")
+        root = agents.STATE / "worktree-a"
+        patch = "*** Begin Patch\n*** Add File: module.py\n+created\n*** End Patch"
+
+        with mock.patch.object(agents.store, "locked", side_effect=OSError("state unavailable")):
+            self.assertIsNone(self.event("PreToolUse", "D", "codex", cwd=str(root), tool_name="apply_patch", tool_input={"command": patch}))
 
     def test_a_gateway_or_sandbox_refusal_and_a_waiting_question_show_in_the_reply(self):
         self.event("SessionStart", "C", "claude")

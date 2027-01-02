@@ -1187,9 +1187,13 @@ class Text(unittest.TestCase):
         meaning = [decoy(n, "Decoy.") for n in range(1, 9)] + [decoy(9, "Notes on stripes.") | {"ref": f"notion:{'d' * 32}", "_id": ("d" * 32, "Stripes")}]
         with mock.patch.object(text, "_v7", lambda *a: [dict(p) for p in meaning]):
             got = text.brain_search(self.host, "pat", ask, limit=3)["passages"]
-        self.assertEqual(got[0]["ref"], f"notion:{'d' * 32}")  # the meaning's ninth, the words' first
-        self.assertIn("Notes on stripes.", got[0]["text"])
-        self.assertIn("quartz zebra", got[0]["text"])  # and the passage of the section with the words, not only the meaning's
+        refs = {p["ref"] for p in got}
+        self.assertEqual(len(got), 3)
+        self.assertIn(f"notion:{1:032d}", refs)  # the best meaning answer keeps its seat
+        self.assertIn(f"notion:{'d' * 32}", refs)  # the words add their ninth meaning section
+        word_passage = next(p for p in got if p["ref"] == f"notion:{'d' * 32}")
+        self.assertIn("Notes on stripes.", word_passage["text"])
+        self.assertIn("quartz zebra", word_passage["text"])
         self.assertTrue(all("_id" not in p for p in got))
         found = text._v7_words(self.host, ask, {"Personal"}, 5, time.monotonic() + 5)
         self.assertEqual([(p["heading"], p["score"]) for p in found], [("Stripes", 1.0)])  # 3 of 3 words, not 1 of 3 of the first passage
@@ -1207,10 +1211,15 @@ class Text(unittest.TestCase):
         meaning = lambda: [p("a", 0.9, "a-meaning"), p("b", 0.8, "b"), p("c", 0.7, "c-meaning"), p("e", 0.6, "e")]
         words = lambda: [p("d", 1.0, "d"), p("c", 1.0, "c-words"), p("a", 0.5, "a-meaning")]
         got = text._fuse(meaning(), words(), 3)
-        self.assertEqual([x["ref"] for x in got], ["a", "c", "b"])  # both give a and c; b, meaning's second, is not pushed out by d, only the words'
+        self.assertEqual([x["ref"] for x in got], ["a", "c", "b"])
         self.assertEqual([x["score"] for x in got], [0.9, 0.8, 0.7])
         self.assertEqual([x["text"] for x in got], ["a-meaning", "c-meaning\n…\nc-words", "b"])
+        self.assertEqual([x["ref"] for x in text._turns([], got, 3)], ["a", "c", "b"])
         self.assertEqual([x["ref"] for x in text._fuse(meaning(), words(), 5)], ["a", "c", "b", "e", "d"])
+        self.assertEqual(text._fuse(meaning(), words(), 5)[1]["text"], "c-meaning\n…\nc-words")
+        four = text._fuse(meaning(), words(), 4)
+        self.assertEqual([x["ref"] for x in text._turns([], four, 4)], ["a", "c", "b", "d"])
+        self.assertEqual(next(x["score"] for x in four if x["ref"] == "d"), 0.6)
         only = text._fuse([], words(), 2)
         self.assertEqual([(x["ref"], x["score"]) for x in only], [("d", 1.0), ("c", 1.0)])
 

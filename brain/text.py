@@ -989,7 +989,10 @@ def _v8_words(host, question, allowed, n, records, until):
 
 
 def _fuse(meaning, words, n):
-    """Blend ranks while reserving the best meaning results and one seat for a word-ranked candidate."""
+    """Blend meaning and word ranks, joining dual hits' passages and reserving a meaning-scale word seat.
+
+    Keep each meaning hit's original score in _meant for _turns; the displayed score follows its seat.
+    """
     joined = {}
     for weight, ranking in ((BY_MEANING, meaning), (1, words)):
         for place, p in enumerate(ranking, 1):
@@ -1008,10 +1011,16 @@ def _fuse(meaning, words, n):
     ranked_by_id = dict(ranked)
     fused = [p for key, p in ranked if key in protected][:n]
     selected = {key for key, _ in ranked if key in protected}
-    word_addition = next((p["_id"] for p in words if p["_id"] not in protected), None)
-    word_score = next((p["score"] for p in words if p["_id"] == word_addition), None)
+    meaning_ids = {p["_id"] for p in meaning}
+    word_addition = next((p["_id"] for p in words if p["_id"] not in protected and p["_id"] in meaning_ids), None)
+    if word_addition is None:
+        word_addition = next((p["_id"] for p in words if p["_id"] not in protected), None)
     if word_addition is not None and word_addition not in selected and len(fused) < n:
-        fused.append(ranked_by_id[word_addition])
+        addition = ranked_by_id[word_addition]
+        if word_addition in meaning_ids and fused:
+            fused.insert(1, addition)
+        else:
+            fused.append(addition)
         selected.add(word_addition)
     for key, p in ranked:
         if len(fused) >= n:
@@ -1022,12 +1031,11 @@ def _fuse(meaning, words, n):
     seats = sorted((p["score"] for p in meaning), reverse=True)
     own_score = {id(p) for p in meaning}
     for place, p in enumerate(fused):
-        is_word_addition = p["_id"] == word_addition
         p.pop("_id", None)
         if seats:
             if id(p) in own_score:
                 p["_meant"] = p["score"]  # its own closeness, for the far cut of _turns
-            p["score"] = word_score if is_word_addition else seats[min(place, len(seats) - 1)]
+            p["score"] = seats[min(place, len(seats) - 1)]
     return fused
 
 

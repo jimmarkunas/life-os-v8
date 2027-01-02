@@ -1211,10 +1211,15 @@ class Text(unittest.TestCase):
         meaning = lambda: [p("a", 0.9, "a-meaning"), p("b", 0.8, "b"), p("c", 0.7, "c-meaning"), p("e", 0.6, "e")]
         words = lambda: [p("d", 1.0, "d"), p("c", 1.0, "c-words"), p("a", 0.5, "a-meaning")]
         got = text._fuse(meaning(), words(), 3)
-        self.assertEqual([x["ref"] for x in got], ["a", "b", "d"])  # best meaning answers stay; words add a passage in the last seat
-        self.assertEqual([x["score"] for x in got], [0.9, 0.8, 1.0])
+        self.assertEqual([x["ref"] for x in got], ["a", "c", "b"])
+        self.assertEqual([x["score"] for x in got], [0.9, 0.8, 0.7])
+        self.assertEqual([x["text"] for x in got], ["a-meaning", "c-meaning\n…\nc-words", "b"])
+        self.assertEqual([x["ref"] for x in text._turns([], got, 3)], ["a", "c", "b"])
         self.assertEqual([x["ref"] for x in text._fuse(meaning(), words(), 5)], ["a", "c", "b", "e", "d"])
         self.assertEqual(text._fuse(meaning(), words(), 5)[1]["text"], "c-meaning\n…\nc-words")
+        four = text._fuse(meaning(), words(), 4)
+        self.assertEqual([x["ref"] for x in text._turns([], four, 4)], ["a", "c", "b", "d"])
+        self.assertEqual(next(x["score"] for x in four if x["ref"] == "d"), 0.6)
         only = text._fuse([], words(), 2)
         self.assertEqual([(x["ref"], x["score"]) for x in only], [("d", 1.0), ("c", 1.0)])
 

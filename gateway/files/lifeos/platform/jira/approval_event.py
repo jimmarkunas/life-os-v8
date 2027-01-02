@@ -4,7 +4,8 @@ Jim writes the message in his own Buzz app, which signs it with his key. Two for
 `yes: TICKET` approves starting the ticket, nothing else.
 `yes: TICKET ACTION TARGET REVISION scope SCOPE WORKSPACE until YYYY-MM-DDTHH:MMZ` approves that one action on that
 target at that revision, for the ticket scope whose Done when list has the sha256 SCOPE, until that UTC time.
-A proof of the second form returns those words; whoever acts compares every one with what it is about to do.
+A proof of the second form returns those words and the message's id. This only proves them: before the action, the Mac connector's `spend`
+compares every word with it and uses the approval up.
 A later message of his that names the ticket and is not an approval of it takes all earlier ones back.
 """
 
@@ -172,4 +173,4 @@ def verify(relay, public_key, ticket, event_id_, now=None):
             return {"proven": False, "reason": "withdrawn"}
     except Exception:  # noqa: BLE001 - no relay details can become ticket output
         return {"proven": False, "reason": "unreadable"}
-    return {"proven": True, "reason": None, **({"approval": {k: v for k, v in scoped[0].items() if k != "ticket"}} if scoped else {})}
+    return {"proven": True, "reason": None, **({"approval": {**{k: v for k, v in scoped[0].items() if k != "ticket"}, "event": event["id"]}} if scoped else {})}

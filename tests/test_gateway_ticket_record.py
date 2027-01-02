@@ -249,7 +249,7 @@ class TicketRecord(unittest.TestCase):
             return approval_result(content, "LOS8-41", key, [first, *later])
 
         self.assertEqual(ask(line), {"proven": True, "reason": None, "approval": {
-            "action": "release", "target": "gateway", "revision": "a" * 12, "scope": "b" * 64, "workspace": "Personal", "expires": "2099-01-01T00:00Z"}})
+            "action": "release", "target": "gateway", "revision": "a" * 12, "scope": "b" * 64, "workspace": "Personal", "expires": "2099-01-01T00:00Z", "event": event["id"]}})
         self.assertEqual(ask(line.replace("2099", "2020")), {"proven": False, "reason": "expired"})
         self.assertEqual(ask(line.replace(" scope " + "b" * 64, "")), {"proven": False, "reason": "not_exact"})
         self.assertEqual(ask(line.replace("LOS8-41", "LOS8-42")), {"proven": False, "reason": "other_ticket"})

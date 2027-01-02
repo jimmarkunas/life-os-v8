@@ -273,6 +273,37 @@ def approved(key, seen, remarks):
     return f"the approval of {key} is not proven to be Jim's: {NOT_PROVEN.get(str(proof.get('reason')), 'the Edge Gateway could not check it')}"
 
 
+def spend(key, action, target, revision, workspace):
+    """Why this action may not happen on a signed approval of Jim's, or "" after using that approval up: it allows one try, also one that fails.
+    `yes: TICKET` binds no action, so it never passes here. The scope is the ticket's Done when list as it reads now."""
+    seen, why = outside.ticket_now(key, done_when="yes")
+    if why:
+        return why
+    proof = seen.get("approval_verified")
+    proof = proof if isinstance(proof, dict) else {}
+    if proof.get("proven") is not True:
+        return NOT_PROVEN.get(str(proof.get("reason")), "no approval of Jim's is proven")
+    words = proof.get("approval")
+    if not isinstance(words, dict) or not words.get("event"):
+        return "its approval only starts the work: it names no action"
+    wanted = {"action": action, "target": target, "scope": (seen.get("done_when") or {}).get("sha256"), "workspace": workspace}
+    differs = [name for name, one in wanted.items() if not one or words.get(name) != one]
+    approved_revision = str(words.get("revision") or "")  # 12 characters or more of the one that is acted on
+    if len(approved_revision) < 12 or not revision.startswith(approved_revision):
+        differs.append("revision")
+    if differs:
+        return f"its approval is for another {', '.join(differs)}"
+    path = store.STATE / "released.json"
+    with store.locked("advance"):  # the lock under which the line writes this record
+        record = store.read(path)
+        if path.exists() and not record:
+            return "the record of used approvals could not be read"
+        if words["event"] in (used := record.get("spent") or {}):
+            return "its approval was already used"
+        store.write(path, {**record, "spent": {**used, words["event"]: f"{key} {action} {target} {revision}"}})
+    return ""
+
+
 def not_ready(key, agent, proving=False, remarks=None):
     """Why no work may start on this ticket now, or "". Released, nothing open that blocks it, and through the Edge Gateway's own ticket check,
     which looks for a line with Jim's quoted approval. All read again before every automatic stage, the first one too: a line that was taken out does

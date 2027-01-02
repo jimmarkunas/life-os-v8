@@ -416,6 +416,23 @@ def file_claim_path(path):
     return store.STATE / "file-claims" / f"{key}.json"
 
 
+def file_claim_process(kind, session, me):
+    """The exact live session process when known; app helper and unnamed sessions have no naming record."""
+    if kind == "claude":
+        for path in (naming.CLAUDE / "sessions").glob("*.json"):
+            about = store.read(path)
+            pid = about.get("pid")
+            if about.get("sessionId") == session and pid and Path(store.ps("comm", pid)).name.casefold() == "claude":
+                if started := store.ps("lstart", pid):
+                    return int(pid), started
+    for pid, command in store.parents(me):
+        executable = str(command).split(None, 1)[0] if command else ""
+        if Path(executable).name.casefold() == kind.casefold():
+            if started := store.ps("lstart", pid):
+                return int(pid), started
+    return None
+
+
 def in_git_worktree(path):
     """Whether a resolved target is below a normal or linked Git worktree root."""
     try:
@@ -483,7 +500,7 @@ def codex_patch_paths(event):
 
 
 def file_claim_live(record):
-    """A task claim lives only while its task is taken and open; a chat claim only while that chat is live."""
+    """A task claim lives while taken; a taskless claim lives while its exact session process is live."""
     session = str(record.get("session") or "")
     if not session:
         return False
@@ -491,10 +508,13 @@ def file_claim_live(record):
     if task_id:
         task = store.read(task_path(task_id)) if store.TASK.fullmatch(task_id) else {}
         return task.get("session") == session and task.get("state") == "taken" and is_open(task)
+    pid, started = record.get("process_pid"), str(record.get("process_started") or "")
+    if pid and started:
+        return store.ps("lstart", pid) == started
     return naming.live(naming.chat_of(session))
 
 
-def guard_file_edit(kind, session, event):
+def guard_file_edit(kind, session, event, me=0):
     """Claim Claude edit targets and Codex apply_patch paths, or refuse a live conflicting owner. Fail open on hook errors."""
     tool = str(event.get("tool_name") or "")
     paths = ([edit_path(event)] if kind == "claude" else codex_patch_paths(event) if kind == "codex" and tool == "apply_patch" else [])
@@ -523,6 +543,11 @@ def guard_file_edit(kind, session, event):
             chat = naming.chat_of(session)
             name = task.get("name") or chat.get("name") or ""
             record = {"session": session, "name": name, "task": task.get("task", ""), "claimed_at": time.time()}
+            if not task:
+                if process := file_claim_process(kind, session, me):
+                    record.update(process_pid=process[0], process_started=process[1])
+                elif not chat:
+                    return None
             try:
                 for path, target, _ in existing:
                     store.write(target, {**record, "path": path})
@@ -542,7 +567,7 @@ def guard_file_edit(kind, session, event):
 
 
 def release_file_claims(session, task="", chat_only=False):
-    """Release task claims at their closing mark or taskless claims when the chat turn stops. The caller holds the store lock."""
+    """Release task claims at their closing mark or taskless claims when their session ends. The caller holds the store lock."""
     for path in (store.STATE / "file-claims").glob("*.json"):
         record = store.read(path)
         matches = not record.get("task") if chat_only else not task or record.get("task") == task
@@ -619,7 +644,7 @@ def hook(kind, event, me):
         except OSError:
             pass  # a receipt that cannot be written never stops the event itself
     if what == "PreToolUse":
-        return blocked.guard(session, event) or guard_file_edit(kind, session, event)
+        return blocked.guard(session, event) or guard_file_edit(kind, session, event, me)
     if what in ("PermissionDenied", "PermissionRequest", "PostToolUse", "PostToolUseFailure"):  # also a subagent's: its call is its chat's
         tool_event(session, what, event)
         return None
@@ -736,8 +761,6 @@ def hook(kind, event, me):
                               f"If it finishes later, you get the answer. Its last words:\n\n{turn_words or '(none)'}"
                               + (f"\n\n{new['denied']}" if new.get("denied") else ""))
                     notices.append((new, notice))
-            if not block:
-                release_file_claims(session, chat_only=True)
             if block and (chat := naming.chat_of(session)):
                 store.write(naming.record_of(chat), dict(chat, turn=True, last_turn_at=time.time()))
         for task, notice in notices:
@@ -746,26 +769,29 @@ def hook(kind, event, me):
             return {"decision": "block", "reason": "Continue the open task, or close it with its [done TASK] mark: " + ", ".join(block)}
         with store.locked():
             naming.reconcile_app_names()
-    elif what == "SessionEnd" and naming.chat_of(session).get("pid") in [pid for pid, _ in store.parents(me)]:  # the same thread may be open elsewhere by now
-        stopped = []
+    elif what == "SessionEnd":
         with store.locked():
-            for path in store.task_files():
-                task = store.read(path)
-                if task.get("session") == session and task.get("state") == "taken" and is_open(task):
-                    task = dict(task, state="stopped", turns=task.get("turns", 0) + 1, stopped_at=time.time())
-                    store.write(path, task)
-                    if task.get("reply_to"):
-                        stopped.append(task)
-        for task in stopped:
-            say_stopped(task)
-        if naming.spot(naming.named(session).get("name", ""))[0] == "claude-app":
+            release_file_claims(session, chat_only=True)
+        if naming.chat_of(session).get("pid") in [pid for pid, _ in store.parents(me)]:  # the same thread may be open elsewhere by now
+            stopped = []
             with store.locked():
-                if chat := naming.named(session):
-                    store.write(naming.window_path(chat['name']), dict(chat, turn=False))
-                naming.reconcile_app_names()
-        else:
-            naming.unname(session)
-        naming.former(session).unlink(missing_ok=True)
+                for path in store.task_files():
+                    task = store.read(path)
+                    if task.get("session") == session and task.get("state") == "taken" and is_open(task):
+                        task = dict(task, state="stopped", turns=task.get("turns", 0) + 1, stopped_at=time.time())
+                        store.write(path, task)
+                        if task.get("reply_to"):
+                            stopped.append(task)
+            for task in stopped:
+                say_stopped(task)
+            if naming.spot(naming.named(session).get("name", ""))[0] == "claude-app":
+                with store.locked():
+                    if chat := naming.named(session):
+                        store.write(naming.window_path(chat['name']), dict(chat, turn=False))
+                    naming.reconcile_app_names()
+            else:
+                naming.unname(session)
+            naming.former(session).unlink(missing_ok=True)
     return told
 
 

@@ -146,13 +146,42 @@ class Connector(unittest.TestCase):
 
         self.assertIsNone(self.event("PreToolUse", "D", "claude", tool_name="Edit", tool_input={"file_path": path}))
 
-    def test_a_taskless_file_claim_releases_when_its_chat_turn_stops(self):
+    def test_a_taskless_file_claim_stays_live_after_stop_and_releases_when_the_chat_ends(self):
         self.app_chats()
         path = str(agents.STATE / "worktree-a" / "module.py")
         self.assertIsNone(self.event("PreToolUse", "one", "claude", tool_name="Edit", tool_input={"file_path": path}))
         self.event("Stop", "one", "claude", last_assistant_message="Done editing.")
 
+        refused = self.event("PreToolUse", "two", "claude", tool_name="Edit", tool_input={"file_path": path})
+        self.assertEqual(refused["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.event("SessionEnd", "one", "claude")
         self.assertIsNone(self.event("PreToolUse", "two", "claude", tool_name="Edit", tool_input={"file_path": path}))
+
+    def test_an_unnamed_session_holds_its_file_claim_only_while_its_process_is_live(self):
+        path = str(agents.STATE / "worktree-a" / "module.py")
+        processes = {101: ("/x/codex", "owner-start"), 202: ("/x/claude", "other-start")}
+
+        def ps(field, pid):
+            process = processes.get(int(pid))
+            if not process:
+                return ""
+            return process[0] if field in ("comm", "command") else process[1] if field == "lstart" else "1"
+
+        def parents(pid):
+            process = processes.get(int(pid))
+            return [(int(pid), process[0])] if process else []
+
+        with mock.patch.object(agents.store, "ps", side_effect=ps), mock.patch.object(agents.store, "parents", side_effect=parents):
+            self.assertIsNone(agents.hook("codex", {"hook_event_name": "PreToolUse", "session_id": "unnamed",
+                                                     "cwd": str(Path(path).parent), "tool_name": "apply_patch",
+                                                     "tool_input": {"command": "*** Begin Patch\n*** Add File: module.py\n+one\n*** End Patch"}}, 101))
+            refused = agents.hook("claude", {"hook_event_name": "PreToolUse", "session_id": "other",
+                                               "tool_name": "Edit", "tool_input": {"file_path": path}}, 202)
+            self.assertEqual(refused["hookSpecificOutput"]["permissionDecision"], "deny")
+
+            processes.pop(101)
+            self.assertIsNone(agents.hook("claude", {"hook_event_name": "PreToolUse", "session_id": "other",
+                                                       "tool_name": "Edit", "tool_input": {"file_path": path}}, 202))
 
     def test_file_claims_ignore_targets_outside_a_git_worktree(self):
         self.event("SessionStart", "C", "claude")

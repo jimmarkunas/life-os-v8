@@ -117,6 +117,24 @@ class Connector(unittest.TestCase):
         self.event("PostToolUse", "C", "claude", **call)  # Jim allowed it and it ran
         self.assertIsNone(again())
 
+    def test_a_task_is_not_blocked_after_every_refused_call_has_run(self):
+        self.ready()
+        call = lambda command: {"tool_name": "Bash", "tool_input": {"command": command}}
+        for command in ("one", "two"):
+            self.event("PermissionDenied", "C", "claude", **call(command))
+        self.event("PostToolUse", "C", "claude", **call("other"))
+        self.event("PostToolUse", "C", "claude", **call("one"))
+        self.assertTrue(agents.reply("task-1")[0].startswith("blocked "), agents.reply("task-1")[0])  # "two" has not run
+        self.event("PostToolUse", "C", "claude", **call("two"))
+        self.assertTrue(agents.reply("task-1")[0].startswith("taken "), agents.reply("task-1")[0])
+        self.assertFalse(list(agents.unsent()))
+
+    def test_a_call_that_nothing_waits_on_reads_no_record(self):
+        self.ready()
+        self.event("PermissionDenied", "C", "claude", tool_name="Bash", tool_input={"command": "one"})
+        with mock.patch("pathlib.Path.glob", side_effect=AssertionError("every record was looked at")):
+            self.event("PostToolUse", "C", "claude", tool_name="Bash", tool_input={"command": "other"})
+
     def test_the_proof_of_a_hook_is_not_written_on_every_call(self):
         self.ready()
         path = agents.STATE / "fired" / "claude-PostToolUse.json"

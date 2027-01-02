@@ -413,18 +413,23 @@ def tool_event(session, what, event):
     """A call that was refused, failed, waits for Jim's answer or ran. Nothing here answers the chat, so no decision and no retry."""
     tool = str(event.get("tool_name") or "")
     mark = blocked.call_mark(session, tool, event.get("tool_input"))
-    if what == "PostToolUse":
-        mark.unlink(missing_ok=True)  # it ran, so it was allowed
-    if what == "PostToolUse" and not any(store.read(path).get("asks") == tool for path in (store.STATE / "blocked").glob("*.json")):
-        return  # every call comes here: nothing waits on this one
+    asked = blocked.waiting(session, tool)
+    if what == "PostToolUse" and not mark.exists() and not asked.exists():
+        return  # every call comes here: nothing was refused or waits on this one
     with store.locked():
+        path, task = taken_by(session)
+        if what == "PostToolUse" and mark.exists():  # it ran, so it was allowed
+            left = blocked.lift(session, mark, task.get("task", ""))
+            if path and task.get("denied"):
+                task = dict(task, denied=left)
+                store.write(path, task)
         chat = naming.chat_of(session)
         if not chat.get("name"):
             return
-        path, task = taken_by(session)
         name, call = chat["name"].upper(), str(event.get("tool_use_id") or "")
         if what != "PermissionRequest":  # the call went on, one way or the other
             blocked.answered(session, tool)
+            asked.unlink(missing_ok=True)
             if task.get("asking_tool") == tool:
                 task = dict(task, asking="", asking_tool="")
                 store.write(path, task)
@@ -440,11 +445,11 @@ def tool_event(session, what, event):
                         else f"{name} goes on by an allowed way, or another chat with that access takes the task; the same call is not tried again")
         else:
             return
-        if what != "PermissionRequest":
-            mark.parent.mkdir(parents=True, exist_ok=True)
-            mark.touch()
         record = blocked.note_block(session, chat["name"], task, found[1], recovery, call, wait, found[0],
                                     tool if what == "PermissionRequest" else "", what != "PermissionRequest")
+        flag = asked if what == "PermissionRequest" else mark
+        flag.parent.mkdir(parents=True, exist_ok=True)
+        flag.write_text(record["id"])
         if path:
             shown = {"asking": blocked.block_line(record), "asking_tool": tool} if what == "PermissionRequest" else {"denied": blocked.block_line(record)}
             store.write(path, dict(task, **shown))

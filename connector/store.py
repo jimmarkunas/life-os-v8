@@ -15,11 +15,11 @@ STEMS = {("vscode", "claude"): "vsc-cc", ("vscode", "codex"): "vsc-cx", ("orca",
 NAME = re.compile("(?:" + "|".join(STEMS.values()) + ")[1-9][0-9]?")
 ORCA_FOLDERS = Path.home() / "orca" / "workspaces" / "life-os-v8"  # each chat's own worktree is <name>-v8
 ORCA_REPO = Path.home() / "Developer" / "LIFEOS" / "life-os-v8"
-TASK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{5,99}")
+TASK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,199}")  # a file name: no slash, no leading dot
 TICKET = re.compile(r"[A-Z][A-Z0-9]{1,9}-[0-9]{1,6}")
-TEXT_MAX = 9000  # The Edge Gateway sends at most 8,000, and `gateway` puts a line in front
+TEXT_MAX = 100_000  # only so that a text still fits on a command line
 KEEP = 7 * 86400  # seconds a finished task stays readable
-TAKEN_MAX = 24 * 60 * 60  # no taken task holds its chat and ticket longer than this
+TAKEN_MAX = 2 * 86400  # no taken task holds its chat longer than this
 DELIVERED = "LOS8-"  # tickets whose answered tasks go on by themselves; their pull requests are in ORCA_REPO's repository
 
 

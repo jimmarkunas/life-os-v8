@@ -55,10 +55,8 @@ class Connector(unittest.TestCase):
         self.assertEqual(self.send("task-1"), "refused duplicate task-1")
         self.assertEqual(self.send("task-2", "LOS8-2"), "refused busy vsc-cx1 task-1")
         self.event("SessionStart", "C", "claude")
-        self.assertEqual(self.send("task-2", name="vsc-cc1"), "refused ticket_owned vsc-cx1 task-1")
-        with mock.patch.object(agents.Path, "home", return_value=Path(self.id())):  # Buzz hears who holds it, and nothing is kept
-            self.assertEqual(agents.gateway("start vsc-cc1 LOS8-1 task-2", "go"), ("refused ticket_busy vsc-cx1", 19))
-        self.assertFalse(agents.task_path("task-2").exists())
+        self.assertEqual(self.send("task-2", name="vsc-cc1"), "sent vsc-cc1 task-2")  # a second chat may work on the same ticket
+        agents.task_path("task-2").unlink()
         self.event("Stop", "B", last_assistant_message="[done task-1]")
         self.assertEqual(self.state("task-1"), "taken")
         for said in ("", "about something else", "I cannot write [done task-1] yet, a test fails",
@@ -177,7 +175,7 @@ class Connector(unittest.TestCase):
         self.assertEqual(later(agents.TAKEN_MAX - 60).split()[0], "taken")
         said = later(agents.TAKEN_MAX + 1)
         self.assertEqual(said.split()[0], "stopped")
-        self.assertIn("stopped after 24 hours", said)
+        self.assertIn("stopped after 2 days", said)
         self.assertEqual(self.send("task-2"), "sent vsc-cx1 task-2")
 
     def test_a_prompt_from_the_user_does_not_get_a_continue_question(self):
@@ -259,7 +257,7 @@ class Connector(unittest.TestCase):
         self.assertIn("stopped vsc-cc1 task-1 at=", stopped)
         self.assertIn("Last words:\nlast progress words", stopped)
         gateway = agents.gateway("reply vsc-cc1 task-1", "")[0]
-        self.assertRegex(gateway, r"reply_state=replied\nat=\d{4}-\d\d-\d\dT.*Z\nTask stopped after five idle minutes")
+        self.assertRegex(gateway, r"reply_state=replied\nat=\d{4}-\d\d-\d\dT.*Z\nTask stopped after 45 idle minutes")
         self.assertIn("last progress words", gateway)
         self.assertIn("stopped task task-1 at", self.queue.call_args[0][0][-1])
 
@@ -308,7 +306,6 @@ class Connector(unittest.TestCase):
         agents.take("task-1", "C")
         ask = lambda task, who: agents.send("vsc-cx1", task, "LOS8-1", f"please review\nReply to: {who}")[0]
         self.assertEqual(ask("task-2", "VSC-CX1"), "refused bad_request")  # not to itself
-        self.assertEqual(self.send("task-2"), "refused ticket_owned vsc-cc1 task-1")  # nobody else may use the owner's ticket
         self.assertEqual(ask("task-2", "VSC-CC1"), "sent vsc-cx1 task-2")
         agents.take("task-2", "A")
         for _ in range(2):

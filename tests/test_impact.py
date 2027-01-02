@@ -4,7 +4,7 @@ import sys
 import tempfile
 import unittest
 
-from scripts.impact import FIRST_MAX, TESTS_MAX, impact
+from scripts.impact import TESTS_MAX, impact
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -35,8 +35,7 @@ class ImpactTests(unittest.TestCase):
         files["tests/test_far.py"] = "from pkg import user1\n"
         out = impact(build(files), ["pkg/core.py"])
         listed = [f for f, _ in out["first"]]
-        self.assertEqual(len(listed), FIRST_MAX)
-        self.assertEqual(out["first_left"], 14 + 1 - FIRST_MAX)  # 14 users and the workflow
+        self.assertEqual(len(listed), 14 + 1)  # every user and the workflow, none left out
         self.assertEqual(listed[0], ".github/workflows/ci.yml")  # what runs it comes before a plain user
         self.assertNotIn("docs/map.json", listed)  # a registry that names it is not a user
         self.assertNotIn(".worktrees/copy/pkg/shadow.py", listed)  # a copied checkout is not this repository
@@ -74,6 +73,14 @@ class ImpactTests(unittest.TestCase):
         listed = [f for f, _ in impact(build(files), ["app/threads.py"])["first"]]
         # not other.json (another operation, a mere mention) and not report.py (it is given a result)
         self.assertEqual(listed, ["app/access.json", "app/ops.json", "app/context.py", "app/server.py"])
+
+    def test_a_list_that_holds_three_names_of_a_table(self):  # life-os-v7 mcp.py and its operation list
+        files = {
+            "app/server.py": 'READ = {"source_read": 1, "memory_recall": 2, "brain_search": 3}\n',
+            "app/ops.json": '[{"name": "source_read"}, {"name": "memory_recall"}, {"name": "brain_search"}]',
+            "app/two.json": '[{"name": "source_read"}, {"name": "memory_recall"}]',
+        }
+        self.assertEqual([f for f, _ in impact(build(files), ["app/server.py"])["first"]], ["app/ops.json"])
 
     def test_a_workflow_and_the_stage_it_runs(self):  # life-os-v7 #1697
         week, goals = ".github/workflows/week.yml", ".github/workflows/goals.yml"

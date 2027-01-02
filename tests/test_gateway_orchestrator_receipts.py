@@ -73,12 +73,13 @@ class GatewayReceiptWiring(unittest.TestCase):
         self.assertEqual([one["state"] for one in answer["receipts"]],
                          ["SENT", "DELIVERED", "ACKNOWLEDGED", "STARTED", "COMPLETED"])
 
-    def reply(self, record, **said):
+    def reply(self, record, request_agent="vsc-cc2", session_agent=None, **said):
+        session_agent = session_agent or request_agent
         mac = mock.Mock()
-        mac.reply.return_value = {"state": "replied", "agent": "vsc-cc2", "ticket": "LOS8-24",
+        mac.reply.return_value = {"state": "replied", "agent": session_agent, "ticket": "LOS8-24",
                                   "key": "review-1", "id": "7", "text": "Done", "at": "now", **said}
         state = {"mac": mac, "seen": {"review-1": record} if record is not None else {}}
-        args = {"agent": "vsc-cc2", "dispatch_key": "review-1", "window": "7", "wait_seconds": 0}
+        args = {"agent": request_agent, "dispatch_key": "review-1", "window": "7", "wait_seconds": 0}
         return orchestrator._reply(args, state)
 
     def test_agent_reply_wrong_session_does_not_advance_record(self):
@@ -105,6 +106,14 @@ class GatewayReceiptWiring(unittest.TestCase):
     def test_agent_reply_without_a_dispatch_record_or_another_ticket_is_refused(self):
         self.assertEqual(self.reply(None)["reason"], "receipt_unconfirmed")
         self.assertEqual(self.reply({"ticket": "LOS8-99", "agent": "vsc-cc2"})["reason"], "receipt_unconfirmed")
+
+    def test_agent_reply_from_wrong_dispatch_recipient_is_refused(self):
+        record = {"ticket": "LOS8-24", "agent": "vsc-cc2"}  # receiptless named dispatch
+        answer = self.reply(record, request_agent="vsc-cc3", session_agent="vsc-cc3")
+        self.assertEqual((answer["state"], answer["reason"]), ("refused", "receipt_mismatch"))
+        self.assertNotIn("text", answer)
+        self.assertNotIn("receipts", answer)
+        self.assertNotIn("receipts", record)
 
     def test_agent_reply_no_reply_yet_and_a_failed_dispatch_still_pass_through(self):
         record = {"ticket": "LOS8-24", "agent": "vsc-cc2"}

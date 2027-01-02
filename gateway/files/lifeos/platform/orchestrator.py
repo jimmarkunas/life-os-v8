@@ -475,9 +475,18 @@ def _receipt_session(row, key, ticket, agent=None):
     return {key: row.get(key) for key in ("agent", "ticket", "key", "id", "screen")}
 
 
+def _dispatch_recipient(record):
+    """The named receiver already bound to a dispatch record, if one is known."""
+    for candidate in (record.get("recipient"), record.get("window"), record.get("agent")):
+        if isinstance(candidate, str) and candidate not in PROGRAMS and NAME.match(candidate):
+            return candidate
+    return None
+
+
 def _append_job_receipts(record, key, session, reply_state=""):
     """Add only ordered receipts tied to this exact Mac session to the existing dispatch idempotency record."""
-    session = _receipt_session(session, key, record.get("ticket"), record.get("recipient") or None)
+    expected_recipient = _dispatch_recipient(record)
+    session = _receipt_session(session, key, record.get("ticket"), expected_recipient)
     if not session:
         return False
     recipient, session_id = session["agent"], session["id"]
@@ -516,6 +525,10 @@ def _append_job_receipts(record, key, session, reply_state=""):
 def _remember_dispatch(seen, key, ticket, agent, out, state):
     """Store receipts with the existing idempotency result; no separate job store is introduced."""
     record = dict(out)
+    if not record.get("recipient"):
+        expected_recipient = _dispatch_recipient(record)
+        if expected_recipient:
+            record["recipient"] = expected_recipient
     session = record.pop("_receipt_session", None)
     reply_state = record.pop("_receipt_reply_state", "")
     if not session:
@@ -1063,6 +1076,9 @@ def _reply(args, state):
     accepted = False
     if (record and session and record.get("ticket") == session["ticket"]
             and (not window or str(session["id"]) == str(window))):
+        expected_recipient = _dispatch_recipient(record)
+        if expected_recipient and session["agent"].casefold() != expected_recipient.casefold():
+            return {**answer, "state": "refused", "reason": "receipt_mismatch"}
         if record.get("session_id") and str(record["session_id"]) != str(session["id"]):
             return {**answer, "state": "refused", "reason": "receipt_mismatch"}
         accepted = _append_job_receipts(record, key, session, said)

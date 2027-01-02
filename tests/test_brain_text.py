@@ -1140,14 +1140,16 @@ class Text(unittest.TestCase):
                 db.execute("INSERT INTO passage VALUES (?, ?, ?)", (n, page, text._small(self.host.embed("unrelated filler " + str(n), False))))
                 db.execute("INSERT INTO words (rowid, title, heading, text) VALUES (?, 'Zoo', ?, ?)", (n, head, line))
 
-    def test_a_section_the_words_find_but_the_meaning_ranks_low_is_in_the_answer_and_its_best_passage_is_kept(self):
+    def test_a_section_the_words_rank_first_and_the_meaning_low_comes_up_and_shows_the_passage_with_the_words_too(self):
         self._zebra("d" * 32, "Stripes", ["Notes on stripes.", "The quartz zebra has rare stripes."], 200)
         ask = "quartz zebra stripes"
-        meaning = [text._passage(f"notion:{n:032d}", "notion", "Personal", "Other", str(n), ("Decoy.", False), "", 0.9 - n / 100) | {"_id": (f"{n:032d}", str(n))}
-                   for n in range(1, 9)]
+        decoy = lambda n, shown, page=None: text._passage(f"notion:{n:032d}", "notion", "Personal", "Other", str(n), (shown, False), "", 0.9 - n / 100) | {"_id": (page or f"{n:032d}", str(n))}
+        meaning = [decoy(n, "Decoy.") for n in range(1, 9)] + [decoy(9, "Notes on stripes.") | {"ref": f"notion:{'d' * 32}", "_id": ("d" * 32, "Stripes")}]
         with mock.patch.object(text, "_v7", lambda *a: [dict(p) for p in meaning]):
             got = text.brain_search(self.host, "pat", ask, limit=3)["passages"]
-        self.assertIn("quartz zebra", str(got))  # the section is in, by its passage with the most of the words
+        self.assertEqual(got[0]["ref"], f"notion:{'d' * 32}")  # the meaning's ninth, the words' first
+        self.assertIn("Notes on stripes.", got[0]["text"])
+        self.assertIn("quartz zebra", got[0]["text"])  # and the passage of the section with the words, not only the meaning's
         self.assertTrue(all("_id" not in p for p in got))
         found = text._v7_words(self.host, ask, {"Personal"}, 5, time.monotonic() + 5)
         self.assertEqual([(p["heading"], p["score"]) for p in found], [("Stripes", 1.0)])  # 3 of 3 words, not 1 of 3 of the first passage
@@ -1158,16 +1160,17 @@ class Text(unittest.TestCase):
         self.assertIn("A kite needs wind.", str(got))
         self.assertIn("notion sections", got["could_not_read"])
 
-    def test_fuse_joins_two_rankings_by_section_keeps_the_nearer_passage_and_the_scale_of_meaning(self):
+    def test_fuse_joins_two_rankings_by_section_shows_both_passages_weighs_meaning_over_words_and_keeps_the_scale_of_meaning(self):
         def p(key, score, shown):
             return text._passage(key, "notion", "Personal", "T", "H", (shown, False), "", score) | {"_id": (key, "H")}
 
-        meaning = lambda: [p("a", 0.9, "a-meaning"), p("b", 0.8, "b"), p("c", 0.7, "c")]
-        words = lambda: [p("d", 1.0, "d"), p("c", 1.0, "c-words"), p("a", 0.5, "a-words")]
+        meaning = lambda: [p("a", 0.9, "a-meaning"), p("b", 0.8, "b"), p("c", 0.7, "c-meaning"), p("e", 0.6, "e")]
+        words = lambda: [p("d", 1.0, "d"), p("c", 1.0, "c-words"), p("a", 0.5, "a-meaning")]
         got = text._fuse(meaning(), words(), 3)
-        self.assertEqual([x["ref"] for x in got], ["a", "c", "d"])  # the two that both rankings give lead; then the one the words put first over the one meaning put second
+        self.assertEqual([x["ref"] for x in got], ["a", "c", "b"])  # both give a and c; b, meaning's second, is not pushed out by d, only the words'
         self.assertEqual([x["score"] for x in got], [0.9, 0.8, 0.7])
-        self.assertEqual([x["text"] for x in got if x["ref"] == "a"], ["a-meaning"])
+        self.assertEqual([x["text"] for x in got], ["a-meaning", "c-meaning\n…\nc-words", "b"])
+        self.assertEqual([x["ref"] for x in text._fuse(meaning(), words(), 5)], ["a", "c", "b", "e", "d"])
         only = text._fuse([], words(), 2)
         self.assertEqual([(x["ref"], x["score"]) for x in only], [("d", 1.0), ("c", 1.0)])
 

@@ -1362,6 +1362,7 @@ class Connector(unittest.TestCase):
                 return [{"conclusion": self.main}]
             return {"status": self.status, "sha": "c" * 40}.get(field) or [{"path": name, "sha": path[10:12] if name == changed else "1"} for name in ("gateway/x.grants.json", changed)]
         for patch in (mock.patch.object(agents, "github_field", github), mock.patch.object(agents, "on_server", lambda place, _: ("c" * 40, [], "")),
+                      mock.patch.object(agents, "lock_matches", lambda _: (True, "")),
                       mock.patch.object(agents, "widened", lambda *_: new if new is None else list(new)),
                       mock.patch.object(agents, "server", lambda command: verdict if f"verdict /opt/lifeos-buzz-mcp/releases/{self.MERGE}" in command else "")):
             patch.start()

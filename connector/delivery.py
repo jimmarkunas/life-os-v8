@@ -325,14 +325,17 @@ def step(task):
         flow = dict(flow, merge=pr["mergeCommit"]["oid"], live=live, decided=False)
         if there:
             return hand(task, flow, "close", pr)
-        where, why = ({}, "") if there is None else releasing.unreleased(pr, flow["merge"])
+        nowhere = releasing.nothing_runs(pr)  # then main's green checks are all there is to wait for
+        where, why = ({}, "") if there is None or nowhere else releasing.unreleased(pr, flow["merge"])
         run = why == releasing.NO_RECORD  # nothing else bars it
-        if not where and (not run or stage == "realrun"):  # no PASS yet, or a FAIL: held, and read again at each later event
+        if not nowhere and not where and (not run or stage == "realrun"):  # no PASS yet, or a FAIL: held, and read again at each later event
             return hold(task, "; ".join(filter(None, (live, why))))
         state = checks({"statusCheckRollup": outside.github_field(f"commits/{flow['merge']}/check-runs", "check_runs")})
         if state != "green":
             return hold(task, f"the checks of main at {flow['merge'][:12]} failed") if state == "failed" else settle(
                 task, f"waiting: the checks of main at {flow['merge'][:12]} have not finished", waits=True)
+        if nowhere:
+            return hand(task, flow, "close", pr)
         if why := releasing.release_first(flow):
             return settle(task, why, waits=True, tell="held" if why.startswith("held") else "")
         return hand(task, dict(flow, where=where), "realrun" if run else "release", pr)

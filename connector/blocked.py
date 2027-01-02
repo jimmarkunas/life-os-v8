@@ -2,12 +2,12 @@
 its arguments or what a provider said."""
 
 import hashlib
+import json
 import re
 import time
 
 from connector import outside, store
 
-LABEL = re.compile(r"\[[A-Za-z][A-Za-z ]{0,59}\]")  # the auto mode check's own name for its rule, as "[Undermining Oversight]"
 CALL = re.compile(r"[A-Za-z0-9_-]{1,80}")
 KINDS = {"Bash": "shell command", "Edit": "file change", "Write": "file change", "NotebookEdit": "file change", "Read": "file read",
          "WebFetch": "web request", "WebSearch": "web request", "Agent": "agent start"}
@@ -17,7 +17,7 @@ JIM = "approval_required|delete_needs_approval|bulk_needs_approval|not_consented
 CODE = re.compile(r"(?<![a-z_])(" + JIM + r"|(?:[a-z]+_){0,3}(?:denied|not_granted|not_allowed|not_authorized)|unauthorized|forbidden|write_disabled|"
                   r"operation_disabled|insufficient_scope|permission denied)(?![a-z_])", re.IGNORECASE)
 GATEWAY = re.compile(r"mcp__(?:claude_ai_)?(?:lifeos|LIFE_OS|concord)")
-SANDBOX = re.compile(r"<sandbox_violations>|Operation not permitted|[Pp]ermission denied")
+SANDBOX = "<sandbox_violations>"  # the sandbox's own mark: "permission denied" alone is also what a server says to a wrong key
 HTTP = re.compile(r"\bHTTP (40[13])\b")  # all a shell command's output says of a provider: its own text may name anything, a test "x_denied" too
 
 
@@ -25,17 +25,24 @@ def kind_of(tool):
     return KINDS.get(tool) or ("connector call" if tool.startswith("mcp__") else "tool call")
 
 
-def refusal(tool, said):
-    """-> the fixed reason of a refused call, from the tool's name and the rule's label alone."""
-    kind = kind_of(tool)
-    label = LABEL.match(str(said or "").strip())
-    return f"auto mode refused a {kind}" + (f" {label[0]}" if label else "")
+def call_mark(session, tool, asked):
+    """The file that stands for one refused call. It holds nothing, and only a hash of the call names it; a new description is the same call."""
+    what = {key: value for key, value in asked.items() if key not in ("description", "timeout")} if isinstance(asked, dict) else asked
+    return store.STATE / "refused" / hashlib.sha256(json.dumps([session, tool, what], sort_keys=True).encode()).hexdigest()[:32]
+
+
+def guard(session, event):
+    """Before a call: one that was refused in this chat goes to Jim, whatever a prompt said since; only Jim's answer lets it run."""
+    if not call_mark(session, str(event.get("tool_name") or ""), event.get("tool_input")).exists():
+        return None
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
+                                   "permissionDecisionReason": "This same call was refused before in this chat. It runs only if you allow it."}}
 
 
 def failure(tool, error):
     """-> (state, fixed reason) when a failed call was refused by the gateway, a provider or the sandbox, else None: an ordinary error is not one."""
     text, kind = str(error or ""), kind_of(tool)
-    if tool in ("Bash", "Edit", "Write", "NotebookEdit") and SANDBOX.search(text):
+    if tool in ("Bash", "Edit", "Write", "NotebookEdit") and SANDBOX in text:
         return "BLOCKED", f"the sandbox or the system refused a {kind}"
     found = HTTP.search(text) if tool == "Bash" else CODE.search(text) if tool.startswith("mcp__") else None
     if not found:
@@ -83,6 +90,9 @@ def answered(session, tool=None):
 def unsent():
     """The records that Buzz has not heard yet and should now."""
     now = time.time()
+    for path in (store.STATE / "refused").glob("*"):
+        if now - path.stat().st_mtime > store.KEEP:
+            path.unlink(missing_ok=True)
     for path in (store.STATE / "blocked").glob("*.json"):
         record = store.read(path)
         if now - record.get("at", now) > store.KEEP:

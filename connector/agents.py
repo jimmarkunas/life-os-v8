@@ -18,7 +18,8 @@ with [done TASK]. An unmarked turn keeps its last words and can be continued; an
 taken task after 2 days. A Stop sends the chat on at most once a prompt and twice in the task's life, and never after a refused call; what cannot
 go on, every refused call
 (Claude Code's auto mode, the Edge Gateway, a provider, the sandbox) and every question that waits for Jim is kept in fixed words as BLOCKED or
-YOUR STEP and told to Buzz once (blocked.py; the hooks to add are claude-hooks.json and codex-hooks.json).
+YOUR STEP and told to Buzz once (blocked.py; the hooks to add are claude-hooks.json and codex-hooks.json). In Claude Code the same refused call
+again, even after a new prompt, goes to Jim's permission question first.
 A text with the line "Reply to: VSC-CC1" gets its answer handed to that chat, which wakes up with it. Only documented features are used: hooks (both), asyncRewake (Claude), `codex queue` (Codex) and `orca agent send` (Orca).
 Names (Jim, Dec 24 2026). A VS Code window has one Claude and one Codex, and both have that window's number: VSC-CC2 and VSC-CX2 are the second window.
 Orca has as many as the work needs: ORCA-CC1, ORCA-CC2, ORCA-CX1 ... The Claude Mac app has two: APP-CC1 and APP-CC2. A closed chat's number is used again,

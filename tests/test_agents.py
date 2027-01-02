@@ -53,7 +53,7 @@ class Connector(unittest.TestCase):
         for _ in range(2):
             self.assertIsNone(self.event("PermissionDenied", "C", "claude", **refused))
         said = agents.reply("task-1")[0]
-        self.assertTrue(said.startswith("blocked vsc-cc1 task-1\nBLOCKED: auto mode refused a shell command [Undermining Oversight]."), said)
+        self.assertTrue(said.startswith("blocked vsc-cc1 task-1\nBLOCKED: auto mode refused a shell command."), said)
         self.assertNotIn("s3cret", said + "".join(path.read_text() for path in agents.STATE.rglob("*.json") if path.parent.name == "blocked"))
         with mock.patch.object(agents.outside, "edge", return_value=({}, "")) as edge:
             for _ in range(2):
@@ -80,12 +80,50 @@ class Connector(unittest.TestCase):
         self.assertTrue(said().startswith("taken "), said())
         self.event("PostToolUseFailure", "C", "claude", tool_name="mcp__lifeos-buzz__buzz_read", error='{"error": "access_denied", "detail": "s3cret"}')
         self.assertIn("\nBLOCKED: the Edge Gateway refused a connector call (access_denied).", said())
-        self.event("PostToolUseFailure", "C", "claude", tool_name="Write", error="EPERM: Operation not permitted, open '/s3cret'")
+        self.event("PostToolUseFailure", "C", "claude", tool_name="Write", error="<sandbox_violations>/s3cret</sandbox_violations>")
         self.assertIn("\nBLOCKED: the sandbox or the system refused a file change.", said())
         self.event("PostToolUseFailure", "C", "claude", tool_name="mcp__x__send", error="approval_required")
         self.assertIn("\nYOUR STEP: a provider refused a connector call (approval_required).", said())
         records = [path.read_text() for path in (agents.STATE / "blocked").glob("*.json")]
         self.assertEqual((len(records), "s3cret" in said() + "".join(records), list(agents.unsent())), (4, False, []))  # none told at once
+
+    def ready(self):
+        self.event("SessionStart", "C", "claude")
+        self.send("task-1", name="vsc-cc1")
+        agents.take("task-1", "C")
+
+    def test_an_ordinary_permission_denied_is_not_a_refusal(self):
+        self.ready()
+        for tool, error in (("Bash", "git@example.com: Permission denied (publickey)."), ("Bash", "rm: x: Operation not permitted"), ("Edit", "EACCES: permission denied")):
+            self.event("PostToolUseFailure", "C", "claude", tool_name=tool, error=error)
+        self.assertTrue(agents.reply("task-1")[0].startswith("taken "), agents.reply("task-1")[0])
+
+    def test_no_bracket_text_of_a_refusal_is_kept(self):
+        self.ready()
+        self.event("PermissionDenied", "C", "claude", tool_name="Bash", tool_input={"command": "x"}, reason="[Acme merger plan] no")
+        self.assertNotIn("merger", agents.reply("task-1")[0] + "".join(path.read_text() for path in (agents.STATE / "blocked").glob("*.json")))
+
+    def test_a_refused_call_tried_again_goes_to_jim(self):
+        self.ready()
+        call = {"tool_name": "Bash", "tool_input": {"command": "install --token s3cret", "description": "one"}}
+        again = lambda command="install --token s3cret": self.event("PreToolUse", "C", "claude", tool_name="Bash",
+                                                                   tool_input={"command": command, "description": "two"})
+        self.assertIsNone(again())
+        self.event("PermissionDenied", "C", "claude", **call)
+        self.event("UserPromptSubmit", "C", "claude", prompt="continue")
+        self.assertEqual(again()["hookSpecificOutput"]["permissionDecision"], "ask")
+        self.assertIsNone(again("ls"))
+        self.assertNotIn("s3cret", "".join(path.read_text() for path in agents.STATE.rglob("*.json") if path.parent.name in ("watch", "blocked")))
+        self.event("PostToolUse", "C", "claude", **call)  # Jim allowed it and it ran
+        self.assertIsNone(again())
+
+    def test_the_proof_of_a_hook_is_not_written_on_every_call(self):
+        self.ready()
+        path = agents.STATE / "fired" / "claude-PostToolUse.json"
+        self.event("PostToolUse", "C", "claude", tool_name="Read")
+        first = path.read_text()
+        self.event("PostToolUse", "C", "claude", tool_name="Read")
+        self.assertEqual(path.read_text(), first)
 
     def test_a_receipt_that_cannot_be_written_does_not_stop_the_event(self):
         self.event("SessionStart", "C", "claude")

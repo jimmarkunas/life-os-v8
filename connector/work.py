@@ -22,6 +22,7 @@ MARK = re.compile(r"\*{0,2}\[done\b ?([^\]\n]*)\]\*{0,2}")
 ROUND = 30  # looks, a second each, of a waiting chat between two rounds that expire tasks; and seconds between two looks at the delivery line, for all chats together
 TAKE_BY = 3600  # seconds a chat has to take a task; later it is refused, so a chat opened again tomorrow never runs an old one
 TWICE = 3  # seconds in which a second hook for the same prompt is the same delivery
+PROOF_AGAIN = 3600  # seconds before a hook that fired writes its proof again
 DONE_BY = 24 * 3600  # seconds a taken task holds its chat
 IDLE = 45 * 60  # under naming.ACTIVE, so a chat still in its turn is not idle
 CONTINUES = 2  # times in a task's whole life that a Stop sends its chat on, whatever restarts in between
@@ -411,6 +412,9 @@ def taken_by(session):
 def tool_event(session, what, event):
     """A call that was refused, failed, waits for Jim's answer or ran. Nothing here answers the chat, so no decision and no retry."""
     tool = str(event.get("tool_name") or "")
+    mark = blocked.call_mark(session, tool, event.get("tool_input"))
+    if what == "PostToolUse":
+        mark.unlink(missing_ok=True)  # it ran, so it was allowed
     if what == "PostToolUse" and not any(store.read(path).get("asks") == tool for path in (store.STATE / "blocked").glob("*.json")):
         return  # every call comes here: nothing waits on this one
     with store.locked():
@@ -425,7 +429,7 @@ def tool_event(session, what, event):
                 task = dict(task, asking="", asking_tool="")
                 store.write(path, task)
         if what == "PermissionDenied":
-            found, wait = ("BLOCKED", blocked.refusal(tool, event.get("reason"))), 0
+            found, wait = ("BLOCKED", f"auto mode refused a {blocked.kind_of(tool)}"), 0
             recovery = f"Jim allows that call in {name}, or the agent goes on by another allowed way; the same call is not tried again"
         elif what == "PermissionRequest":
             found, wait = ("YOUR STEP", f"a {blocked.kind_of(tool)} waits for Jim's answer"), ASKED
@@ -436,6 +440,9 @@ def tool_event(session, what, event):
                         else f"{name} goes on by an allowed way, or another chat with that access takes the task; the same call is not tried again")
         else:
             return
+        if what != "PermissionRequest":
+            mark.parent.mkdir(parents=True, exist_ok=True)
+            mark.touch()
         record = blocked.note_block(session, chat["name"], task, found[1], recovery, call, wait, found[0],
                                     tool if what == "PermissionRequest" else "", what != "PermissionRequest")
         if path:
@@ -450,9 +457,13 @@ def hook(kind, event, me):
         return None
     if re.fullmatch(r"[A-Za-z]{1,40}", str(what)):  # the proof that a configured hook really fires (AD-40)
         try:
-            store.write(store.STATE / "fired" / f"{kind}-{what}.json", {"at": time.time(), "session": session})
+            proof = store.STATE / "fired" / f"{kind}-{what}.json"
+            if not proof.is_file() or time.time() - proof.stat().st_mtime > PROOF_AGAIN:  # most events only look
+                store.write(proof, {"at": time.time(), "session": session})
         except OSError:
             pass  # a receipt that cannot be written never stops the event itself
+    if what == "PreToolUse":
+        return blocked.guard(session, event)
     if what in ("PermissionDenied", "PermissionRequest", "PostToolUse", "PostToolUseFailure"):  # also a subagent's: its call is its chat's
         tool_event(session, what, event)
         return None
